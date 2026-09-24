@@ -1,0 +1,28 @@
+[package]
+name = "level-ffi"
+description = "Level's C ABI and JNI bindings: the native library the Android and iOS SDKs load."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "level"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+level.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+level = { workspace = true, features = ["vulkan", "gles"] }
+jni.workspace = true
+ndk.workspace = true
+android_logger.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+level = { workspace = true, features = ["metal"] }
+oslog.workspace = true
+
+[lints]
+workspace = true

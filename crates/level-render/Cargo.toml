@@ -1,0 +1,17 @@
+[package]
+name = "level-render"
+description = "Level's wgpu renderer: pipelines, shaders, GPU buffers, atlases and snapshots."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+level-core.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

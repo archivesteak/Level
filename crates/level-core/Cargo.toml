@@ -1,0 +1,19 @@
+[package]
+name = "level-core"
+description = "Level's pure logic: geo and camera maths, tile decoding, geometry, text, placement, gestures. No GPU, IO or threads."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+level-style.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

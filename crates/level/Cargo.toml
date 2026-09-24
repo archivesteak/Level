@@ -1,0 +1,36 @@
+[package]
+name = "level"
+description = "Level map engine: the runtime and public Rust API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# GPU backends, passed through to wgpu. Platform builds pick theirs (see docs/PLAN.md §4.9).
+vulkan = ["wgpu/vulkan"]
+gles = ["wgpu/gles"]
+metal = ["wgpu/metal"]
+dx12 = ["wgpu/dx12"]
+# Desktop embedding helpers.
+winit = ["dep:winit"]
+# A built-in HTTP fetcher (desktop tools; mobile hosts fetch through the platform).
+http = ["dep:ureq"]
+
+[dependencies]
+level-style.workspace = true
+level-core.workspace = true
+level-render.workspace = true
+wgpu.workspace = true
+raw-window-handle.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+log.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+winit = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,43 @@
+name: iOS
+
+# macOS minutes are the expensive ones on private repos: run only when the engine or the iOS SDK changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "platform/ios/**"
+      - "scripts/build-ios.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  ios:
+    name: iOS SDK (XCFramework + Swift package)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: Build LevelCore.xcframework
+        run: ./scripts/build-ios.sh
+      - name: Build the Swift package for the simulator
+        working-directory: platform/ios
+        run: xcodebuild -scheme Level -destination "generic/platform=iOS Simulator" -skipPackagePluginValidation -quiet build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LevelCore.xcframework
+          path: platform/ios/LevelCore.xcframework
