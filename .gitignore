@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Android (platform/android)
+.gradle/
+.kotlin/
+**/build/
+local.properties
+*.iml
+.idea/
+.cxx/
+captures/
+
+# iOS (platform/ios)
+.build/
+.swiftpm/
+xcuserdata/
+DerivedData/
+*.xcframework
+
+# Render tests: actual and diff images written on failure
+tests/render/**/actual.png
+tests/render/**/diff.png
+
+# OS
+.DS_Store
+Thumbs.db

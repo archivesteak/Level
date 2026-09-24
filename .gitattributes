@@ -1,0 +1,8 @@
+# Keep LF everywhere (CI runs on Linux and macOS); Windows scripts keep CRLF.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ttf binary
+*.otf binary
+*.png binary
+*.pbf binary
+*.jar binary
