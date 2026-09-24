@@ -654,7 +654,7 @@ Every one of these is covered by tests and benchmarks against real tiles.
   - GeoJSON tiling and clustering;
   - shaping, line breaking and placement determinism;
   - gestures, using recorded touch traces (for example, fling distance within 1% of the Android spline).
-- **Robustness.** Corrupt-input suites run with proptest for tiles, styles and GeoJSON. cargo-fuzz runs on Linux CI.
+- **Robustness.** Corrupt-input suites run with proptest for tiles, styles and GeoJSON.
 - **Render tests.**
   - Each case in `tests/render/<case>/` has a small style, a camera and an expected PNG, and there is one case per
     feature (line joins, dashes, halos, line labels, text boxes, circles with shadows, feature state, themes,
@@ -675,18 +675,17 @@ Every one of these is covered by tests and benchmarks against real tiles.
 
 ---
 
-## 8. CI (GitHub Actions, private repo)
+## 8. CI and local checks
 
-| Job | Runner | Runs when |
+GitHub Actions is used **only for iOS**, because there's no Mac here. Everything else runs locally with
+`scripts/check.sh`: format, clippy (host and Android), unit and render tests (WARP), the C header check, and the
+Android SDK + demo build and lint.
+
+| Workflow | Runner | Runs when |
 |---|---|---|
-| fmt, clippy, unit tests, proptest, header check | Linux | every push |
-| Render tests (WARP) | Windows | every push |
-| Android: cargo-ndk build, `:level` + `:demo` assemble, lint | Linux | every push |
-| iOS: XCFramework, Swift package, LevelDemo build, simulator smoke test with screenshot artifact | macOS | pushes touching `crates/`, `platform/ios/` or the workflow, plus manual runs |
-| Fuzzing | Linux | nightly, short time budget |
+| iOS: XCFramework, Swift package, LevelDemo build, simulator smoke test with a screenshot artifact | macOS | pushes touching `crates/`, `platform/ios/`, the build script or the workflow, plus manual runs |
 
-macOS minutes are the expensive ones on private repos, so the iOS job is path-filtered. Signing and TestFlight need an
-Apple Developer account, which isn't needed until you want it on a real iPhone.
+Signing and TestFlight need an Apple Developer account, which isn't needed until you want it on a real iPhone.
 
 ---
 
@@ -700,9 +699,9 @@ Every milestone ends with something you can run. The riskiest part, Rust drawing
 - The workspace and crate skeletons, with lints and profiles.
 - The viewer: a window with a wgpu clear and the egui panel.
 - The fixture download script.
-- CI with the Linux, Windows and Android jobs, plus an iOS job that already builds an XCFramework from a stub crate.
+- `scripts/check.sh` for local checks, and an iOS CI job that already builds an XCFramework from a stub crate.
   This proves the Mac pipeline early.
-- *Done when:* CI is green on all four jobs and the viewer runs on this PC.
+- *Done when:* the local checks pass, the iOS job is green, and the viewer runs on this PC.
 
 **L1: Vertical slice**
 - The Android `:level` module, with JNI, the engine and GPU thread, the SurfaceView host, AChoreographer, the backend
