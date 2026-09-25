@@ -21,7 +21,8 @@ pub use level_geo::{
     Camera, DVec2, EdgeInsets, GesturePhase, LngLat, PlatformGesture, Pointer, TouchEvent, TouchHistory, TouchKind,
 };
 pub use level_render::{BackendChoice, GpuOptions, Image};
-pub use style::{LayerKind, LayerSpec, MapStyle, SourceSpec, TileSource};
+pub use level_style::{Diagnostic, Severity, StyleError};
+pub use style::MapStyle;
 pub use surface::{MetalLayer, RawSurface, SurfaceSource, WindowSurface};
 
 /// The Level version, from Cargo.

@@ -86,15 +86,26 @@ impl Palette {
         out
     }
 
+    /// The position of `token` (without the `@`) in name order: its index in [`iter`](Self::iter). Every theme of a
+    /// style has the same tokens, so positions are the same in all of them.
+    pub fn position(&self, token: &str) -> Option<usize> {
+        self.index_of(token)
+    }
+
     /// Looks a token up by the index a compiled expression remembered, checking the name, and falls back to a search.
     pub(crate) fn lookup(&self, token: &str, index_hint: u32) -> Option<Color> {
+        self.position_hinted(token, index_hint).map(|i| self.colors[i])
+    }
+
+    /// [`position`](Self::position), trying the index a compiled expression remembered first.
+    pub(crate) fn position_hinted(&self, token: &str, index_hint: u32) -> Option<usize> {
         if let Ok(i) = usize::try_from(index_hint)
             && let Some(name) = self.names.get(i)
             && **name == *token
         {
-            return Some(self.colors[i]);
+            return Some(i);
         }
-        self.get(token)
+        self.index_of(token)
     }
 
     /// The shared token table.
@@ -145,6 +156,8 @@ mod tests {
         assert_eq!(p.lookup("road", u32::MAX), Some(Color::WHITE));
         assert_eq!(p.lookup("nope", 0), None);
         assert!(!p.contains("nope") && p.contains("water"));
+        assert_eq!((p.position("land"), p.position("road"), p.position("water")), (Some(0), Some(1), Some(2)));
+        assert_eq!((p.position_hinted("water", 0), p.position_hinted("nope", 0)), (Some(2), None));
     }
 
     #[test]

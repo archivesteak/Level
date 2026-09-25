@@ -1,5 +1,6 @@
 package com.monogon.level
 
+import android.util.Log
 import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.AndroidExternalSurfaceZOrder
 import androidx.compose.runtime.Composable
@@ -20,22 +21,30 @@ import com.monogon.level.internal.levelInput
  * A Level map. It draws on its own SurfaceView layer (lowest latency); Compose content placed on top of it draws
  * above the map as usual. Touches (and mouse wheels) move it; [state] reads and moves its camera from code.
  *
- * [background] overrides the style's background colour when specified.
+ * [theme] picks one of the style's themes (null: its base palette), for example
+ * `if (isSystemInDarkTheme()) "dark" else null`. Changing it cross-fades every colour. A style with errors isn't shown:
+ * [onStyleError] gets every problem found, and the map keeps its previous style. [background] overrides the style's
+ * background colour when specified.
  */
 @Composable
 fun LevelMap(
     modifier: Modifier = Modifier,
     state: LevelMapState = rememberLevelMapState(),
     style: LevelStyle = LevelStyle.Light,
+    theme: String? = null,
     background: Color = Color.Unspecified,
+    onStyleError: (String) -> Unit = { Log.e("Level", "style not shown:\n$it") },
 ) {
     val context = LocalContext.current
     val density by rememberUpdatedState(LocalDensity.current.density)
+    val currentTheme by rememberUpdatedState(theme)
+    val currentOnStyleError by rememberUpdatedState(onStyleError)
     val engine = remember { LevelEngine.get(context) }
     val map = remember(engine) {
         val c = state.initialCamera
         Native.mapNew(engine.handle, c.center.lng, c.center.lat, c.zoom, c.bearing, c.pitch)
     }
+    val shown = remember(map) { ShownTheme() }
     DisposableEffect(map, state) {
         state.handle = map
         onDispose {
@@ -43,8 +52,26 @@ fun LevelMap(
             Native.mapFree(map)
         }
     }
+    // A new style starts in the current theme, at once.
     DisposableEffect(map, style) {
-        Native.mapSetStyleBuiltin(map, style.id)
+        val error = when (style) {
+            LevelStyle.Light -> null.also { Native.mapSetStyleBuiltin(map, 0) }
+            is LevelStyle.Json -> Native.mapSetStyleJson(map, style.jsonc)
+        }
+        if (error != null) {
+            currentOnStyleError(error)
+        } else {
+            Native.mapSetTheme(map, currentTheme, false)
+            shown.theme = currentTheme
+        }
+        onDispose { }
+    }
+    // Theme changes cross-fade.
+    DisposableEffect(map, theme) {
+        if (theme != shown.theme) {
+            Native.mapSetTheme(map, theme, true)
+            shown.theme = theme
+        }
         onDispose { }
     }
     DisposableEffect(map, background) {
@@ -62,4 +89,9 @@ fun LevelMap(
             surface.onDestroyed { Native.mapDetachSurface(map) }
         }
     }
+}
+
+/** The theme the native map shows. */
+private class ShownTheme {
+    var theme: String? = null
 }

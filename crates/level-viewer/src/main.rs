@@ -5,14 +5,17 @@
 //! camera.
 //!
 //! Input: drag to pan, the wheel or a trackpad to zoom (around the cursor), right-drag to rotate, `[` and `]` to
-//! rotate by 15°, Page Up and Page Down to tilt, `N` to face north. Touch screens pan, pinch and rotate as on a phone.
+//! rotate by 15°, Page Up and Page Down to tilt, `N` to face north, `T` to switch between the style's base palette
+//! and its `dark` theme. Touch screens pan, pinch and rotate as on a phone.
 //!
-//! `level-viewer [lng lat zoom]` starts somewhere else than Portland.
+//! `level-viewer [--style FILE] [lng lat zoom]`: `--style` shows a Level Style file instead of Level Light and reloads
+//! it whenever it's saved (errors show in the inspector; the map keeps the last good style). `lng lat zoom` starts
+//! somewhere else than Portland.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use level::fetch::HttpFetcher;
 use level::{
@@ -90,6 +93,9 @@ impl Pointers {
     }
 }
 
+/// The theme `T` switches to.
+const DARK_THEME: &str = "dark";
+
 /// The map window: its surface belongs to the engine.
 struct MapView {
     // Declared before the window: dropping the map releases the surface first.
@@ -100,20 +106,38 @@ struct MapView {
     cursor: DVec2,
     /// A right-drag rotation: where it started, horizontally.
     rotating_from: Option<f64>,
+    /// Showing the style's `dark` theme.
+    dark: bool,
 }
 
 impl MapView {
-    fn new(event_loop: &ActiveEventLoop, engine: &Engine, camera: Camera) -> Self {
+    fn new(event_loop: &ActiveEventLoop, engine: &Engine, camera: Camera, style: MapStyle) -> Self {
         let attributes = Window::default_attributes()
             .with_title(format!("Level {}", level::VERSION))
             .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 760.0));
         let window = Arc::new(event_loop.create_window(attributes).expect("create the map window"));
         let map = engine.create_map(camera);
-        map.set_style(MapStyle::light());
+        map.set_style(style);
         let size = window.inner_size();
         let source = SurfaceSource::window(window.clone()).expect("the map window's handles");
         map.attach_surface(source, size.width, size.height, window.scale_factor() as f32);
-        Self { map, window, pointers: Pointers::default(), cursor: DVec2::ZERO, rotating_from: None }
+        Self { map, window, pointers: Pointers::default(), cursor: DVec2::ZERO, rotating_from: None, dark: false }
+    }
+
+    fn theme(&self) -> Option<&'static str> {
+        self.dark.then_some(DARK_THEME)
+    }
+
+    /// Shows `style` in the current theme.
+    fn show_style(&self, style: MapStyle) {
+        self.map.set_style(style);
+        self.map.set_theme(self.theme(), false);
+    }
+
+    /// Switches between the base palette and the `dark` theme, cross-fading.
+    fn toggle_theme(&mut self) {
+        self.dark = !self.dark;
+        self.map.set_theme(self.theme(), true);
     }
 
     fn logical(&self, position: winit::dpi::PhysicalPosition<f64>) -> DVec2 {
@@ -199,7 +223,11 @@ impl MapView {
         self.map.platform_gesture(gesture, level::clock::now_ns());
     }
 
-    fn key(&self, key: &Key) {
+    fn key(&mut self, key: &Key) {
+        if matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("t")) {
+            self.toggle_theme();
+            return;
+        }
         let camera = self.map.camera();
         let camera = match key {
             Key::Character(c) if c.as_str() == "[" => camera.with_bearing(camera.bearing - 15.0),
@@ -219,6 +247,31 @@ struct Status {
     gpu: Option<String>,
     failure: Option<String>,
     first_frame: Option<Duration>,
+    /// The style file's problems, when its last save couldn't be shown.
+    style_error: Option<String>,
+}
+
+/// A style file shown by the viewer, reloaded when it's saved.
+struct StyleFile {
+    path: PathBuf,
+    /// When it was last read.
+    modified: Option<SystemTime>,
+}
+
+impl StyleFile {
+    fn modified_now(&self) -> Option<SystemTime> {
+        std::fs::metadata(&self.path).and_then(|m| m.modified()).ok()
+    }
+}
+
+/// Reads and parses a style file, logging its warnings.
+fn load_style(path: &Path) -> Result<MapStyle, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    let style = MapStyle::from_jsonc(&text).map_err(|e| e.to_string())?;
+    for warning in style.warnings() {
+        log::warn!("{warning}");
+    }
+    Ok(style)
 }
 
 /// The inspector window: egui on its own wgpu device.
@@ -307,7 +360,8 @@ impl Inspector {
         Self { window, gpu, egui_ctx, egui_state, egui_renderer, shown: None }
     }
 
-    fn redraw(&mut self, status: &Status, map: &Map) {
+    fn redraw(&mut self, status: &Status, map_view: &mut MapView, style: Option<&Path>) {
+        let map = &map_view.map;
         let frame = match self.gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -322,6 +376,7 @@ impl Inspector {
         self.shown = Some(camera);
 
         let input = self.egui_state.take_egui_input(&self.window);
+        let mut toggle_theme = false;
         let mut output = self.egui_ctx.run_ui(input, |root| {
             egui::CentralPanel::default().show(root, |ui| {
                 ui.heading(format!("Level {}", level::VERSION));
@@ -349,10 +404,26 @@ impl Inspector {
                     }
                 });
                 ui.separator();
+                match style {
+                    Some(path) => ui.label(format!("Style: {} (reloads on save)", path.display())),
+                    None => ui.label("Style: Level Light"),
+                };
+                if let Some(error) = &status.style_error {
+                    ui.colored_label(egui::Color32::RED, "Not shown (the map keeps the last good style):");
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| ui.monospace(error));
+                }
+                let theme = if map_view.dark { "Theme: dark" } else { "Theme: base palette" };
+                if ui.button(theme).on_hover_text("T").clicked() {
+                    toggle_theme = true;
+                }
+                ui.separator();
                 ui.label("Drag: pan · wheel: zoom · right-drag: rotate");
-                ui.label("[ ]: rotate 15° · PgUp/PgDn: tilt · N: north");
+                ui.label("[ ]: rotate 15° · PgUp/PgDn: tilt · N: north · T: theme");
             });
         });
+        if toggle_theme {
+            map_view.toggle_theme();
+        }
         self.egui_state.handle_platform_output(&self.window, output.platform_output);
         let pixels_per_point = output.pixels_per_point;
         let jobs = self.egui_ctx.tessellate(output.shapes, pixels_per_point);
@@ -405,6 +476,7 @@ struct EngineWake;
 struct App {
     proxy: EventLoopProxy<EngineWake>,
     start: Camera,
+    style_file: Option<StyleFile>,
     // Declared before the engine: maps are dropped first.
     map: Option<MapView>,
     inspector: Option<Inspector>,
@@ -427,6 +499,44 @@ impl App {
             Engine::new(config)
         })
     }
+
+    /// The style file's style (read now), or Level Light.
+    fn initial_style(&mut self) -> MapStyle {
+        let Some(file) = &mut self.style_file else { return MapStyle::light() };
+        file.modified = file.modified_now();
+        match load_style(&file.path) {
+            Ok(style) => style,
+            Err(message) => {
+                log::error!("style not shown:\n{message}");
+                self.status.style_error = Some(message);
+                MapStyle::light()
+            }
+        }
+    }
+
+    /// Shows the style file again if it was saved since it was last read. A style with errors isn't shown.
+    fn reload_style(&mut self) {
+        let (Some(file), Some(view)) = (&mut self.style_file, &self.map) else { return };
+        let modified = file.modified_now();
+        if modified == file.modified {
+            return;
+        }
+        file.modified = modified;
+        match load_style(&file.path) {
+            Ok(style) => {
+                log::info!("reloaded {}", file.path.display());
+                view.show_style(style);
+                self.status.style_error = None;
+            }
+            Err(message) => {
+                log::error!("style not shown:\n{message}");
+                self.status.style_error = Some(message);
+            }
+        }
+        if let Some(inspector) = &self.inspector {
+            inspector.window.request_redraw();
+        }
+    }
 }
 
 impl ApplicationHandler<EngineWake> for App {
@@ -434,7 +544,8 @@ impl ApplicationHandler<EngineWake> for App {
         if self.map.is_none() {
             self.inspector = Some(Inspector::new(event_loop));
             let start = self.start;
-            let map = MapView::new(event_loop, self.engine(), start);
+            let style = self.initial_style();
+            let map = MapView::new(event_loop, self.engine(), start, style);
             self.map = Some(map);
         }
     }
@@ -467,11 +578,14 @@ impl ApplicationHandler<EngineWake> for App {
             map.handle(&event);
             return;
         }
-        let (Some(inspector), Some(map)) = (self.inspector.as_mut(), self.map.as_ref()) else { return };
+        let (Some(inspector), Some(map)) = (self.inspector.as_mut(), self.map.as_mut()) else { return };
         let response = inspector.egui_state.on_window_event(&inspector.window, &event);
         match event {
             WindowEvent::Resized(size) => inspector.gpu.resize(size.width, size.height),
-            WindowEvent::RedrawRequested => inspector.redraw(&self.status, &map.map),
+            WindowEvent::RedrawRequested => {
+                let style = self.style_file.as_ref().map(|f| f.path.as_path());
+                inspector.redraw(&self.status, map, style);
+            }
             _ => {}
         }
         if response.repaint {
@@ -480,6 +594,7 @@ impl ApplicationHandler<EngineWake> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.reload_style();
         if let (Some(inspector), Some(map)) = (&self.inspector, &self.map)
             && inspector.shown != Some(map.map.camera())
         {
@@ -499,16 +614,33 @@ fn cache_dir() -> PathBuf {
     base.join("Level").join("viewer-cache")
 }
 
-/// `[lng lat zoom]` from the command line, or Portland.
-fn start_camera() -> Camera {
-    let args: Vec<f64> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
-    match args[..] {
+/// The command line: `[--style FILE] [lng lat zoom]`.
+struct Args {
+    style: Option<PathBuf>,
+    camera: Camera,
+}
+
+fn args() -> Args {
+    let mut style = None;
+    let mut numbers = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--style" {
+            style = args.next().map(PathBuf::from);
+        } else if let Some(number) = arg.to_str().and_then(|a| a.parse::<f64>().ok()) {
+            numbers.push(number);
+        } else {
+            log::warn!("ignoring the argument {}", arg.to_string_lossy());
+        }
+    }
+    let camera = match numbers[..] {
         [lng, lat, zoom] => Camera::new(LngLat::new(lng, lat), zoom),
         _ => {
             let (_, lng, lat, zoom) = PLACES[0];
             Camera::new(LngLat::new(lng, lat), zoom)
         }
-    }
+    };
+    Args { style, camera }
 }
 
 fn main() {
@@ -516,14 +648,16 @@ fn main() {
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
     )
     .init();
+    let args = args();
     let event_loop = EventLoop::<EngineWake>::with_user_event().build().expect("event loop");
     let mut app = App {
         proxy: event_loop.create_proxy(),
-        start: start_camera(),
+        start: args.camera,
+        style_file: args.style.map(|path| StyleFile { path, modified: None }),
         map: None,
         inspector: None,
         engine: None,
-        status: Status { started: Instant::now(), gpu: None, failure: None, first_frame: None },
+        status: Status { started: Instant::now(), gpu: None, failure: None, first_frame: None, style_error: None },
     };
     event_loop.run_app(&mut app).expect("run");
 }

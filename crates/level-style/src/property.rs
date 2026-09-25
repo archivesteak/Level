@@ -12,7 +12,7 @@ use crate::expr::compile::CompileOptions;
 use crate::reader::{Reader, Usage, describe, number_value, range_error, span};
 use crate::spec::{PropertyKind, PropertySpec};
 use crate::suggest::did_you_mean;
-use crate::{Color, EvalClass, EvalContext, Expression, Type, Value, ZoomStops};
+use crate::{Color, EvalClass, EvalContext, Expression, PaletteColor, PaletteUse, Type, Value, ZoomStops};
 
 /// A property value: a constant, or an expression evaluated per zoom, feature or state.
 ///
@@ -114,6 +114,24 @@ impl<T: PropertyType> Property<T> {
             (*min, *max) = (lo, hi);
         }
         self
+    }
+}
+
+impl Property<Color> {
+    /// How the colour uses the palette (constants don't). See [`Expression::palette_use`].
+    pub fn palette_use(&self) -> PaletteUse {
+        self.expression().map_or(PaletteUse::None, Expression::palette_use)
+    }
+
+    /// Evaluates the colour, keeping a palette token chosen as a whole as the token (see
+    /// [`Expression::eval_palette_color`]). Like [`eval`](Self::eval), it never fails: the default is used instead.
+    pub fn eval_palette_color(&self, cx: &EvalContext<'_>) -> PaletteColor {
+        match &self.repr {
+            Repr::Constant(color) => PaletteColor::Color(*color),
+            Repr::Expression { expression, fallback, .. } => {
+                expression.eval_palette_color(cx).unwrap_or(PaletteColor::Color(*fallback))
+            }
+        }
     }
 }
 

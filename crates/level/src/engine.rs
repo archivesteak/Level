@@ -311,6 +311,13 @@ impl Map {
         self.shared.send(Msg::SetStyle { map: self.id, style: Box::new(style) });
     }
 
+    /// Shows the style in another theme (`None`: its base palette; unknown names show the base palette too). When
+    /// `animated`, every colour cross-fades over the style's `transition`. Tiles aren't rebuilt, except those whose
+    /// per-feature colours compute with palette tokens (`docs/STYLE.md` §6).
+    pub fn set_theme(&self, theme: Option<&str>, animated: bool) {
+        self.shared.send(Msg::SetTheme { map: self.id, theme: theme.map(str::to_owned), animated });
+    }
+
     /// The camera as of the last frame drawn (or as last set).
     pub fn camera(&self) -> Camera {
         *self.camera.lock()

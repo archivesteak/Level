@@ -19,10 +19,13 @@ data class Camera(
     val pitch: Double = 0.0,
 )
 
-/** A style that ships with Level. */
-enum class LevelStyle(internal val id: Int) {
-    /** Level Light: a quiet, neutral base map. */
-    Light(0),
+/** What a map draws: a style that ships with Level, or a Level Style document. */
+sealed interface LevelStyle {
+    /** Level Light: a quiet, neutral base map. Its `dark` theme is Level Dark. */
+    data object Light : LevelStyle
+
+    /** A Level Style document ([jsonc], see Level's `docs/STYLE.md`). */
+    data class Json(val jsonc: String) : LevelStyle
 }
 
 /** Reads and moves a [LevelMap]'s camera. Create it with [rememberLevelMapState]; use it on the main thread. */

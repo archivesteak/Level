@@ -7,8 +7,8 @@ use crate::cache::CacheKey;
 /// A source with its tile URLs known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Resolved {
-    /// The URL template, with `{z}`, `{x}` and `{y}`.
-    pub template: String,
+    /// URL templates with `{z}`, `{x}` and `{y}`, used in turn by tile position (hosts spread load over mirrors).
+    pub templates: Vec<String>,
     pub min_zoom: u8,
     pub max_zoom: u8,
     /// TMS row order (y counted from the south).
@@ -32,15 +32,15 @@ struct TileJson {
 }
 
 impl Resolved {
-    /// A source from a URL template.
-    pub fn from_template(template: &str, min_zoom: u8, max_zoom: u8) -> Self {
+    /// A source from URL templates (at least one).
+    pub fn from_templates(templates: Vec<String>, min_zoom: u8, max_zoom: u8) -> Self {
         let max_zoom = max_zoom.min(30);
         Self {
-            template: template.to_owned(),
+            version: version_of(&templates.join("\n")),
+            templates,
             min_zoom: min_zoom.min(max_zoom),
             max_zoom,
             tms: false,
-            version: version_of(template),
             attribution: None,
         }
     }
@@ -48,22 +48,31 @@ impl Resolved {
     /// Reads a TileJSON document.
     pub fn from_tilejson(bytes: &[u8]) -> Result<Self, String> {
         let json: TileJson = serde_json::from_slice(bytes).map_err(|e| format!("bad TileJSON: {e}"))?;
-        let Some(template) = json.tiles.into_iter().find(|t| t.starts_with("http://") || t.starts_with("https://"))
-        else {
+        let templates: Vec<String> =
+            json.tiles.into_iter().filter(|t| t.starts_with("http://") || t.starts_with("https://")).collect();
+        if templates.is_empty() {
             return Err("TileJSON has no http(s) tile URL".into());
-        };
+        }
         let zoom =
             |z: Option<f64>, default: u8| z.filter(|z| z.is_finite()).map_or(default, |z| z.clamp(0.0, 30.0) as u8);
-        let mut resolved = Self::from_template(&template, zoom(json.minzoom, 0), zoom(json.maxzoom, 22));
+        let mut resolved = Self::from_templates(templates, zoom(json.minzoom, 0), zoom(json.maxzoom, 22));
         resolved.tms = json.scheme.as_deref() == Some("tms");
         resolved.attribution = json.attribution.filter(|a| !a.is_empty());
         Ok(resolved)
     }
 
+    /// Applies a style's zoom-range overrides (a TileJSON's range otherwise).
+    pub fn with_zoom_range(mut self, min_zoom: Option<u8>, max_zoom: Option<u8>) -> Self {
+        self.max_zoom = max_zoom.unwrap_or(self.max_zoom).min(30);
+        self.min_zoom = min_zoom.unwrap_or(self.min_zoom).min(self.max_zoom);
+        self
+    }
+
     /// The URL of tile `z/x/y` (XYZ numbering).
     pub fn url(&self, z: u8, x: u32, y: u32) -> String {
         let y = if self.tms { (1u32 << z).wrapping_sub(1).wrapping_sub(y) } else { y };
-        self.template.replace("{z}", &z.to_string()).replace("{x}", &x.to_string()).replace("{y}", &y.to_string())
+        let template = &self.templates[(x.wrapping_add(y) as usize) % self.templates.len()];
+        template.replace("{z}", &z.to_string()).replace("{x}", &x.to_string()).replace("{y}", &y.to_string())
     }
 
     /// The cache key of tile `z/x/y` of source `source`.
@@ -106,10 +115,22 @@ mod tests {
 
     #[test]
     fn versions_follow_the_build() {
-        let a = Resolved::from_template("https://t/a/{z}/{x}/{y}", 0, 14);
-        let b = Resolved::from_template("https://t/b/{z}/{x}/{y}", 0, 14);
+        let t = |s: &str| vec![s.to_owned()];
+        let a = Resolved::from_templates(t("https://t/a/{z}/{x}/{y}"), 0, 14);
+        let b = Resolved::from_templates(t("https://t/b/{z}/{x}/{y}"), 0, 14);
         assert_ne!(a.version, b.version);
-        assert_eq!(a.version, Resolved::from_template("https://t/a/{z}/{x}/{y}", 0, 14).version);
+        assert_eq!(a.version, Resolved::from_templates(t("https://t/a/{z}/{x}/{y}"), 0, 14).version);
+    }
+
+    #[test]
+    fn mirrors_share_the_load_and_styles_override_zooms() {
+        let r = Resolved::from_templates(vec!["https://a/{z}/{x}/{y}".into(), "https://b/{z}/{x}/{y}".into()], 0, 14);
+        assert_eq!(r.url(3, 1, 1), "https://a/3/1/1");
+        assert_eq!(r.url(3, 1, 2), "https://b/3/1/2");
+        let r = r.with_zoom_range(Some(4), Some(12));
+        assert_eq!((r.min_zoom, r.max_zoom), (4, 12));
+        let r = r.with_zoom_range(Some(20), None);
+        assert_eq!((r.min_zoom, r.max_zoom), (12, 12), "min never passes max");
     }
 
     #[test]

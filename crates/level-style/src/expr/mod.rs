@@ -145,6 +145,29 @@ impl Expression {
         self.inner.deps.has(Deps::PALETTE)
     }
 
+    /// How a colour expression uses the palette. Renderers keep [`PaletteUse::Select`] colours as token references
+    /// (see [`eval_palette_color`](Self::eval_palette_color)), so they follow theme switches without re-evaluating.
+    pub fn palette_use(&self) -> PaletteUse {
+        if self.uses_palette() { self.inner.node.palette_use() } else { PaletteUse::None }
+    }
+
+    /// Evaluates to a colour, or to the palette token the expression chose as a whole (`class == 'park' ? @park :
+    /// @land`). Tokens used in computations (`mix(@land, @water, 0.5)`) are evaluated to colours; see
+    /// [`palette_use`](Self::palette_use). `None` on a runtime failure, like [`eval_color`](Self::eval_color).
+    ///
+    /// ```
+    /// use level_style::{Color, EvalContext, Expression, GeometryType, Palette, PaletteColor, SimpleFeature, Type};
+    /// let color = Expression::compile("class == 'park' ? @park : #cccccc", Type::Color)?;
+    /// let palette: Palette = [("land", Color::WHITE), ("park", Color::BLACK)].into_iter().collect();
+    /// let park = SimpleFeature::new(GeometryType::Polygon).with("class", "park");
+    /// let cx = EvalContext::new(&palette).with_feature(&park);
+    /// assert_eq!(color.eval_palette_color(&cx), Some(PaletteColor::Token(1)));
+    /// # Ok::<(), level_style::StyleError>(())
+    /// ```
+    pub fn eval_palette_color(&self, cx: &EvalContext<'_>) -> Option<PaletteColor> {
+        self.inner.node.eval_palette_color(cx).ok()
+    }
+
     /// Whether the expression depends on the map language (`localized_name()`).
     pub fn uses_language(&self) -> bool {
         self.inner.deps.has(Deps::LANGUAGE)
@@ -257,6 +280,38 @@ impl fmt::Debug for Expression {
 impl fmt::Display for Expression {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.source())
+    }
+}
+
+/// How a colour expression uses the palette, from [`Expression::palette_use`]. Ordered from least to most dependent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PaletteUse {
+    /// It doesn't read the palette.
+    None,
+    /// Its result is always a colour computed without the palette, or one palette token as it is:
+    /// `class == 'park' ? @park : #cccccc`.
+    Select,
+    /// It computes with palette colours (`mix(@land, @water, 0.5)`, `alpha(@land, rank / 10)`, or a token in a
+    /// condition), so its result depends on the palette's values.
+    Compute,
+}
+
+/// A colour that may be a palette token, from [`Expression::eval_palette_color`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PaletteColor {
+    /// A colour, independent of the palette.
+    Color(Color),
+    /// The palette token at this [position](crate::Palette::position): the same in every theme of a style.
+    Token(usize),
+}
+
+impl PaletteColor {
+    /// The colour, looking tokens up in `palette` (transparent if it hasn't got the token).
+    pub fn resolve(self, palette: &crate::Palette) -> Color {
+        match self {
+            PaletteColor::Color(color) => color,
+            PaletteColor::Token(i) => palette.iter().nth(i).map_or(Color::TRANSPARENT, |(_, color)| color),
+        }
     }
 }
 

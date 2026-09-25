@@ -4,7 +4,8 @@
 use std::sync::LazyLock;
 
 use level_style::{
-    Color, EvalContext, Expression, GeometryType, LayerKind, Palette, SimpleFeature, Style, Type, Value,
+    Color, EvalContext, Expression, GeometryType, LayerKind, Palette, PaletteColor, PaletteUse, SimpleFeature, Style,
+    Type, Value,
 };
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
@@ -567,6 +568,12 @@ fn evaluate_all_ways(expression: &Expression, cx: &EvalContext<'_>) -> Result<()
         _ => None,
     };
     prop_assert_eq!(expression.eval_color(cx), expected_color, "eval_color vs eval: {:?}", value);
+    // Palette tokens kept as tokens resolve to what eval_color gives; with no palette use, nothing is a token.
+    let palette_color = expression.eval_palette_color(cx);
+    prop_assert_eq!(palette_color.map(|c| c.resolve(cx.palette)), expected_color, "eval_palette_color vs eval");
+    if expression.palette_use() == PaletteUse::None {
+        prop_assert!(!matches!(palette_color, Some(PaletteColor::Token(_))), "a token without palette use");
+    }
     let _ = expression.eval_str(cx);
     let _ = expression.zoom_stops(0.0, 24.0);
     let _ = expression.zoom_stops(cx.zoom, cx.zoom);

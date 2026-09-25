@@ -4,6 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -27,7 +28,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme {
                 Box(Modifier.fillMaxSize()) {
                     val state = rememberLevelMapState(Camera(LngLat(-122.6765, 45.5231), 13.0))
-                    LevelMap(Modifier.fillMaxSize(), state)
+                    LevelMap(Modifier.fillMaxSize(), state, theme = if (isSystemInDarkTheme()) "dark" else null)
                     Text(
                         "Level ${Level.version}",
                         style = MaterialTheme.typography.labelMedium,

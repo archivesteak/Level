@@ -63,12 +63,42 @@ enum Slot {
     Corrupt,
 }
 
+/// A ready tile being rebuilt after a theme switch changed colours it bakes in. The old build keeps drawing until
+/// the new one is uploaded, so nothing flashes.
+enum Refresh {
+    /// Load it (again, after a failure) from this time.
+    Wanted {
+        retry_at_ns: u64,
+    },
+    Loading(LoadHandle),
+    Built(BuiltTile),
+}
+
 struct Entry {
     slot: Slot,
+    /// Only for [`Slot::Ready`] tiles.
+    refresh: Option<Refresh>,
     /// The frame this tile was last wanted or drawn in.
     last_used: u64,
     /// Failed attempts in a row (for the retry backoff).
     failures: u32,
+}
+
+impl Drop for Entry {
+    /// Forgetting a tile stops its loads.
+    fn drop(&mut self) {
+        if let Slot::Loading(handle) = &self.slot {
+            handle.cancel();
+        }
+        if let Some(Refresh::Loading(handle)) = &self.refresh {
+            handle.cancel();
+        }
+    }
+}
+
+/// The retry time after `failures` failed loads in a row.
+fn retry_at(now_ns: u64, failures: u32) -> u64 {
+    now_ns.saturating_add(RETRY_BASE_NS.saturating_mul(1 << failures.saturating_sub(1).min(6)).min(RETRY_MAX_NS))
 }
 
 /// Upload limits for one frame, shared by all maps and sources, so tile arrivals never cause a hitch.
@@ -115,24 +145,50 @@ impl Drop for TileSet {
 impl TileSet {
     /// Cancels every load and forgets every tile.
     pub fn clear(&mut self) {
-        for entry in self.entries.values() {
-            if let Slot::Loading(handle) = &entry.slot {
-                handle.cancel();
-            }
-        }
         self.entries.clear();
         self.wanted.clear();
         self.draw.clear();
         self.ready_bytes = 0;
     }
 
+    /// Rebuilds every tile, with the source's new build step: a theme switch changed colours the tiles bake in.
+    /// Tiles in view keep drawing until their rebuilds are uploaded; the others are dropped. Loads in flight restart.
+    /// The caller also gives the source a new generation, so results of the old build step are ignored.
+    pub fn refresh(&mut self) {
+        let shown: HashSet<TileId> = self.wanted.iter().chain(&self.draw).map(|t| t.id).collect();
+        let mut freed = 0;
+        self.entries.retain(|id, entry| match &entry.slot {
+            Slot::Ready(ready) if !shown.contains(id) => {
+                freed += ready.bytes();
+                false
+            }
+            Slot::Ready(_) => {
+                if let Some(Refresh::Loading(handle)) = entry.refresh.replace(Refresh::Wanted { retry_at_ns: 0 }) {
+                    handle.cancel();
+                }
+                true
+            }
+            Slot::Loading(_) | Slot::Built(_) => {
+                if let Slot::Loading(handle) = std::mem::replace(&mut entry.slot, Slot::Unavailable { retry_at_ns: 0 })
+                {
+                    handle.cancel();
+                }
+                entry.failures = 0;
+                true
+            }
+            Slot::Unavailable { .. } | Slot::Empty | Slot::Corrupt => true,
+        });
+        self.ready_bytes -= freed;
+    }
+
     /// Records the outcome of a load. Results for tiles that were cancelled meanwhile are dropped.
     pub fn loaded(&mut self, id: TileId, loaded: Loaded<BuiltTile>, now_ns: u64) {
         let Some(entry) = self.entries.get_mut(&id) else { return };
-        if !matches!(entry.slot, Slot::Loading(_)) {
+        let refreshing = matches!(entry.refresh, Some(Refresh::Loading(_)));
+        if !refreshing && !matches!(entry.slot, Slot::Loading(_)) {
             return;
         }
-        entry.slot = match loaded {
+        let slot = match loaded {
             Loaded::Data { value, .. } => {
                 entry.failures = 0;
                 Slot::Built(value)
@@ -143,43 +199,68 @@ impl TileSet {
             }
             Loaded::Unavailable(message) => {
                 entry.failures += 1;
-                let delay = RETRY_BASE_NS.saturating_mul(1 << (entry.failures - 1).min(6)).min(RETRY_MAX_NS);
+                let retry_at_ns = retry_at(now_ns, entry.failures);
                 log::debug!(
                     "tile {}/{}/{} unavailable ({message}); retrying in {} s",
                     id.z,
                     id.x,
                     id.y,
-                    delay / 1_000_000_000
+                    (retry_at_ns - now_ns) / 1_000_000_000
                 );
-                Slot::Unavailable { retry_at_ns: now_ns.saturating_add(delay) }
+                Slot::Unavailable { retry_at_ns }
             }
             Loaded::Corrupt(message) => {
                 log::warn!("tile {}/{}/{} is bad and won't be drawn: {message}", id.z, id.x, id.y);
                 Slot::Corrupt
             }
         };
+        if !refreshing {
+            entry.slot = slot;
+            return;
+        }
+        entry.refresh = match slot {
+            Slot::Built(built) => Some(Refresh::Built(built)),
+            // The old build keeps drawing until a retry succeeds.
+            Slot::Unavailable { retry_at_ns } => Some(Refresh::Wanted { retry_at_ns }),
+            // The tile has no (readable) data any more.
+            gone => {
+                if let Slot::Ready(ready) = std::mem::replace(&mut entry.slot, gone) {
+                    self.ready_bytes -= ready.bytes();
+                }
+                None
+            }
+        };
     }
 
-    /// Uploads built tiles, most wanted first, within `budget`. Returns whether any are still waiting.
+    /// Uploads built tiles and rebuilds, most wanted first, within `budget`. Returns whether any are still waiting.
     pub fn upload(&mut self, ctx: &GpuContext, arena: &mut GeometryArena, budget: &mut UploadBudget) -> bool {
         let mut waiting = false;
         for wanted in &self.wanted {
             let Some(entry) = self.entries.get_mut(&wanted.id) else { continue };
-            if !matches!(entry.slot, Slot::Built(_)) {
+            let rebuilt = matches!(entry.refresh, Some(Refresh::Built(_)));
+            if !rebuilt && !matches!(entry.slot, Slot::Built(_)) {
                 continue;
             }
             if budget.spent() {
                 waiting = true;
                 break;
             }
-            let Slot::Built(built) = std::mem::replace(&mut entry.slot, Slot::Empty) else { unreachable!() };
+            let built = if rebuilt {
+                let Some(Refresh::Built(built)) = entry.refresh.take() else { unreachable!() };
+                built
+            } else {
+                let Slot::Built(built) = std::mem::replace(&mut entry.slot, Slot::Empty) else { unreachable!() };
+                built
+            };
             let mesh = built.mesh.map(|prepared| arena.upload(ctx, prepared));
             let ready = ReadyTile { mesh, layers: built.layers };
             let bytes = ready.bytes();
+            if let Slot::Ready(old) = std::mem::replace(&mut entry.slot, Slot::Ready(ready)) {
+                self.ready_bytes -= old.bytes();
+            }
             self.ready_bytes += bytes;
             budget.tiles -= 1;
             budget.bytes = budget.bytes.saturating_sub(bytes);
-            entry.slot = Slot::Ready(ready);
         }
         waiting
     }
@@ -198,22 +279,22 @@ impl TileSet {
         transform.covering_tiles_into(options, &mut self.wanted);
         let wanted: HashSet<TileId> = self.wanted.iter().map(|w| w.id).collect();
 
-        // Loads for tiles that left the view stop, and built-but-unwanted tiles are dropped.
+        // Loads for tiles that left the view stop (dropping an entry cancels its loads), and built-but-unwanted tiles
+        // are dropped.
         self.entries.retain(|id, entry| match &entry.slot {
-            Slot::Loading(handle) if !wanted.contains(id) => {
-                handle.cancel();
-                false
-            }
-            Slot::Built(_) => wanted.contains(id),
+            Slot::Loading(_) | Slot::Built(_) => wanted.contains(id),
             _ => true,
         });
 
-        // Start what's missing, nearest first.
+        // Start what's missing, and rebuilds, nearest first.
         let mut result = UpdateResult { next_retry_ns: None, complete: true };
+        let mut next_retry: Option<u64> = None;
+        let mut retry = |at: u64| next_retry = Some(next_retry.map_or(at, |t: u64| t.min(at)));
         for (rank, tile) in self.wanted.iter().enumerate() {
             let priority = 1_000_000 - rank as i32;
             let entry = self.entries.entry(tile.id).or_insert_with(|| Entry {
                 slot: Slot::Unavailable { retry_at_ns: 0 },
+                refresh: None,
                 last_used: frame,
                 failures: 0,
             });
@@ -222,13 +303,23 @@ impl TileSet {
                 if now_ns >= retry_at_ns {
                     entry.slot = Slot::Loading(load(tile.id, priority));
                 } else {
-                    result.next_retry_ns = Some(result.next_retry_ns.map_or(retry_at_ns, |t| t.min(retry_at_ns)));
+                    retry(retry_at_ns);
                 }
             }
-            if matches!(entry.slot, Slot::Loading(_) | Slot::Built(_) | Slot::Unavailable { .. }) {
+            if let Some(Refresh::Wanted { retry_at_ns }) = entry.refresh {
+                if now_ns >= retry_at_ns {
+                    entry.refresh = Some(Refresh::Loading(load(tile.id, priority)));
+                } else {
+                    retry(retry_at_ns);
+                }
+            }
+            if entry.refresh.is_some()
+                || matches!(entry.slot, Slot::Loading(_) | Slot::Built(_) | Slot::Unavailable { .. })
+            {
                 result.complete = false;
             }
         }
+        result.next_retry_ns = next_retry;
 
         // What to draw: each wanted tile, or its stand-ins.
         let mut draw: Vec<WrappedTileId> = Vec::with_capacity(self.wanted.len());
@@ -277,6 +368,29 @@ impl TileSet {
             if let Some(entry) = self.entries.get_mut(&tile.id) {
                 entry.last_used = frame;
             }
+        }
+        // Tiles waiting for a rebuild only stay while they're in view: out of view, their old colours would show if
+        // they came back as stand-ins. Stand-ins don't get rebuilt.
+        if self.entries.values().any(|e| e.refresh.is_some()) {
+            let drawn: HashSet<TileId> = draw.iter().map(|t| t.id).collect();
+            let mut freed = 0;
+            self.entries.retain(|id, entry| {
+                if entry.refresh.is_none() || wanted.contains(id) {
+                    return true;
+                }
+                if !drawn.contains(id) {
+                    if let Slot::Ready(ready) = &entry.slot {
+                        freed += ready.bytes();
+                    }
+                    return false;
+                }
+                if let Some(Refresh::Loading(handle)) = &entry.refresh {
+                    handle.cancel();
+                    entry.refresh = Some(Refresh::Wanted { retry_at_ns: 0 });
+                }
+                true
+            });
+            self.ready_bytes -= freed;
         }
         // Coarsest first: finer tiles get the higher clip ids and win where they overlap.
         draw.sort_unstable_by_key(|t| (t.id.z, t.wrap, t.id.x, t.id.y));

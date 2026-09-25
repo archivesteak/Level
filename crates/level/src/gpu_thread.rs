@@ -17,22 +17,23 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use level_core::bucket::Builder;
+use level_core::bucket::{Builder, MeshKind, Part};
 use level_geo::{
-    Camera, CameraController, DVec2, PlatformGesture, Pointer, TileCoverOptions, TileId, TouchEvent, TouchKind,
-    Viewport,
+    Camera, CameraController, CubicBezier, DVec2, Easing, PlatformGesture, Pointer, TileCoverOptions, TileId,
+    TouchEvent, TouchKind, Viewport,
 };
 use level_render::{
     Acquired, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image, LayerDraw,
     MapRenderer, OffscreenTarget, Pipelines, SurfaceTarget, TILE_EXTENT, TileDraw,
 };
+use level_style::Palette;
 use parking_lot::Mutex;
 
 use crate::clock;
 use crate::engine::{Event, FrameClock, MapId, Shared, Snapshot};
 use crate::loader::{Build, Done, LoadHandle, LoadRequest, Loaded};
 use crate::source::{self, Resolved};
-use crate::style::{CompiledStyle, LayerDraw as StyleDraw, MapStyle, TileSource};
+use crate::style::{CompiledSource, CompiledStyle, DrawKind, LayerUniforms, MapStyle, SourceTiles};
 use crate::surface::SurfaceSource;
 use crate::tiles::{BuiltTile, TileSet, UploadBudget};
 
@@ -82,6 +83,7 @@ pub(crate) enum Msg {
     DetachSurface { map: MapId, done: Sender<()> },
     SetBackground { map: MapId, rgba: [f32; 4] },
     SetStyle { map: MapId, style: Box<MapStyle> },
+    SetTheme { map: MapId, theme: Option<String>, animated: bool },
     JumpTo { map: MapId, camera: Camera },
     Touch { map: MapId, touch: OwnedTouch },
     Gesture { map: MapId, gesture: PlatformGesture, time_ns: u64 },
@@ -97,6 +99,8 @@ pub(crate) enum Msg {
 
 /// One source of one map.
 struct SourceState {
+    /// Unique per map for each (re)build of the source; load results carry it, so stale ones are dropped.
+    generation: u64,
     resolved: Option<Resolved>,
     /// The TileJSON load in flight.
     pending: Option<LoadHandle>,
@@ -123,6 +127,28 @@ struct PendingSnapshot {
     done: Sender<Result<Snapshot, String>>,
 }
 
+/// A theme switch in progress: the palette cross-fades (`docs/STYLE.md` §11).
+struct PaletteFade {
+    from: Arc<Palette>,
+    to: Arc<Palette>,
+    /// Set by the first frame, so the fade starts when it's first shown.
+    start_ns: Option<u64>,
+    duration_ns: u64,
+}
+
+impl PaletteFade {
+    /// The eased progress at `now_ns`, 0–1.
+    fn progress(&mut self, now_ns: u64) -> f64 {
+        let start = *self.start_ns.get_or_insert(now_ns);
+        if self.duration_ns == 0 {
+            return 1.0;
+        }
+        let t = (now_ns.saturating_sub(start) as f64 / self.duration_ns as f64).min(1.0);
+        // Ease in and out: bezier(0.42, 0, 0.58, 1).
+        Easing::CubicBezier(CubicBezier::new(0.42, 0.0, 0.58, 1.0)).ease(t)
+    }
+}
+
 struct MapState {
     target: Option<SurfaceTarget>,
     /// The window a desktop surface draws on, kept alive until after the surface (so declared after it).
@@ -139,7 +165,10 @@ struct MapState {
     camera_out: Arc<Mutex<Camera>>,
     style: Option<CompiledStyle>,
     sources: Vec<SourceState>,
-    /// Bumped on every style change, so results for the old style are dropped.
+    /// The palette this frame draws with: the style's, or a blend while a theme switch fades.
+    palette: Arc<Palette>,
+    palette_fade: Option<PaletteFade>,
+    /// The last generation given to a source.
     generation: u64,
     dirty: bool,
     /// Frames are wanted until this is false (animations, uploads waiting).
@@ -165,6 +194,8 @@ impl MapState {
             camera_out: camera,
             style: None,
             sources: Vec::new(),
+            palette: Arc::default(),
+            palette_fade: None,
             generation: 0,
             dirty: true,
             moving: false,
@@ -186,9 +217,15 @@ impl MapState {
         (self.dirty || self.moving) && (self.target.is_some() || !self.snapshots.is_empty())
     }
 
-    /// Every source is resolved and every tile the view wants has arrived.
+    /// Every source is resolved, every tile the view wants has arrived, and no theme switch is fading.
     fn is_complete(&self) -> bool {
-        self.sources.iter().all(|s| s.resolved.is_some() && s.complete)
+        self.palette_fade.is_none() && self.sources.iter().all(|s| s.resolved.is_some() && s.complete)
+    }
+
+    /// A new generation for a source's loads.
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
     }
 
     /// Lets go of the surface, then of the window it was on.
@@ -362,6 +399,11 @@ impl GpuThread {
                     set_style(state, &style, &self.arena);
                 }
             }
+            Msg::SetTheme { map, theme, animated } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    set_theme(state, theme.as_deref(), animated, &self.arena);
+                }
+            }
             Msg::JumpTo { map, camera } => {
                 if let Some(state) = self.maps.get_mut(&map) {
                     state.controller.jump_to(camera);
@@ -388,8 +430,8 @@ impl GpuThread {
             }
             Msg::TileLoaded { map, generation, source, tile, loaded } => {
                 if let Some(state) = self.maps.get_mut(&map)
-                    && state.generation == generation
                     && let Some(source) = state.sources.get_mut(source)
+                    && source.generation == generation
                 {
                     source.tiles.loaded(tile, loaded, clock::now_ns());
                     state.dirty = true;
@@ -397,8 +439,8 @@ impl GpuThread {
             }
             Msg::SourceLoaded { map, generation, source, loaded } => {
                 if let Some(state) = self.maps.get_mut(&map)
-                    && state.generation == generation
                     && let Some(source) = state.sources.get_mut(source)
+                    && source.generation == generation
                 {
                     source.pending = None;
                     match loaded {
@@ -539,42 +581,93 @@ fn source_failed(source: &mut SourceState, message: &str) {
     source.retry_at_ns = Some(clock::now_ns().saturating_add(delay));
 }
 
+/// The worker step that builds a tile of `source`.
+fn tile_build(source: &CompiledSource, arena: &GeometryArena) -> Build<BuiltTile> {
+    let spec = source.build.clone();
+    let allocator = arena.allocator().clone();
+    Arc::new(move |key, bytes| {
+        let buckets = BUILDER
+            .with(|builder| builder.borrow_mut().build(&spec, bytes, f64::from(key.z)))
+            .map_err(|e| e.to_string())?;
+        let layers = buckets.layers.into_iter().filter(|r| r.part == Part::Fill && r.kind == MeshKind::Fill).collect();
+        let mesh = allocator.prepare_fill(buckets.fill.vertices, buckets.fill.indices);
+        Ok(BuiltTile { mesh, layers })
+    })
+}
+
 fn set_style(state: &mut MapState, style: &MapStyle, arena: &GeometryArena) {
-    state.generation += 1;
     state.sources.clear(); // cancels every load of the old style
     let compiled = CompiledStyle::compile(style);
-    state.sources = compiled
-        .sources
-        .iter()
-        .map(|source| {
-            let resolved = match &source.spec.tiles {
-                TileSource::Template { url, min_zoom, max_zoom } => {
-                    Some(Resolved::from_template(url, *min_zoom, *max_zoom))
-                }
-                TileSource::TileJson { .. } => None,
-            };
-            let spec = source.build.clone();
-            let allocator = arena.allocator().clone();
-            let build: Build<BuiltTile> = Arc::new(move |_, bytes| {
-                let buckets =
-                    BUILDER.with(|builder| builder.borrow_mut().build(&spec, bytes)).map_err(|e| e.to_string())?;
-                let mesh = allocator.prepare_fill(buckets.fill.vertices, buckets.fill.indices);
-                Ok(BuiltTile { mesh, layers: buckets.fill_layers })
-            });
-            SourceState {
-                resolved,
-                pending: None,
-                retry_at_ns: None,
-                failures: 0,
-                tiles: TileSet::default(),
-                complete: false,
-                build,
+    for source in &compiled.sources {
+        let resolved = match &source.tiles {
+            SourceTiles::Templates(urls) => {
+                Some(Resolved::from_templates(urls.clone(), 0, 14).with_zoom_range(source.min_zoom, source.max_zoom))
             }
-        })
-        .collect();
+            SourceTiles::TileJson(_) => None,
+        };
+        let generation = state.next_generation();
+        state.sources.push(SourceState {
+            generation,
+            resolved,
+            pending: None,
+            retry_at_ns: None,
+            failures: 0,
+            tiles: TileSet::default(),
+            complete: false,
+            build: tile_build(source, arena),
+        });
+    }
+    state.palette = compiled.palette.clone();
+    state.palette_fade = None;
     state.style = Some(compiled);
     state.presented_complete = false;
     state.dirty = true;
+}
+
+/// Shows the style in another theme (`docs/STYLE.md` §6, §11): when `animated`, the palette cross-fades over the
+/// style's transition. Tiles keep their geometry, since per-feature colours that pick a token hold the token; only
+/// sources whose tiles bake palette colours in are rebuilt, and they keep drawing until then.
+fn set_theme(state: &mut MapState, theme: Option<&str>, animated: bool, arena: &GeometryArena) {
+    let Some(style) = state.style.as_ref().map(|s| s.style.clone()) else { return };
+    if style.theme() == theme {
+        return;
+    }
+    let compiled = CompiledStyle::compile(&style.with_theme(theme));
+    for index in 0..state.sources.len() {
+        let Some(spec) = compiled.sources.get(index) else { break };
+        let generation = if spec.bakes_palette { Some(state.next_generation()) } else { None };
+        let source = &mut state.sources[index];
+        source.build = tile_build(spec, arena);
+        if let Some(generation) = generation {
+            source.generation = generation;
+            source.tiles.refresh();
+        }
+    }
+    let duration_ns = if animated { u64::from(compiled.style.document().transition_ms()) * 1_000_000 } else { 0 };
+    state.palette_fade = (duration_ns > 0).then(|| PaletteFade {
+        from: state.palette.clone(),
+        to: compiled.palette.clone(),
+        start_ns: None,
+        duration_ns,
+    });
+    if state.palette_fade.is_none() {
+        state.palette = compiled.palette.clone();
+    }
+    state.style = Some(compiled);
+    state.dirty = true;
+}
+
+/// Advances a theme cross-fade to `frame_time_ns`. Returns whether it's still fading.
+fn fade_palette(state: &mut MapState, frame_time_ns: u64) -> bool {
+    let Some(fade) = &mut state.palette_fade else { return false };
+    let t = fade.progress(frame_time_ns);
+    if t >= 1.0 {
+        state.palette = fade.to.clone();
+        state.palette_fade = None;
+        return false;
+    }
+    state.palette = Arc::new(Palette::lerp(&fade.from, &fade.to, t as f32));
+    true
 }
 
 /// Everything before drawing: camera, sources, uploads and tile choice. Sets the map's timers and `moving`.
@@ -597,15 +690,16 @@ fn prepare(
     let mut deadline = state.controller.next_deadline();
     let mut waiting_uploads = false;
     let transform = state.controller.transform().clone();
-    let generation = state.generation;
+    let fading = fade_palette(state, frame_time_ns);
 
     for (index, source) in state.sources.iter_mut().enumerate() {
         let Some(style) = &state.style else { break };
-        let spec = &style.sources[index].spec;
+        let spec = &style.sources[index];
+        let generation = source.generation;
         // Resolve the source (TileJSON), retrying on failure.
         if source.resolved.is_none()
             && source.pending.is_none()
-            && let TileSource::TileJson { url } = &spec.tiles
+            && let SourceTiles::TileJson(url) = &spec.tiles
         {
             if source.retry_at_ns.is_none_or(|at| now_ns >= at) {
                 source.retry_at_ns = None;
@@ -613,7 +707,10 @@ fn prepare(
                     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let request =
                     LoadRequest { key: source::tilejson_key(&spec.id, unix_s), url: url.clone(), priority: i32::MAX };
-                let build: Build<Resolved> = Arc::new(|_, bytes| Resolved::from_tilejson(bytes));
+                let (min_zoom, max_zoom) = (spec.min_zoom, spec.max_zoom);
+                let build: Build<Resolved> = Arc::new(move |_, bytes| {
+                    Resolved::from_tilejson(bytes).map(|r| r.with_zoom_range(min_zoom, max_zoom))
+                });
                 let sender = sender.clone();
                 let done: Done<Resolved> = Arc::new(move |loaded| {
                     let _ = sender.send(Msg::SourceLoaded { map: id, generation, source: index, loaded });
@@ -656,7 +753,7 @@ fn prepare(
         deadline = Some(deadline.map_or(snapshot.deadline_ns, |d| d.min(snapshot.deadline_ns)));
     }
     state.deadline_ns = deadline;
-    state.moving = animating || waiting_uploads;
+    state.moving = animating || waiting_uploads || fading;
 }
 
 enum DrawOutcome {
@@ -674,6 +771,8 @@ enum DrawOutcome {
 struct Scene<'a> {
     controller: &'a CameraController,
     style: Option<&'a CompiledStyle>,
+    /// The theme's palette, or a blend during a switch.
+    palette: &'a Palette,
     sources: &'a [SourceState],
     background: Option<[f32; 4]>,
     pixel_ratio: f32,
@@ -700,7 +799,7 @@ fn draw(
     state: &mut MapState,
 ) -> DrawOutcome {
     let complete = state.is_complete();
-    let MapState { target, renderer, pixel_ratio, background, controller, style, sources, .. } = state;
+    let MapState { target, renderer, pixel_ratio, background, controller, style, palette, sources, .. } = state;
     let Some(target) = target else { return DrawOutcome::Skipped };
     let surface_frame = match target.acquire(ctx) {
         Acquired::Frame(frame) => frame,
@@ -709,8 +808,14 @@ fn draw(
         Acquired::Lost => return DrawOutcome::Lost,
     };
     let renderer = renderer_for(ctx, pipelines, renderer, target.format());
-    let scene =
-        Scene { controller, style: style.as_ref(), sources, background: *background, pixel_ratio: *pixel_ratio };
+    let scene = Scene {
+        controller,
+        style: style.as_ref(),
+        palette: palette.as_ref(),
+        sources,
+        background: *background,
+        pixel_ratio: *pixel_ratio,
+    };
     let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("level frame") });
     encode(ctx, arena, renderer, &scene, &target.views(&surface_frame), &mut encoder);
     ctx.queue.submit([encoder.finish()]);
@@ -745,11 +850,17 @@ fn render_snapshot(
     pipelines: &mut HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
     state: &mut MapState,
 ) -> Result<Image, String> {
-    let MapState { snapshot_renderer, size, pixel_ratio, background, controller, style, sources, .. } = state;
+    let MapState { snapshot_renderer, size, pixel_ratio, background, controller, style, palette, sources, .. } = state;
     let target = OffscreenTarget::new(ctx, size.0, size.1);
     let renderer = renderer_for(ctx, pipelines, snapshot_renderer, target.format());
-    let scene =
-        Scene { controller, style: style.as_ref(), sources, background: *background, pixel_ratio: *pixel_ratio };
+    let scene = Scene {
+        controller,
+        style: style.as_ref(),
+        palette: palette.as_ref(),
+        sources,
+        background: *background,
+        pixel_ratio: *pixel_ratio,
+    };
     let mut encoder =
         ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("level snapshot") });
     encode(ctx, arena, renderer, &scene, &target.views(), &mut encoder);
@@ -766,7 +877,7 @@ fn encode(
     views: &FrameViews<'_>,
     encoder: &mut wgpu::CommandEncoder,
 ) {
-    let Scene { controller, style, sources, background, pixel_ratio } = *scene;
+    let Scene { controller, style, palette, sources, background, pixel_ratio } = *scene;
     let transform = controller.transform();
     let zoom = transform.camera().zoom as f32;
     // Frame tiles, one clip group per source.
@@ -785,14 +896,23 @@ fn encode(
         groups.push(start..tiles.len() as u32);
     }
     let mut layers: Vec<LayerDraw> = Vec::new();
+    let mut style_clear = None;
     if let Some(style) = style {
-        for layer in &style.layers {
+        let zoom = f64::from(zoom);
+        for (i, layer) in style.layers.iter().enumerate() {
             if zoom < layer.min_zoom || zoom >= layer.max_zoom {
                 continue;
             }
-            match layer.draw {
-                StyleDraw::Fill { source, color } => {
+            let uniforms = style.uniforms(layer, zoom, zoom.floor(), palette);
+            match (layer.draw, uniforms) {
+                // The bottom background is the clear colour when it's opaque.
+                (DrawKind::Background, LayerUniforms::Background(color)) if i == 0 && color[3] >= 1.0 => {
+                    style_clear = Some(color);
+                }
+                (DrawKind::Fill { source, per_feature: false, .. }, LayerUniforms::Fill { fill, .. }) => {
                     let Some(group) = groups.get(source) else { continue };
+                    let [r, g, b, a] = fill.color;
+                    let color = [r, g, b, a * fill.opacity];
                     let draws = sources[source]
                         .tiles
                         .draw_list()
@@ -804,10 +924,12 @@ fn encode(
                         .collect();
                     layers.push(LayerDraw::Fill { group: source as u32, color, draws });
                 }
+                // Lines, outlines, per-feature paint and translucent backgrounds need the L2 renderer.
+                _ => {}
             }
         }
     }
-    let clear = background.or(style.map(|s| s.background)).unwrap_or(DEFAULT_BACKGROUND);
+    let clear = background.or(style_clear).unwrap_or(DEFAULT_BACKGROUND);
     let frame =
         Frame { clear, pixel_ratio, world: transform.world_matrix(), tiles: &tiles, groups: &groups, layers: &layers };
     renderer.render(ctx, arena, encoder, views, &frame);

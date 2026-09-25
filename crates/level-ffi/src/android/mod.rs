@@ -315,6 +315,46 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_mapSetStyleBuiltin
     unsafe { map(handle) }.map.set_style(style);
 }
 
+/// `mapSetStyleJson(map, jsonc)`: shows a Level Style document; returns null, or every problem found (the map then
+/// keeps its style).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapSetStyleJson<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    jsonc: JString<'caller>,
+) -> JString<'caller> {
+    env.with_env(|env| -> jni::errors::Result<JString<'caller>> {
+        match MapStyle::from_jsonc(&jsonc.try_to_string(env)?) {
+            Ok(style) => {
+                // SAFETY: live map handle.
+                unsafe { map(handle) }.map.set_style(style);
+                Ok(JString::null())
+            }
+            Err(error) => env.new_string(error.to_string()),
+        }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `mapSetTheme(map, theme, animated)`: a null theme is the style's base palette.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapSetTheme<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    theme: JString<'caller>,
+    animated: jboolean,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let theme = if theme.is_null() { None } else { Some(theme.try_to_string(env)?) };
+        // SAFETY: live map handle.
+        unsafe { map(handle) }.map.set_theme(theme.as_deref(), animated);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
+}
+
 /// `mapCamera(map, out)`: writes `[lng, lat, zoom, bearing, pitch]` into `out` (at least 5 long).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monogon_level_internal_Native_mapCamera<'caller>(

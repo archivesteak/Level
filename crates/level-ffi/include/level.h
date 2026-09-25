@@ -280,6 +280,25 @@ void lvl_map_set_background(const struct LvlMap *map, float r, float g, float b,
 // `map` must be a live map.
 void lvl_map_set_style_builtin(const struct LvlMap *map, enum LvlStyle style);
 
+// Shows a Level Style document (JSONC, UTF-8; `docs/STYLE.md`) in its base palette. Returns false when the document
+// has errors: the map keeps its style and, if `error` isn't null, `*error` gets every problem found, with lines and
+// hints (free it with `lvl_string_free`). On success `*error` is set to null. Warnings don't fail.
+//
+// # Safety
+// `map` must be a live map; `jsonc` null (an error) or a valid NUL-terminated string; `error` null or writable.
+bool lvl_map_set_style_json(const struct LvlMap *map,
+                            const char *jsonc,
+                            char **error);
+
+// Shows the style in theme `theme` (UTF-8), or its base palette when `theme` is null (unknown names show the base
+// palette too). When `animated`, every colour cross-fades over the style's `transition`. Geometry isn't rebuilt.
+//
+// # Safety
+// `map` must be a live map; `theme` null or a valid NUL-terminated string.
+void lvl_map_set_theme(const struct LvlMap *map,
+                       const char *theme,
+                       bool animated);
+
 // Writes the camera as of the last frame to `out`. Returns false (and leaves `out` alone) if `out` is null.
 //
 // # Safety

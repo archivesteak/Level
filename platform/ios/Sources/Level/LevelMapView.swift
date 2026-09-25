@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreLocation
 import LevelCore
+import os
 import QuartzCore
 import UIKit
 
@@ -40,17 +41,15 @@ public struct LevelCamera: Equatable, Sendable {
     }
 }
 
-/// A style that ships with Level.
-public enum LevelStyle: Sendable {
-    /// Level Light: a quiet, neutral base map.
+/// What a map draws: a style that ships with Level, or a Level Style document.
+public enum LevelStyle: Equatable, Sendable {
+    /// Level Light: a quiet, neutral base map. Its `dark` theme is Level Dark.
     case light
-
-    var native: LvlStyle {
-        switch self {
-        case .light: LVL_STYLE_LIGHT
-        }
-    }
+    /// A Level Style document (JSONC; see Level's `docs/STYLE.md`).
+    case json(String)
 }
+
+private let styleLogger = Logger(subsystem: "com.monogon.level", category: "style")
 
 /// A picture of a map, from `LevelMapView.snapshot(timeout:)`.
 public struct LevelSnapshot: @unchecked Sendable {
@@ -91,10 +90,23 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
         didSet { applyBackground() }
     }
 
-    /// What the map draws.
+    /// What the map draws. A new style starts in the current `theme`. A style with errors isn't shown: `onStyleError`
+    /// gets every problem found, and the map keeps its previous style.
     public var style: LevelStyle = .light {
-        didSet { lvl_map_set_style_builtin(handle.pointer, style.native) }
+        didSet { applyStyle() }
     }
+
+    /// One of the style's themes (nil: its base palette), for example `"dark"`. Setting it cross-fades every colour;
+    /// see `setTheme(_:animated:)`.
+    public var theme: String? {
+        get { shownTheme }
+        set { setTheme(newValue, animated: true) }
+    }
+
+    /// Receives every problem of a style that couldn't be shown. By default they're logged.
+    public var onStyleError: ((String) -> Void)?
+
+    private var shownTheme: String?
 
     /// The camera as of the last frame drawn.
     public var camera: LevelCamera {
@@ -107,18 +119,56 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
     public var onTap: ((CGPoint) -> Void)?
 
     public init(frame: CGRect = .zero, camera: LevelCamera = .world, style: LevelStyle = .light,
-                engine: LevelEngine = .shared) {
+                theme: String? = nil, engine: LevelEngine = .shared) {
         handle = MapHandle(engine: engine.handle, camera: camera)
         self.style = style
+        shownTheme = theme
         super.init(frame: frame)
         isOpaque = true
         isMultipleTouchEnabled = true
         let layer = self.layer as! CAMetalLayer
         layer.isOpaque = true
         layer.framebufferOnly = true
-        lvl_map_set_style_builtin(handle.pointer, style.native)
+        applyStyle()
         applyBackground()
         installGestures()
+    }
+
+    /// Shows the style in `theme` (nil: its base palette), cross-fading every colour over the style's transition when
+    /// `animated`. Geometry isn't rebuilt.
+    public func setTheme(_ theme: String?, animated: Bool) {
+        guard theme != shownTheme else { return }
+        shownTheme = theme
+        applyTheme(animated: animated)
+    }
+
+    private func applyStyle() {
+        switch style {
+        case .light:
+            lvl_map_set_style_builtin(handle.pointer, LVL_STYLE_LIGHT)
+        case .json(let document):
+            var error: UnsafeMutablePointer<CChar>?
+            let shown = document.withCString { lvl_map_set_style_json(handle.pointer, $0, &error) }
+            guard shown else {
+                let message = error.map { String(cString: $0) } ?? "the style couldn't be read"
+                lvl_string_free(error)
+                if let onStyleError {
+                    onStyleError(message)
+                } else {
+                    styleLogger.error("style not shown:\n\(message, privacy: .public)")
+                }
+                return
+            }
+        }
+        applyTheme(animated: false)
+    }
+
+    private func applyTheme(animated: Bool) {
+        if let shownTheme {
+            shownTheme.withCString { lvl_map_set_theme(handle.pointer, $0, animated) }
+        } else {
+            lvl_map_set_theme(handle.pointer, nil, animated)
+        }
     }
 
     @available(*, unavailable)

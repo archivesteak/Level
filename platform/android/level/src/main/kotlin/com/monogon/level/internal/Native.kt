@@ -41,6 +41,12 @@ internal object Native {
     /** [style]: 0 is Level Light. */
     @JvmStatic external fun mapSetStyleBuiltin(map: Long, style: Int)
 
+    /** Shows a Level Style document. Returns null, or every problem found (the map then keeps its style). */
+    @JvmStatic external fun mapSetStyleJson(map: Long, jsonc: String): String?
+
+    /** Shows the style in [theme] (null: its base palette), cross-fading when [animated]. */
+    @JvmStatic external fun mapSetTheme(map: Long, theme: String?, animated: Boolean)
+
     /** Writes `[lng, lat, zoom, bearing, pitch]` into [out] (size ≥ 5). */
     @JvmStatic external fun mapCamera(map: Long, out: DoubleArray)
     @JvmStatic external fun mapJumpTo(map: Long, lng: Double, lat: Double, zoom: Double, bearing: Double, pitch: Double)

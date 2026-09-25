@@ -9,8 +9,7 @@ use std::time::Duration;
 
 use level::{
     Camera, Engine, EngineConfig, FetchCompletion, FetchRequest, FetchResult, Fetcher, GesturePhase, GpuOptions, Image,
-    LayerKind, LayerSpec, LngLat, Map, MapStyle, PlatformGesture, Pointer, RequestId, SourceSpec, TileSource,
-    TouchEvent, TouchKind,
+    LngLat, Map, MapStyle, PlatformGesture, Pointer, RequestId, TouchEvent, TouchKind,
 };
 use parking_lot::Mutex;
 
@@ -60,26 +59,21 @@ impl Fetcher for Silent {
     fn cancel(&self, _id: RequestId) {}
 }
 
-fn rgba([r, g, b]: [u8; 3]) -> [f32; 4] {
-    [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0]
-}
-
 /// Water, parks and buildings in pure colours, so every pixel says what it shows.
 fn style() -> MapStyle {
-    let fill = |id: &str, color: [u8; 3]| LayerSpec {
-        id: id.into(),
-        min_zoom: 0.0,
-        max_zoom: 24.0,
-        kind: LayerKind::Fill { source: "fixtures".into(), source_layer: id.into(), color: rgba(color), filter: None },
-    };
-    MapStyle {
-        background: rgba(BACKGROUND),
-        sources: vec![SourceSpec {
-            id: "fixtures".into(),
-            tiles: TileSource::Template { url: "fixture://{z}/{x}/{y}".into(), min_zoom: 10, max_zoom: 14 },
-        }],
-        layers: vec![fill("water", WATER), fill("park", PARK), fill("building", BUILDING)],
-    }
+    MapStyle::from_jsonc(
+        r##"{
+          "version": 1,
+          "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+          "layers": [
+            { "id": "background", "type": "background", "color": "#ffffff" },
+            { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "#0000ff" },
+            { "id": "park", "type": "fill", "source": "fixtures", "source_layer": "park", "color": "#00ff00" },
+            { "id": "building", "type": "fill", "source": "fixtures", "source_layer": "building", "color": "#ff0000" }
+          ]
+        }"##,
+    )
+    .expect("valid style")
 }
 
 /// The north-west corner of tile `z/x/y`.
@@ -250,6 +244,83 @@ fn rotation_and_wheel_zoom_turn_around_their_anchor() {
         uniform.then_some(want)
     });
     assert!(share > 0.99, "only {:.2}% of pixels scaled around the cursor", share * 100.0);
+}
+
+/// The fixture style in palette tokens, with a `dark` theme and a slow transition. Residential landuse computes its
+/// colour with tokens, so the source's tiles bake the palette in and get rebuilt on theme switches.
+fn themed_style() -> MapStyle {
+    MapStyle::from_jsonc(
+        r##"{
+          "version": 1,
+          "transition": 3000,
+          "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+          "colors": { "land": "#ffffff", "water": "#0000ff", "park": "#00ff00", "building": "#ff0000" },
+          "themes": { "dark": { "land": "#000000", "water": "#000080", "park": "#008000", "building": "#800000" } },
+          "layers": [
+            { "id": "background", "type": "background", "color": "@land" },
+            { "id": "residential", "type": "fill", "source": "fixtures", "source_layer": "landuse",
+              "filter": "class == 'residential'", "color": "class == 'residential' ? mix(@land, @water, 0.5) : @park" },
+            { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "@water" },
+            { "id": "park", "type": "fill", "source": "fixtures", "source_layer": "park", "color": "@park" },
+            { "id": "building", "type": "fill", "source": "fixtures", "source_layer": "building", "color": "@building" }
+          ]
+        }"##,
+    )
+    .expect("valid style")
+}
+
+#[test]
+fn themes_cross_fade_every_colour() {
+    let engine = engine(Arc::new(Fixtures));
+    let map = engine.create_map(downtown());
+    map.resize(SIZE, SIZE, 1.0);
+    map.set_style(themed_style());
+    let light = snapshot(&map, "theme-light");
+    // Same pictures as the plain style: the base palette has its colours.
+    assert_eq!(light.rgba, snapshot_of(&engine, style(), "theme-plain").rgba);
+
+    // Mid-switch, every colour is on its way from the light palette to the dark one.
+    map.set_theme(Some("dark"), true);
+    let mid = map.snapshot(Duration::from_millis(600)).expect("snapshot");
+    save("theme-mid", &mid.image);
+    assert!(!mid.complete, "a 3 s cross-fade is still running");
+    let [_, _, blue] = pixel(&mid.image, SIZE - 2, SIZE - 2);
+    assert!(blue > 128 && blue < 255, "the river is between light and dark: {blue}");
+    let land = pixel(&mid.image, 1, 1);
+    assert!(light.rgba[..3] != land[..] && land != [0, 0, 0], "the land is fading: {land:?}");
+
+    // The fade ends on exactly the dark palette.
+    let dark = snapshot(&map, "theme-dark");
+    let dark_colors = [[0, 0, 0], [0, 0, 128], [0, 128, 0], [128, 0, 0]];
+    assert_eq!(pixel(&dark, SIZE - 2, SIZE - 2), [0, 0, 128]);
+    let pure: usize = dark_colors.iter().map(|&c| count(&dark, c)).sum();
+    assert!(pure * 100 > (SIZE * SIZE) as usize * 90, "only {pure} px are dark style colours");
+    // Everything that was light water is dark water now, and so on for each colour.
+    let share = agreement(&dark, 0, |x, y| {
+        let before = pixel(&light, x, y);
+        [BACKGROUND, WATER, PARK, BUILDING].iter().position(|&c| c == before).map(|i| dark_colors[i])
+    });
+    assert!(share > 0.999, "only {:.2}% of pixels took their dark colour", share * 100.0);
+
+    // Back to the base palette at once: the very same pixels as before, in the first frame (the rebuilt tiles keep
+    // drawing until theirs arrive, and draw the same). Asking for the current theme changes nothing.
+    map.set_theme(None, false);
+    map.set_theme(None, true);
+    let now = map.snapshot(Duration::ZERO).expect("snapshot");
+    save("theme-light-at-once", &now.image);
+    assert_eq!(now.image.rgba, light.rgba);
+    assert_eq!(snapshot(&map, "theme-light-again").rgba, light.rgba);
+    // An unknown theme shows the base palette.
+    map.set_theme(Some("sepia"), true);
+    assert_eq!(snapshot(&map, "theme-unknown").rgba, light.rgba);
+}
+
+/// A fresh headless map of `style` at the default camera, pictured.
+fn snapshot_of(engine: &Engine, style: MapStyle, name: &str) -> Image {
+    let map = engine.create_map(downtown());
+    map.resize(SIZE, SIZE, 1.0);
+    map.set_style(style);
+    snapshot(&map, name)
 }
 
 #[test]

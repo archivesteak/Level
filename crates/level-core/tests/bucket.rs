@@ -1,10 +1,16 @@
-//! Building fill buckets from the real OpenMapTiles fixtures (downtown Portland).
+//! Building buckets from the real OpenMapTiles fixtures (downtown Portland) with Level Style layers: fills, outlines,
+//! lines, filters, and paint computed per feature.
 
 use std::io::Read;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use level_core::bucket::{BuildSpec, Builder, FillSpec};
+use level_core::bucket::{
+    BuildSpec, Builder, FillFeaturePaint, LayerBuild, LayerBuildKind, LineFeaturePaint, MeshKind, Part, TileBuckets,
+};
+use level_geometry::{LineCap, LineJoin, LineStyle};
+use level_style::{Color, Expression, Palette, Property, PropertyType, Type};
 
 fn fixture(z: u8, x: u32, y: u32) -> Vec<u8> {
     let path =
@@ -25,97 +31,301 @@ fn z14_fixtures() -> Vec<((u32, u32), Vec<u8>)> {
     tiles
 }
 
-fn fill(layer: u32, source_layer: &str) -> FillSpec {
-    FillSpec { layer, source_layer: source_layer.into(), filter: None }
+fn expr(source: &str, ty: Type) -> Expression {
+    Expression::compile(source, ty).unwrap_or_else(|e| panic!("{source}: {e}"))
 }
 
-fn spec() -> BuildSpec {
-    BuildSpec {
-        fills: vec![fill(0, "landcover"), fill(1, "landuse"), fill(2, "park"), fill(3, "water"), fill(4, "building")],
+fn property<T: PropertyType>(source: &str, ty: Type, fallback: T) -> Property<T> {
+    Property::from_expression(expr(source, ty), fallback)
+}
+
+fn layer(index: u32, source_layer: &str, kind: LayerBuildKind) -> LayerBuild {
+    LayerBuild { layer: index, source_layer: source_layer.into(), filter: None, min_zoom: 0.0, max_zoom: 24.0, kind }
+}
+
+fn fill(index: u32, source_layer: &str) -> LayerBuild {
+    layer(index, source_layer, LayerBuildKind::Fill { paint: FillFeaturePaint::default(), outline: None })
+}
+
+fn line(index: u32, source_layer: &str) -> LayerBuild {
+    let style = LineStyle::new(LineJoin::Round, LineCap::Round);
+    layer(index, source_layer, LayerBuildKind::Line { style, paint: LineFeaturePaint::default() })
+}
+
+fn spec(layers: Vec<LayerBuild>) -> BuildSpec {
+    BuildSpec { layers, palette: Arc::new(Palette::new()) }
+}
+
+fn base_style() -> BuildSpec {
+    let mut roads = line(5, "transportation");
+    roads.filter = Some(expr("brunnel != 'tunnel'", Type::Bool));
+    let mut outlined = fill(2, "park");
+    outlined.kind =
+        LayerBuildKind::Fill { paint: FillFeaturePaint::default(), outline: Some(LineFeaturePaint::default()) };
+    spec(vec![fill(0, "landcover"), fill(1, "landuse"), outlined, fill(3, "water"), fill(4, "building"), roads])
+}
+
+fn index_count(b: &TileBuckets, kind: MeshKind) -> usize {
+    match kind {
+        MeshKind::Fill => b.fill.indices.len(),
+        MeshKind::FillPaint => b.fill_paint.indices.len(),
+        MeshKind::Line => b.line.indices.len(),
+        MeshKind::LinePaint => b.line_paint.indices.len(),
+    }
+}
+
+/// Every index in range, whole triangles, and ranges sorted, non-empty and disjoint within each mesh.
+fn assert_valid(b: &TileBuckets, what: &str) {
+    let check = |indices: &[u32], vertices: usize, name: &str| {
+        assert!(indices.len().is_multiple_of(3), "{what}: {name} has a partial triangle");
+        assert!(indices.iter().all(|&i| (i as usize) < vertices), "{what}: {name} index out of range");
+    };
+    check(&b.fill.indices, b.fill.vertices.len(), "fill");
+    check(&b.fill_paint.indices, b.fill_paint.vertices.len(), "fill_paint");
+    check(&b.line.indices, b.line.vertices.len(), "line");
+    check(&b.line_paint.indices, b.line_paint.vertices.len(), "line_paint");
+    assert!(b.layers.windows(2).all(|w| (w[0].layer, w[0].part) < (w[1].layer, w[1].part)), "{what}: unsorted");
+    for kind in [MeshKind::Fill, MeshKind::FillPaint, MeshKind::Line, MeshKind::LinePaint] {
+        let mut ranges: Vec<Range<u32>> =
+            b.layers.iter().filter(|r| r.kind == kind).map(|r| r.indices.clone()).collect();
+        ranges.sort_by_key(|r| r.start);
+        for (i, r) in ranges.iter().enumerate() {
+            assert!(!r.is_empty() && r.len().is_multiple_of(3), "{what}: {kind:?} range {r:?}");
+            assert!(r.end as usize <= index_count(b, kind), "{what}: {kind:?} range past the end");
+            if let Some(next) = ranges.get(i + 1) {
+                assert!(r.end <= next.start, "{what}: {kind:?} ranges overlap");
+            }
+        }
     }
 }
 
 #[test]
 fn builds_every_fixture_with_valid_buffers() {
     let mut builder = Builder::new();
-    let spec = spec();
-    let mut water_tiles = 0;
-    let mut building_triangles = 0;
+    let spec = base_style();
+    let (mut water_tiles, mut building_triangles, mut road_triangles, mut outline_tiles) = (0, 0, 0, 0);
     for ((x, y), bytes) in z14_fixtures() {
-        let buckets = builder.build(&spec, &bytes).unwrap_or_else(|e| panic!("14/{x}/{y}: {e}"));
-        let vertex_count = buckets.fill.vertices.len() as u32;
-        assert!(buckets.fill.indices.len().is_multiple_of(3));
-        assert!(buckets.fill.indices.iter().all(|&i| i < vertex_count), "14/{x}/{y}: index out of range");
-        // Ranges are sorted by layer, non-empty, whole triangles, and disjoint.
-        assert!(buckets.fill_layers.windows(2).all(|w| w[0].layer < w[1].layer));
-        let mut by_position: Vec<_> = buckets.fill_layers.iter().map(|r| r.indices.clone()).collect();
-        by_position.sort_by_key(|r| r.start);
-        for (i, range) in by_position.iter().enumerate() {
-            assert!(!range.is_empty() && range.len().is_multiple_of(3));
-            assert!(range.end as usize <= buckets.fill.indices.len());
-            if let Some(next) = by_position.get(i + 1) {
-                assert!(range.end <= next.start, "14/{x}/{y}: overlapping ranges");
-            }
-        }
+        let b = builder.build(&spec, &bytes, 14.0).unwrap_or_else(|e| panic!("14/{x}/{y}: {e}"));
+        assert_valid(&b, &format!("14/{x}/{y}"));
         // Everything is in (or just around) the tile, within the MVT buffer.
-        assert!(buckets.fill.vertices.iter().all(|&[x, y]| (-4096..8192).contains(&x) && (-4096..8192).contains(&y)));
-        if buckets.fill_layers.iter().any(|r| r.layer == 3) {
-            water_tiles += 1;
-        }
-        building_triangles +=
-            buckets.fill_layers.iter().filter(|r| r.layer == 4).map(|r| r.indices.len() / 3).sum::<usize>();
-        assert_eq!(buckets.skipped_features, 0, "14/{x}/{y}: real tiles decode cleanly");
+        assert!(b.fill.vertices.iter().all(|&[x, y]| (-4096..8192).contains(&x) && (-4096..8192).contains(&y)));
+        assert!(b.line.vertices.iter().all(|v| (-4096..8192).contains(&v.pos[0]) && (-4096..8192).contains(&v.pos[1])));
+        let triangles = |layer, part| {
+            b.layers.iter().filter(|r| r.layer == layer && r.part == part).map(|r| r.indices.len() / 3).sum::<usize>()
+        };
+        water_tiles += usize::from(triangles(3, Part::Fill) > 0);
+        building_triangles += triangles(4, Part::Fill);
+        road_triangles += triangles(5, Part::Line);
+        outline_tiles += usize::from(triangles(2, Part::Outline) > 0);
+        assert!(b.fill_paint.vertices.is_empty() && b.line_paint.vertices.is_empty(), "no per-feature paint asked");
+        assert_eq!(b.skipped_features, 0, "14/{x}/{y}: real tiles decode cleanly");
     }
     assert!(water_tiles >= 4, "the Willamette crosses these tiles (found water in {water_tiles})");
     assert!(building_triangles > 10_000, "downtown has lots of buildings ({building_triangles} triangles)");
+    assert!(road_triangles > 10_000, "and streets ({road_triangles} triangles)");
+    assert!(outline_tiles >= 4, "parks get outlines ({outline_tiles} tiles)");
 }
 
 #[test]
 fn filters_select_features() {
     let bytes = fixture(14, 2608, 5859);
     let mut builder = Builder::new();
-    let all = builder.build(&BuildSpec { fills: vec![fill(0, "landuse")] }, &bytes).unwrap();
+    let all = builder.build(&spec(vec![fill(0, "landuse")]), &bytes, 14.0).unwrap();
     assert!(!all.is_empty());
 
-    let none = FillSpec { filter: Some(Arc::new(|_| false)), ..fill(0, "landuse") };
-    let built = builder.build(&BuildSpec { fills: vec![none] }, &bytes).unwrap();
-    assert!(built.is_empty() && built.fill_layers.is_empty());
+    let mut none = fill(0, "landuse");
+    none.filter = Some(expr("false", Type::Bool));
+    let built = builder.build(&spec(vec![none]), &bytes, 14.0).unwrap();
+    assert!(built.is_empty() && built.fill.indices.is_empty());
 
-    let some = FillSpec {
-        filter: Some(Arc::new(|f| f.property("class").and_then(|v| v.as_str()) == Some("residential"))),
-        ..fill(0, "landuse")
-    };
-    let built = builder.build(&BuildSpec { fills: vec![some] }, &bytes).unwrap();
-    assert!(built.fill.indices.len() < all.fill.indices.len());
+    let mut some = fill(0, "landuse");
+    some.filter = Some(expr("class == 'residential'", Type::Bool));
+    let built = builder.build(&spec(vec![some]), &bytes, 14.0).unwrap();
+    assert!(!built.is_empty() && built.fill.indices.len() < all.fill.indices.len());
+
+    // Filters see the tile's evaluation zoom.
+    let mut from_15 = fill(0, "landuse");
+    from_15.filter = Some(expr("zoom >= 15", Type::Bool));
+    assert!(builder.build(&spec(vec![from_15.clone()]), &bytes, 14.0).unwrap().is_empty());
+    assert_eq!(builder.build(&spec(vec![from_15]), &bytes, 15.0).unwrap().fill.indices, all.fill.indices);
+}
+
+#[test]
+fn layers_outside_their_zoom_range_are_skipped() {
+    let bytes = fixture(14, 2608, 5859);
+    let mut builder = Builder::new();
+    let mut late = fill(0, "water");
+    late.min_zoom = 15.5;
+    assert!(builder.build(&spec(vec![late.clone()]), &bytes, 14.0).unwrap().is_empty());
+    assert!(!builder.build(&spec(vec![late]), &bytes, 15.0).unwrap().is_empty(), "shown within [15, 16)");
+    let mut early = fill(0, "water");
+    early.max_zoom = 14.0;
+    assert!(builder.build(&spec(vec![early]), &bytes, 14.0).unwrap().is_empty());
 }
 
 #[test]
 fn layers_sharing_a_source_layer_each_get_their_range() {
     let bytes = fixture(14, 2608, 5859);
     let mut builder = Builder::new();
-    let built = builder.build(&BuildSpec { fills: vec![fill(7, "water"), fill(2, "water")] }, &bytes).unwrap();
-    let [first, second] = &built.fill_layers[..] else { panic!("two ranges: {:?}", built.fill_layers) };
+    let built = builder.build(&spec(vec![fill(7, "water"), fill(2, "water")]), &bytes, 14.0).unwrap();
+    let [first, second] = &built.layers[..] else { panic!("two ranges: {:?}", built.layers) };
     assert_eq!((first.layer, second.layer), (2, 7));
     assert_eq!(first.indices.len(), second.indices.len());
     assert!(!first.indices.is_empty());
 }
 
 #[test]
+fn line_layers_draw_lines_and_polygon_outlines() {
+    let bytes = fixture(14, 2608, 5859);
+    let mut builder = Builder::new();
+    let roads = builder.build(&spec(vec![line(0, "transportation")]), &bytes, 14.0).unwrap();
+    assert_valid(&roads, "roads");
+    assert_eq!(roads.layers.len(), 1);
+    assert_eq!((roads.layers[0].part, roads.layers[0].kind), (Part::Line, MeshKind::Line));
+    assert!(roads.fill.indices.is_empty());
+    // Round joins and caps: fans with rim vertices.
+    assert!(roads.line.vertices.iter().any(|v| v.flags & level_geometry::LineVertex::FLAG_ROUND != 0));
+
+    // A line layer over polygons strokes their rings (closed: no caps).
+    let rings = builder.build(&spec(vec![line(0, "building")]), &bytes, 14.0).unwrap();
+    assert_valid(&rings, "building outlines");
+    assert!(!rings.is_empty());
+    assert!(rings.line.vertices.iter().all(|v| v.flags & level_geometry::LineVertex::FLAG_CAP == 0));
+}
+
+#[test]
+fn per_feature_fill_paint_goes_into_the_vertices() {
+    let bytes = fixture(14, 2608, 5859);
+    let mut builder = Builder::new();
+    let mut landuse = fill(0, "landuse");
+    landuse.kind = LayerBuildKind::Fill {
+        paint: FillFeaturePaint {
+            color: Some(property(
+                "class == 'residential' ? #ff0000 : #00ff00",
+                Type::Color,
+                Color::from_rgba8(0, 0, 0, 255),
+            )),
+            opacity: Some(property("class == 'residential' ? 0.5 : 1", Type::Number, 1.0)),
+        },
+        outline: None,
+    };
+    let b = builder.build(&spec(vec![landuse]), &bytes, 14.0).unwrap();
+    assert_valid(&b, "landuse");
+    assert!(b.fill.vertices.is_empty());
+    assert_eq!(b.layers[0].kind, MeshKind::FillPaint);
+    // Opacity is folded into alpha; neither depends on zoom, so both stops match.
+    let red = [[255, 0, 0, 128], [255, 0, 0, 128]];
+    let green = [[0, 255, 0, 255], [0, 255, 0, 255]];
+    assert!(b.fill_paint.vertices.iter().all(|v| v.color == red || v.color == green));
+    assert!(b.fill_paint.vertices.iter().any(|v| v.color == red));
+    assert!(b.fill_paint.vertices.iter().any(|v| v.color == green));
+    assert!(!spec(vec![fill(0, "landuse")]).samples_zoom());
+}
+
+#[test]
+fn per_feature_palette_colours_keep_their_tokens() {
+    let bytes = fixture(14, 2608, 5859);
+    let mut builder = Builder::new();
+    let palette: Palette = [
+        ("land", Color::from_rgba8(10, 10, 10, 255)),
+        ("park", Color::from_rgba8(0, 200, 0, 255)),
+        ("water", Color::from_rgba8(0, 0, 200, 255)),
+    ]
+    .into_iter()
+    .collect();
+    let landuse = |color: &str| {
+        let mut layer = fill(0, "landuse");
+        layer.kind = LayerBuildKind::Fill {
+            paint: FillFeaturePaint {
+                color: Some(property(color, Type::Color, Color::BLACK)),
+                opacity: Some(property("class == 'residential' ? 0.5 : 1", Type::Number, 1.0)),
+            },
+            outline: None,
+        };
+        layer
+    };
+    let with = |layer, palette: &Palette| BuildSpec { layers: vec![layer], palette: Arc::new(palette.clone()) };
+
+    // A chosen token is stored as its slot (park: position 1, slot 2), with the opacity in a white colour.
+    let spec = with(landuse("class == 'residential' ? @park : #00ff00"), &palette);
+    assert!(!spec.bakes_palette(), "theme switches don't rebuild these tiles");
+    let b = builder.build(&spec, &bytes, 14.0).unwrap();
+    let park = |v: &&level_geometry::vertex::FillPaintVertex| v.token == [2, 2] && v.color == [[255, 255, 255, 128]; 2];
+    let green = |v: &&level_geometry::vertex::FillPaintVertex| v.token == [0, 0] && v.color == [[0, 255, 0, 255]; 2];
+    assert!(b.fill_paint.vertices.iter().any(|v| park(&v)) && b.fill_paint.vertices.iter().any(|v| green(&v)));
+    assert!(b.fill_paint.vertices.iter().all(|v| park(&v) || green(&v)));
+
+    // Computing with a token bakes the colour of the moment: those tiles are rebuilt when the theme changes.
+    let spec = with(landuse("class == 'residential' ? mix(@land, @water, 0.5) : @park"), &palette);
+    assert!(spec.bakes_palette());
+    let b = builder.build(&spec, &bytes, 14.0).unwrap();
+    assert!(b.fill_paint.vertices.iter().any(|v| v.token == [0, 0] && v.color == [[5, 5, 105, 128]; 2]));
+    assert!(b.fill_paint.vertices.iter().any(|v| v.token == [2, 2]));
+
+    // So do tokens past the vertex slots, and filters that read the palette.
+    let huge: Palette = (0..300).map(|i| (format!("t{i:03}"), Color::from_rgba8(i as u8, 0, 0, 255))).collect();
+    let spec = with(landuse("class == 'residential' ? @t299 : @t001"), &huge);
+    assert!(spec.bakes_palette());
+    let b = builder.build(&spec, &bytes, 14.0).unwrap();
+    assert!(b.fill_paint.vertices.iter().all(|v| v.token == [0, 0] || v.token == [2, 2]));
+    assert!(b.fill_paint.vertices.iter().any(|v| v.token == [0, 0] && v.color == [[43, 0, 0, 128]; 2]));
+    let mut filtered = fill(0, "landuse");
+    filtered.filter = Some(expr("@land == #0a0a0a", Type::Bool));
+    assert!(with(filtered, &palette).bakes_palette());
+    assert!(!with(fill(0, "landuse"), &palette).bakes_palette());
+}
+
+#[test]
+fn per_feature_line_paint_is_sampled_at_the_zoom_stops() {
+    let bytes = fixture(14, 2608, 5859);
+    let mut builder = Builder::new();
+    let mut roads = line(0, "transportation");
+    roads.filter = Some(expr("class in ['primary', 'minor']", Type::Bool));
+    roads.kind = LayerBuildKind::Line {
+        style: LineStyle::default(),
+        paint: LineFeaturePaint {
+            // Zoom and feature: sampled at the stops of [14, 15].
+            width: Some(property(
+                "interpolate(linear, zoom, 14 => class == 'primary' ? 4 : 1, 15 => class == 'primary' ? 8 : 2)",
+                Type::Number,
+                1.0,
+            )),
+            offset: Some(property("class == 'primary' ? -1.5 : 0", Type::Number, 0.0)),
+            ..LineFeaturePaint::default()
+        },
+    };
+    let spec = spec(vec![roads]);
+    assert!(spec.samples_zoom());
+    let b = builder.build(&spec, &bytes, 14.0).unwrap();
+    assert_valid(&b, "roads");
+    assert!(b.line.vertices.is_empty() && !b.line_paint.vertices.is_empty());
+    let primary = b.line_paint.vertices.iter().filter(|v| v.width == [64, 128]).count();
+    let minor = b.line_paint.vertices.iter().filter(|v| v.width == [16, 32]).count();
+    assert!(primary > 0 && minor > 0, "primary {primary}, minor {minor}");
+    assert_eq!(primary + minor, b.line_paint.vertices.len());
+    // Offsets follow the same features; colours are neutral (white) since they aren't per feature.
+    assert!(b.line_paint.vertices.iter().all(|v| (v.width == [64, 128]) == (v.offset == [-24, -24])));
+    assert!(b.line_paint.vertices.iter().all(|v| v.color == [[255; 4]; 2] && v.blur == [0, 0]));
+}
+
+#[test]
 fn missing_layers_and_empty_specs_build_nothing() {
     let bytes = fixture(14, 2608, 5859);
     let mut builder = Builder::new();
-    assert!(builder.build(&BuildSpec { fills: vec![fill(0, "no-such-layer")] }, &bytes).unwrap().is_empty());
-    assert!(builder.build(&BuildSpec::default(), &bytes).unwrap().is_empty());
+    assert!(builder.build(&spec(vec![fill(0, "no-such-layer")]), &bytes, 14.0).unwrap().is_empty());
+    assert!(builder.build(&BuildSpec::default(), &bytes, 14.0).unwrap().is_empty());
 }
 
 #[test]
 fn garbage_never_panics() {
     let mut builder = Builder::new();
-    let spec = spec();
+    let spec = base_style();
     let real = fixture(14, 2608, 5859);
     // Truncations and bit flips of a real tile.
     for cut in (0..real.len()).step_by(997) {
-        let _ = builder.build(&spec, &real[..cut]);
+        if let Ok(b) = builder.build(&spec, &real[..cut], 14.0) {
+            assert_valid(&b, "truncated");
+        }
     }
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
     for _ in 0..200 {
@@ -127,6 +337,8 @@ fn garbage_never_panics() {
             let i = (state % bytes.len() as u64) as usize;
             bytes[i] ^= (state >> 32) as u8;
         }
-        let _ = builder.build(&spec, &bytes);
+        if let Ok(b) = builder.build(&spec, &bytes, 14.0) {
+            assert_valid(&b, "corrupted");
+        }
     }
 }

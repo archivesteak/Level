@@ -22,6 +22,8 @@ http = ["dep:ureq"]
 level-render = { workspace = true, features = [] }
 level-core.workspace = true
 level-geo.workspace = true
+level-geometry.workspace = true
+level-style.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true

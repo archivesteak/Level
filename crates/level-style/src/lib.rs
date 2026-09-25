@@ -63,7 +63,7 @@ pub use color::{Color, ColorParseError};
 pub use context::EvalContext;
 pub use diag::{Diagnostic, DiagnosticKind, Severity, StyleError};
 pub use edit::{Rebuild, StyleChange};
-pub use expr::{Curve, EvalClass, Expression, ItemType, Type, ZoomStops};
+pub use expr::{Curve, EvalClass, Expression, ItemType, PaletteColor, PaletteUse, Type, ZoomStops};
 pub use layers::{
     Anchor, BackgroundLayer, BackgroundPaint, CircleLayer, CircleLayout, CirclePaint, FillLayer, FillLayout, FillPaint,
     LayerKind, LayerType, LineCap, LineJoin, LineLayer, LineLayout, LinePaint, RotationAlignment, Shadow, SymbolLayer,

@@ -277,8 +277,8 @@ transitions and theme cross-fades.
 ## 6. Themes
 
 A theme overrides some palette tokens. Everything else in the style stays the same, so switching theme only changes
-colours: the engine cross-fades from the old palette to the new one (see [Transitions](#11-transitions)) and never
-rebuilds geometry.
+colours: the engine cross-fades from the old palette to the new one (see [Transitions](#11-transitions)) without
+rebuilding geometry (see [Evaluation classes](#10-evaluation-classes) for the one exception).
 
 ```jsonc
 {
@@ -990,7 +990,12 @@ renderer compute each value in the cheapest place:
 | State | feature state (combines with the others) | per state change: a small state texture for fills and lines, on the CPU for symbols and circles |
 
 Independently of its class, an expression may read the **palette** (`@token`). Palette colours are uniforms: they
-change on theme switches, which never rebuild tiles. An expression may also depend on the **map language**
+change on theme switches, which don't rebuild tiles. A per-feature colour that *chooses* a token
+(`class == 'park' ? @park : @land`, or `match`, `step` and `??` over tokens and plain colours) is stored in the tile
+as a reference to the token, so it cross-fades like the rest. Only a per-feature colour that *computes* with a token
+(`mix(@land, @water, rank / 10)`, `alpha(@land, …)`, a token in a condition) is baked into the tile; the tiles of
+such a source are rebuilt on theme switches (they keep drawing until the rebuild arrives), so prefer choosing between
+tokens, and give computed shades their own tokens. An expression may also depend on the **map language**
 (`localized_name()`), which rebuilds the affected tiles when the language changes.
 
 **Zoom-and-feature values.** The renderer stores two values per feature and blends them per frame:

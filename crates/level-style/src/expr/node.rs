@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 
 use crate::expr::curve::Curve;
+use crate::expr::{PaletteColor, PaletteUse};
 use crate::{Color, EvalContext, Value};
 
 /// A runtime failure: a type mismatch, a non-finite number, a missing palette token… It carries no data, because
@@ -618,6 +619,64 @@ impl Node {
             Node::Interpolate(i) if i.kind() == InterpKind::Color => i.eval_color(cx),
             Node::Call(builtin, args) if builtin.output() == Output::Color => color_builtin(*builtin, args, cx),
             _ => value_to_color(self.operand(cx)?),
+        }
+    }
+
+    /// Whether this node or one below it reads a palette token.
+    fn reads_palette(&self) -> bool {
+        let mut found = false;
+        self.visit(&mut |node| found |= matches!(node, Node::Palette { .. }));
+        found
+    }
+
+    /// How this colour uses the palette: tokens only as whole results of branches ([`PaletteUse::Select`]), or in
+    /// computations ([`PaletteUse::Compute`]).
+    pub(crate) fn palette_use(&self) -> PaletteUse {
+        let branches = |nodes: &mut dyn Iterator<Item = &Node>| nodes.map(Node::palette_use).max();
+        let chooser = |input: &Node, nodes: &mut dyn Iterator<Item = &Node>| {
+            if input.reads_palette() { PaletteUse::Compute } else { branches(nodes).unwrap_or(PaletteUse::None) }
+        };
+        match self {
+            Node::Palette { .. } => PaletteUse::Select,
+            Node::Cond(c) => chooser(&c[0], &mut c[1..].iter()),
+            Node::Match(m) => chooser(&m.input, &mut m.arms.iter().chain(std::iter::once(&m.default))),
+            Node::Step(s) => chooser(&s.input, &mut s.outputs.iter()),
+            Node::Coalesce(options) => branches(&mut options.iter()).unwrap_or(PaletteUse::None),
+            _ if self.reads_palette() => PaletteUse::Compute,
+            _ => PaletteUse::None,
+        }
+    }
+
+    /// Evaluates to a colour like [`eval_color`](Self::eval_color), but a palette token chosen as a whole comes back
+    /// as the token. Tokens inside computations are evaluated to colours.
+    pub(crate) fn eval_palette_color(&self, cx: &EvalContext<'_>) -> R<PaletteColor> {
+        match self {
+            Node::Palette { name, index } => {
+                cx.palette.position_hinted(name, *index).map(PaletteColor::Token).ok_or(Fault)
+            }
+            Node::Cond(c) => {
+                if c[0].eval_bool(cx)? {
+                    c[1].eval_palette_color(cx)
+                } else {
+                    c[2].eval_palette_color(cx)
+                }
+            }
+            Node::Match(m) => m.select(cx)?.eval_palette_color(cx),
+            Node::Step(s) => s.select(cx)?.eval_palette_color(cx),
+            Node::Coalesce(options) => {
+                // As `eval`: the first option that evaluates to something other than null is the result.
+                for option in options.iter() {
+                    match option.eval_palette_color(cx) {
+                        Ok(color) => return Ok(color),
+                        Err(Fault) => match option.eval(cx) {
+                            Ok(value) if !value.is_null() => return Err(Fault),
+                            _ => {}
+                        },
+                    }
+                }
+                Err(Fault)
+            }
+            _ => self.eval_color(cx).map(PaletteColor::Color),
         }
     }
 

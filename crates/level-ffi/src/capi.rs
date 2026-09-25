@@ -298,8 +298,13 @@ pub unsafe extern "C" fn lvl_engine_poll_event(engine: *const LvlEngine) -> *mut
             Event::Failed { message } => format!("failed\t{message}"),
             Event::FirstFrame(map) => format!("first_frame\t{}", map.0),
         };
-        CString::new(text.replace('\0', " ")).map_or(null_mut(), CString::into_raw)
+        c_string(&text)
     })
+}
+
+/// A string for the host, freed with `lvl_string_free`.
+fn c_string(text: &str) -> *mut c_char {
+    CString::new(text.replace('\0', " ")).map_or(null_mut(), CString::into_raw)
 }
 
 /// Frees a string returned by Level.
@@ -505,6 +510,60 @@ pub unsafe extern "C" fn lvl_map_set_style_builtin(map: *const LvlMap, style: Lv
     };
     // SAFETY: guaranteed by the caller.
     guard((), || unsafe { &*map }.map.set_style(style));
+}
+
+/// Shows a Level Style document (JSONC, UTF-8; `docs/STYLE.md`) in its base palette. Returns false when the document
+/// has errors: the map keeps its style and, if `error` isn't null, `*error` gets every problem found, with lines and
+/// hints (free it with `lvl_string_free`). On success `*error` is set to null. Warnings don't fail.
+///
+/// # Safety
+/// `map` must be a live map; `jsonc` null (an error) or a valid NUL-terminated string; `error` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_map_set_style_json(
+    map: *const LvlMap,
+    jsonc: *const c_char,
+    error: *mut *mut c_char,
+) -> bool {
+    guard(false, || {
+        // SAFETY: guaranteed by the caller.
+        let result = match unsafe { string(jsonc) } {
+            Some(text) => MapStyle::from_jsonc(&text).map_err(|e| e.to_string()),
+            None => Err("no style document (null)".to_owned()),
+        };
+        // SAFETY: guaranteed by the caller.
+        let error = unsafe { error.as_mut() };
+        match result {
+            Ok(style) => {
+                // SAFETY: guaranteed by the caller.
+                unsafe { &*map }.map.set_style(style);
+                if let Some(error) = error {
+                    *error = null_mut();
+                }
+                true
+            }
+            Err(message) => {
+                if let Some(error) = error {
+                    *error = c_string(&message);
+                }
+                false
+            }
+        }
+    })
+}
+
+/// Shows the style in theme `theme` (UTF-8), or its base palette when `theme` is null (unknown names show the base
+/// palette too). When `animated`, every colour cross-fades over the style's `transition`. Geometry isn't rebuilt.
+///
+/// # Safety
+/// `map` must be a live map; `theme` null or a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_map_set_theme(map: *const LvlMap, theme: *const c_char, animated: bool) {
+    guard((), || {
+        // SAFETY: guaranteed by the caller.
+        let theme = unsafe { string(theme) };
+        // SAFETY: guaranteed by the caller.
+        unsafe { &*map }.map.set_theme(theme.as_deref(), animated);
+    });
 }
 
 /// Writes the camera as of the last frame to `out`. Returns false (and leaves `out` alone) if `out` is null.
@@ -844,6 +903,20 @@ mod tests {
             lvl_map_free(world);
 
             lvl_map_set_background(map, 0.2, 0.3, 0.4, 1.0);
+            let mut error: *mut c_char = null_mut();
+            let broken =
+                c"{ \"version\": 1, \"layers\": [{ \"id\": \"x\", \"type\": \"fill\", \"color\": \"@nope\" }] }";
+            assert!(!lvl_map_set_style_json(map, broken.as_ptr(), &mut error));
+            let message = CStr::from_ptr(error).to_str().unwrap().to_owned();
+            lvl_string_free(error);
+            assert!(message.contains("nope"), "{message}");
+            assert!(!lvl_map_set_style_json(map, std::ptr::null(), null_mut()));
+            let themed = c"{ \"version\": 1, \"colors\": { \"land\": \"#ffffff\" }, \"themes\": { \"dark\": { \"land\": \"#000000\" } },
+                \"layers\": [{ \"id\": \"land\", \"type\": \"background\", \"color\": \"@land\" }] }";
+            assert!(lvl_map_set_style_json(map, themed.as_ptr(), &mut error));
+            assert!(error.is_null());
+            lvl_map_set_theme(map, c"dark".as_ptr(), true);
+            lvl_map_set_theme(map, std::ptr::null(), false);
             lvl_map_set_style_builtin(map, LvlStyle::Light);
             lvl_map_surface_resize(map, 64, 48, 2.0);
             let moved = LvlCamera { padding_bottom: 10.0, ..start };

@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use level_style::{
-    Color, EvalClass, EvalContext, Expression, GeometryType, ItemType, Palette, SimpleFeature, Style, Type, Value,
+    Color, EvalClass, EvalContext, Expression, GeometryType, ItemType, Palette, PaletteColor, PaletteUse,
+    SimpleFeature, Style, Type, Value,
 };
 
 fn feature() -> SimpleFeature {
@@ -605,6 +606,41 @@ fn evaluation_classes() {
     for (source, class, palette, language) in cases {
         let e = Expression::compile(source, Type::Value).unwrap();
         assert_eq!((e.class(), e.uses_palette(), e.uses_language()), (*class, *palette, *language), "{source}");
+    }
+}
+
+#[test]
+fn palette_tokens_chosen_as_a_whole() {
+    use PaletteColor::{Color as C, Token};
+    let red = Color::new(1.0, 0.0, 0.0, 1.0);
+    let grey = Color::new(0.5, 0.5, 0.5, 1.0);
+    let cases: &[(&str, PaletteUse, Option<PaletteColor>)] = &[
+        ("#ff0000", PaletteUse::None, Some(C(red))),
+        ("color", PaletteUse::None, Some(C(red))),
+        ("bad_color", PaletteUse::None, None),
+        ("@water", PaletteUse::Select, Some(Token(1))),
+        ("@nope", PaletteUse::Select, None),
+        ("class == 'primary' ? @water : @land", PaletteUse::Select, Some(Token(1))),
+        ("match(class, 'primary' => @land, _ => #000000)", PaletteUse::Select, Some(Token(0))),
+        ("match(class, 'other' => @land, _ => #ff0000)", PaletteUse::Select, Some(C(red))),
+        ("step(rank, @land, 2 => @water)", PaletteUse::Select, Some(Token(1))),
+        ("state.hover ? @land : @water", PaletteUse::Select, Some(Token(0))),
+        ("nothing ?? @water", PaletteUse::Select, Some(Token(1))),
+        ("color ?? @water", PaletteUse::Select, Some(C(red))),
+        // `??` takes the first non-null value, even when it isn't a colour.
+        ("bad_color ?? @water", PaletteUse::Select, None),
+        ("mix(@land, #000000, 0.5)", PaletteUse::Compute, Some(C(grey))),
+        ("rank > 2 ? alpha(@water, 0.5) : @land", PaletteUse::Compute, Some(C(Color::new(0.0, 0.0, 1.0, 0.5)))),
+        ("interpolate(linear, rank, 1 => @land, 5 => #000000)", PaletteUse::Compute, Some(C(grey))),
+    ];
+    let (feature, state, palette) = (feature(), state(), palette());
+    let cx = EvalContext::new(&palette).with_zoom(12.0).with_feature(&feature).with_state(&state);
+    for (source, palette_use, expected) in cases {
+        let e = Expression::compile(source, Type::Color).unwrap_or_else(|e| panic!("`{source}`:\n{e}"));
+        assert_eq!(e.palette_use(), *palette_use, "{source}");
+        let got = e.eval_palette_color(&cx);
+        assert_eq!(got, *expected, "{source}");
+        assert_eq!(got.map(|c| c.resolve(&palette)), e.eval_color(&cx), "{source}: resolves like eval_color");
     }
 }
 
