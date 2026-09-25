@@ -1,11 +1,12 @@
-//! Label placement: collision semantics, variable anchors, line labels, fades, forgetting, determinism, a property test
-//! checking every pass against a brute-force model, and flicker tests that pan and zoom dense scenes pass by pass.
+//! Label placement: collision semantics, variable anchors, line labels, what is shown (delay, resume, hold,
+//! commitment, off-screen jumps) and fades, forgetting, determinism, property tests checking every pass against a
+//! brute-force model and shown labels for overlaps, and flicker tests that pan and zoom dense scenes pass by pass.
 
 use std::collections::HashMap;
 
 use level_core::placement::{
-    Candidate, CollisionBox, CollisionCircle, DEFAULT_MARGIN, FADE_DURATION_NS, FORGET_AFTER_NS, Placement, Shape,
-    SymbolOpacity, SymbolPlacement,
+    Candidate, CollisionBox, CollisionCircle, DEFAULT_MARGIN, FADE_DURATION_NS, FORGET_AFTER_NS, MIN_SHOWN_NS,
+    Placement, SHOW_DELAY_NS, Shape, SymbolOpacity, SymbolPlacement, SymbolShown,
 };
 use proptest::prelude::*;
 
@@ -146,16 +147,24 @@ struct Prev {
     variant: Option<usize>,
 }
 
-impl From<SymbolPlacement> for Prev {
-    fn from(r: SymbolPlacement) -> Self {
-        Prev { text: r.text, icon: r.icon, variant: r.variant }
+/// Updates what the next pass sees of the last one: each symbol's decision, and the variant its text was last placed
+/// at (kept while it isn't placed, as placement keeps it, even when an instance with fewer variants came first). Ids
+/// missing from the pass count as hidden.
+fn remember(last: &mut HashMap<u32, Prev>, syms: &[&Sym], results: &[SymbolPlacement]) {
+    for prev in last.values_mut() {
+        (prev.text, prev.icon) = (false, false);
+    }
+    for (s, r) in syms.iter().zip(results).filter(|(_, r)| !r.duplicate) {
+        let prev = last.entry(s.id).or_default();
+        let variant = if r.text && r.variant.is_some() { r.variant } else { prev.variant };
+        *prev = Prev { text: r.text, icon: r.icon, variant };
     }
 }
 
-/// Checks a pass's results against a brute-force model of the rules: text and icon go together (or the icon alone,
-/// for optional text), variants are tried previous first then in order, everything shown is in range and overlaps
-/// nothing placed before it (unless allowed), a hidden optional text is retried after every candidate, only the first
-/// of a repeated id counts, and nothing that fits is left out.
+/// Checks a pass's results against a brute-force model of the rules: candidates committed to come first, text and icon
+/// go together (or the icon alone, for optional text), variants are tried previous first then in order, everything
+/// placed is in range and overlaps nothing placed before it (unless allowed), a hidden optional text is retried after
+/// every candidate, only the first of a repeated id counts, and nothing that fits is left out.
 fn check_pass(syms: &[&Sym], results: &[SymbolPlacement], view: [f32; 2], prev: &dyn Fn(u32) -> Prev) {
     assert_eq!(syms.len(), results.len());
     // Placed, blocking shapes and the symbol they belong to.
@@ -192,7 +201,10 @@ fn check_pass(syms: &[&Sym], results: &[SymbolPlacement], view: [f32; 2], prev: 
             None => (false, None),
         }
     };
-    for (i, (s, r)) in syms.iter().zip(results).enumerate() {
+    // The order the pass takes them in: committed candidates first, each group in the caller's order.
+    let (committed, rest): (Vec<usize>, Vec<usize>) = (0..syms.len()).partition(|&i| results[i].committed);
+    for i in committed.into_iter().chain(rest) {
+        let (s, r) = (syms[i], &results[i]);
         if !seen.insert(s.id) {
             assert!(r.duplicate && !r.text && !r.icon, "{s:?}");
             continue;
@@ -341,6 +353,46 @@ fn placed_since_counts_unbroken_passes() {
 }
 
 #[test]
+fn a_remembered_blocker_never_changes_a_decision() {
+    // A hidden label first retests the symbol that hid it last pass. Here that symbol moves away, comes back, stops
+    // blocking, comes after it, shrinks, and every pass is checked against the brute-force model, which knows nothing
+    // of remembered blockers.
+    let a = Sym::text(1, bx(0.0, 0.0, 50.0, 20.0)).with_icon(bx(50.0, 0.0, 70.0, 20.0));
+    // b's text hits a's text and icon, c's icon hits a's icon (and b's text), the line's last circle hits a's text.
+    let b = Sym::text(2, bx(40.0, 10.0, 90.0, 30.0));
+    let c = Sym::icon(3, bx(60.0, 5.0, 80.0, 15.0));
+    let line = Sym::line(4, vec![circle(10.0, 60.0, 8.0), circle(10.0, 40.0, 8.0), circle(10.0, 24.0, 8.0)]);
+    let moved = a.translated([200.0, 150.0]);
+    let passive = Sym { ignore_placement: true, ..a.clone() };
+    let small = Sym { text: Some(Text::Boxes(vec![bx(0.0, 0.0, 30.0, 15.0)])), ..a.clone() };
+    let pushy = Sym { allow_overlap: true, ..b.clone() };
+    let with = |first: &Sym, b: &Sym| vec![first.clone(), b.clone(), c.clone(), line.clone()];
+    let passes: Vec<(Vec<Sym>, [bool; 3])> = vec![
+        (with(&a, &b), [false, false, false]),
+        (with(&a, &b), [false, false, false]),
+        (with(&moved, &b), [true, false, true]),
+        (with(&a, &b), [false, false, false]),
+        (with(&passive, &b), [true, false, true]),
+        (with(&a, &b), [false, false, false]),
+        (vec![b.clone(), c.clone(), line.clone(), a.clone()], [true, false, true]),
+        (with(&a, &b), [false, false, false]),
+        (with(&small, &b), [false, false, true]),
+        (with(&small, &pushy), [true, false, true]),
+        (with(&a, &b), [false, false, false]),
+    ];
+    let mut p = Placement::new();
+    let mut last: HashMap<u32, Prev> = HashMap::new();
+    for (k, (syms, expected)) in passes.iter().enumerate() {
+        // A second apart, so no candidate is committed to and the caller's order holds.
+        let r = place(&mut p, syms, k as u64 * 1000 * MS);
+        check_pass(&syms.iter().collect::<Vec<_>>(), &r, VIEW, &|id| last.get(&id).copied().unwrap_or_default());
+        remember(&mut last, &syms.iter().collect::<Vec<_>>(), &r);
+        let shown = |id: u32| syms.iter().zip(&r).any(|(s, r)| s.id == id && (r.text || r.icon));
+        assert_eq!([shown(2), shown(3), shown(4)], *expected, "pass {k}");
+    }
+}
+
+#[test]
 fn allow_overlap_places_through_collisions_and_still_blocks() {
     let mut p = Placement::new();
     let a = Sym::text(1, bx(0.0, 0.0, 50.0, 20.0));
@@ -430,9 +482,10 @@ fn variable_anchors_keep_the_previous_variant_while_it_fits() {
     let on_left = Sym::text(1, bx(30.0, 95.0, 50.0, 105.0));
     let on_sides = Sym::text(1, bx(30.0, 95.0, 170.0, 105.0));
     let on_all = Sym::text(1, bx(30.0, 70.0, 170.0, 105.0));
+    // Passes a second apart: long after any label became shown, so none is committed to.
     let mut t = 0;
     let mut variant = |blocker: &Sym| {
-        t += 100 * MS;
+        t += 1000 * MS;
         let r = place(&mut p, &[blocker.clone(), label.clone()], t)[1];
         (r.text, r.variant)
     };
@@ -446,7 +499,7 @@ fn variable_anchors_keep_the_previous_variant_while_it_fits() {
     assert_eq!(variant(&Sym::new(1)), (true, Some(0)));
     assert_eq!(variant(&on_sides), (true, Some(2)));
     // A remembered variant the candidate no longer has is ignored.
-    let r = place(&mut p, &[Sym::variants(2, vec![top])], t + 100 * MS);
+    let r = place(&mut p, &[Sym::variants(2, vec![top])], t + 1000 * MS);
     assert_eq!(r[0].variant, Some(0));
 }
 
@@ -491,54 +544,159 @@ fn duplicates_are_placed_once() {
 }
 
 #[test]
-fn fades_are_linear_over_200_ms() {
-    assert_eq!(FADE_DURATION_NS, 200 * MS);
+fn labels_are_shown_after_the_delay_then_fade_in_linearly() {
+    assert_eq!((FADE_DURATION_NS, SHOW_DELAY_NS, MIN_SHOWN_NS), (200 * MS, 150 * MS, 500 * MS));
     let mut p = Placement::new();
     let t0 = 1_000 * MS;
     place(&mut p, &[Sym::text(1, bx(10.0, 10.0, 60.0, 30.0)).with_icon(bx(0.0, 10.0, 10.0, 30.0))], t0);
-    for (ms, expected) in [(0, 0.0), (20, 0.1), (50, 0.25), (100, 0.5), (150, 0.75), (200, 1.0), (500, 1.0)] {
+    // Placed at once; shown 150 ms later, with no pass in between; fully in 200 ms after that.
+    assert!(p.is_placed(1) && p.placed_since(1) == Some(1));
+    let table = [(0, 0.0), (100, 0.0), (150, 0.0), (170, 0.1), (200, 0.25), (250, 0.5), (300, 0.75), (350, 1.0)];
+    for (ms, expected) in table.into_iter().chain([(900, 1.0)]) {
         let o = p.opacity(1, t0 + ms * MS);
         assert!(close(o.text, expected) && o.text == o.icon, "{ms} ms: {o:?}");
     }
-    assert_eq!(p.opacity(1, t0 + 200 * MS), SymbolOpacity { text: 1.0, icon: 1.0 });
-    assert!(p.is_fading(t0) && p.is_fading(t0 + 199 * MS) && !p.is_fading(t0 + 201 * MS));
-    assert!(p.opacity(2, t0).is_hidden(), "unknown ids are hidden");
+    assert_eq!(p.shown(1, t0 + 149 * MS), SymbolShown { text: false, icon: false });
+    assert_eq!(p.shown(1, t0 + 150 * MS), SymbolShown { text: true, icon: true });
+    assert_eq!(p.opacity(1, t0 + 350 * MS), SymbolOpacity { text: 1.0, icon: 1.0 });
+    // Frames are needed through the delay and the fade.
+    assert!(p.is_fading(t0) && p.is_fading(t0 + 349 * MS) && !p.is_fading(t0 + 351 * MS));
+    assert!(p.opacity(2, t0).is_hidden() && p.shown(2, t0) == SymbolShown::default(), "unknown ids are hidden");
 }
 
 #[test]
-fn fades_reverse_mid_fade() {
+fn placements_shorter_than_the_delay_are_never_seen() {
+    let mut p = Placement::new();
+    let low = Sym::text(2, bx(10.0, 10.0, 60.0, 30.0));
+    let high = Sym::text(1, bx(40.0, 10.0, 90.0, 30.0));
+    // A pass every 16 ms: low is placed at 0 ms, until high (a higher layer, first in order) arrives at 144 ms and
+    // takes its place.
+    let mut seen = 0.0f32;
+    for k in 0..40u64 {
+        let now = k * 16 * MS;
+        let syms = if k < 9 { vec![low.clone()] } else { vec![high.clone(), low.clone()] };
+        place(&mut p, &syms, now);
+        for ms in 0..16 {
+            seen = seen.max(p.opacity(2, now + ms * MS).text);
+        }
+        assert_eq!(p.is_placed(2), k < 9);
+    }
+    assert_eq!(seen, 0.0, "low was never visible");
+    assert!(p.shown(1, 624 * MS).text && p.opacity(1, 624 * MS).text == 1.0, "high: shown from 294 ms, fully at 494");
+}
+
+#[test]
+fn a_label_hidden_while_fading_out_resumes_at_once() {
     let mut p = Placement::new();
     let label = Sym::text(2, bx(10.0, 10.0, 60.0, 30.0));
-    let blocker = Sym::text(1, bx(50.0, 10.0, 100.0, 30.0));
     place(&mut p, std::slice::from_ref(&label), 0);
-    assert_eq!(p.opacity(2, 100 * MS).text, 0.5);
-    // Displaced halfway in: fades back out from 0.5, at the same rate.
-    place(&mut p, &[blocker.clone(), label.clone()], 100 * MS);
-    assert_eq!(p.opacity(2, 100 * MS).text, 0.5);
-    assert_eq!(p.opacity(2, 150 * MS).text, 0.25);
-    assert_eq!(p.opacity(2, 200 * MS).text, 0.0);
-    // Placed again at 150 ms (0.25): back in, at the same rate.
-    place(&mut p, &[blocker, label.clone()], 130 * MS);
-    place(&mut p, std::slice::from_ref(&label), 150 * MS);
-    assert!(close(p.opacity(2, 150 * MS).text, 0.25));
-    assert!(close(p.opacity(2, 200 * MS).text, 0.5));
-    assert_eq!(p.opacity(2, 300 * MS).text, 1.0);
-    assert!(p.is_fading(299 * MS) && !p.is_fading(301 * MS));
+    assert_eq!(p.opacity(2, 250 * MS).text, 0.5);
+    // Its tile goes away halfway in: it fades back out from 0.5, at the same rate.
+    place(&mut p, &[], 250 * MS);
+    assert!(!p.shown(2, 250 * MS).text);
+    assert_eq!(p.opacity(2, 300 * MS).text, 0.25);
+    assert_eq!(p.opacity(2, 350 * MS).text, 0.0);
+    // Back at 300 ms, still at 0.25: shown again at once (no delay), and in at the same rate.
+    place(&mut p, std::slice::from_ref(&label), 300 * MS);
+    assert!(p.shown(2, 300 * MS).text);
+    assert!(close(p.opacity(2, 350 * MS).text, 0.5));
+    assert_eq!(p.opacity(2, 450 * MS).text, 1.0);
+    assert!(p.is_fading(449 * MS) && !p.is_fading(451 * MS));
+    // Gone long enough to fade out completely: coming back, it waits out the delay again.
+    place(&mut p, &[], 1_000 * MS);
+    place(&mut p, std::slice::from_ref(&label), 1_300 * MS);
+    assert!(!p.shown(2, 1_300 * MS).text && p.shown(2, 1_450 * MS).text);
+    assert_eq!(p.opacity(2, 1_450 * MS).text, 0.0);
 }
 
 #[test]
-fn off_screen_decisions_skip_the_fade() {
+fn a_displaced_label_stays_until_its_displacer_is_shown_then_they_cross_fade() {
+    let old = Sym::text(2, bx(10.0, 10.0, 60.0, 30.0));
+    let new = Sym::text(1, bx(40.0, 10.0, 90.0, 30.0)); // a higher layer: first in order
+    let t = 1_000 * MS; // long after old became shown (150 ms), so it isn't committed to any more
+    for frames in [false, true] {
+        let mut p = Placement::new();
+        place(&mut p, std::slice::from_ref(&old), 0);
+        // One pass at t, or one every 16 ms from t: the result is the same.
+        let passes: Vec<u64> = if frames { (0..40).map(|k| t + k * 16 * MS).collect() } else { vec![t] };
+        let check = |p: &Placement, now: u64| {
+            let after = now.saturating_sub(t + SHOW_DELAY_NS) as f32 / FADE_DURATION_NS as f32;
+            let (o_old, o_new) = (p.opacity(2, now).text, p.opacity(1, now).text);
+            assert!(close(o_old, (1.0 - after).max(0.0)) && close(o_new, after.min(1.0)), "{now}: {o_old} {o_new}");
+            // They cross-fade: never both more than partly visible.
+            assert!(o_old + o_new <= 1.0 + 1e-6);
+        };
+        for (k, &now) in passes.iter().enumerate() {
+            let r = place(&mut p, &[new.clone(), old.clone()], now);
+            assert!(r[0].text && !r[1].text, "the newcomer is placed at once");
+            let shown = (p.shown(2, now).text, p.shown(1, now).text);
+            assert_eq!(shown, if now < t + SHOW_DELAY_NS { (true, false) } else { (false, true) });
+            let next = passes.get(k + 1).copied().unwrap_or(t + 800 * MS);
+            (now..next).step_by(4 * MS as usize).for_each(|at| check(&p, at));
+        }
+        if !frames {
+            // With no pass after t, frames are still needed until the cross-fade ends.
+            assert!(p.is_fading(t + 349 * MS) && !p.is_fading(t + 351 * MS));
+        }
+    }
+}
+
+#[test]
+fn a_newcomer_displaced_during_its_delay_never_makes_the_shown_label_dip() {
     let mut p = Placement::new();
-    // New and placed off screen (in the margin): shown at once. New and placed on screen: fades in.
+    let old = Sym::text(3, bx(10.0, 10.0, 60.0, 30.0));
+    let new = Sym::text(2, bx(40.0, 10.0, 90.0, 30.0));
+    let top = Sym::text(1, bx(85.0, 10.0, 130.0, 30.0)); // overlaps new, not old
+    place(&mut p, std::slice::from_ref(&old), 0);
+    let t = 1_000 * MS;
+    for k in 0..40 {
+        let now = t + k * 16 * MS;
+        // new displaces old at t; from t + 48 ms, top displaces new, and old is placed again.
+        let syms = if k < 3 { vec![new.clone(), old.clone()] } else { vec![top.clone(), new.clone(), old.clone()] };
+        place(&mut p, &syms, now);
+        assert_eq!(p.is_placed(3), k >= 3);
+        for ms in 0..16 {
+            assert_eq!(p.opacity(3, now + ms * MS).text, 1.0, "old never dips");
+            assert_eq!(p.opacity(2, now + ms * MS).text, 0.0, "new is never seen");
+        }
+    }
+    assert_eq!(p.opacity(1, t + 700 * MS).text, 1.0, "top: shown 150 ms after it was placed");
+}
+
+#[test]
+fn a_label_shown_lately_is_not_displaced_until_it_has_been_shown_500_ms() {
+    let mut p = Placement::new();
+    let low = Sym::text(2, bx(10.0, 10.0, 60.0, 30.0));
+    let high = Sym::text(1, bx(40.0, 10.0, 90.0, 30.0));
+    place(&mut p, std::slice::from_ref(&low), 0);
+    // low is shown from 150 ms. high, a higher layer, arrives at 200 ms, but low is placed first until 650 ms.
+    for now in (200..1_200).step_by(50).map(|ms| ms * MS) {
+        let r = place(&mut p, &[high.clone(), low.clone()], now);
+        let committed = now < 150 * MS + MIN_SHOWN_NS;
+        assert_eq!((r[1].committed, r[1].text, r[0].text), (committed, committed, !committed), "{now}");
+        // high is placed at 650 ms and shown at 800 ms; low stays shown until then (fully from 350 ms), and high is
+        // committed to for 500 ms from then.
+        assert_eq!(p.shown(2, now).text, now < 800 * MS, "{now}");
+        assert_eq!(p.opacity(2, now).text == 1.0, (350 * MS..=800 * MS).contains(&now), "{now}");
+        assert_eq!(r[0].committed, (800 * MS..1_300 * MS).contains(&now), "{now}");
+    }
+    assert_eq!((p.opacity(2, 1_000 * MS).text, p.opacity(1, 1_000 * MS).text), (0.0, 1.0));
+}
+
+#[test]
+fn off_screen_decisions_jump() {
+    let mut p = Placement::new();
+    // New and placed off screen (in the margin): shown at once. New and placed on screen: waits, then fades in.
     let off = Sym::text(1, bx(-80.0, 10.0, -20.0, 30.0));
     let on = Sym::text(2, bx(200.0, 10.0, 250.0, 30.0));
     let r = place(&mut p, &[off.clone(), on.clone()], 0);
     assert!(r[0].offscreen && !r[1].offscreen);
     assert_eq!(p.opacity(1, 0), SymbolOpacity { text: 1.0, icon: 0.0 });
     assert_eq!(p.opacity(2, 0).text, 0.0);
-    // Panned on screen, still placed: stays fully shown.
-    place(&mut p, &[off.translated([100.0, 0.0]), on.clone()], 100 * MS);
+    // Panned on screen, still placed: stays fully shown, and isn't committed to (nobody saw it appear).
+    let r = place(&mut p, &[off.translated([100.0, 0.0]), on.clone()], 100 * MS);
     assert_eq!(p.opacity(1, 100 * MS).text, 1.0);
+    assert!(!r[0].committed);
     // Hidden while off screen: gone at once, instead of fading out off screen and then on.
     let r = place(&mut p, &[Sym::text(3, bx(-90.0, 0.0, -10.0, 40.0)), off.clone()], 200 * MS);
     assert!(!r[1].text && r[1].offscreen);
@@ -557,11 +715,11 @@ fn unseen_ids_fade_out_and_are_forgotten() {
     let b = Sym::text(2, bx(100.0, 10.0, 160.0, 30.0));
     let hidden = Sym::text(3, bx(20.0, 15.0, 70.0, 35.0)); // always blocked by a
     place(&mut p, &[a.clone(), b.clone(), hidden.clone()], 0);
-    let last_seen = 300 * MS;
+    let last_seen = 400 * MS;
     place(&mut p, &[a.clone(), b.clone(), hidden.clone()], last_seen);
     assert_eq!(p.opacity(2, last_seen).text, 1.0);
     // b's tile goes away: it fades out, is remembered for a while, then forgotten.
-    let t = 400 * MS;
+    let t = 500 * MS;
     place(&mut p, &[a.clone(), hidden.clone()], t);
     assert!(!p.is_placed(2) && p.variant(2) == Some(0));
     assert_eq!(p.opacity(2, t + 50 * MS).text, 0.75);
@@ -653,31 +811,85 @@ fn scene(seed: u64, n: u32, [x0, y0, x1, y1]: [f32; 4], lines: bool, centered: b
         .collect()
 }
 
-/// Per symbol, what each pass showed of it: (text, icon).
+/// Checks what is shown at `now_ns`, after the last pass (over `syms`, with `results`) and before the next: text is
+/// never shown without its icon, and the shown shapes of two symbols never overlap unless one of them allows it or
+/// ignores placement. Returns how many parts are shown without being placed (held).
+fn check_shown(p: &Placement, syms: &[&Sym], results: &[SymbolPlacement], now_ns: u64) -> usize {
+    let mut drawn: Vec<(&Sym, Vec<Solid>)> = Vec::new();
+    let mut held = 0;
+    for (s, r) in syms.iter().zip(results).filter(|(_, r)| !r.duplicate) {
+        let on = p.shown(s.id, now_ns);
+        assert!((s.text.is_some() || !on.text) && (s.icon.is_some() || !on.icon), "{s:?}");
+        assert!(!on.text || s.icon.is_none() || on.icon, "text shown without its icon at {now_ns}: {s:?}");
+        held += usize::from(on.text && !r.text) + usize::from(on.icon && !r.icon);
+        let mut shapes = if on.text { s.text_shapes(p.variant(s.id)) } else { Vec::new() };
+        if on.icon {
+            shapes.push(Solid::Box(s.icon.unwrap()));
+        }
+        if !s.allow_overlap && !s.ignore_placement && !shapes.is_empty() {
+            drawn.push((*s, shapes));
+        }
+    }
+    for (i, (a, shapes_a)) in drawn.iter().enumerate() {
+        for (b, shapes_b) in &drawn[i + 1..] {
+            let overlap = shapes_a.iter().any(|sa| shapes_b.iter().any(|sb| sa.hits(sb)));
+            assert!(!overlap, "shown at {now_ns}, overlapping: {a:?} and {b:?}");
+        }
+    }
+    held
+}
+
+/// Per symbol, what each pass placed or showed of it: (text, icon).
 type History = Vec<Vec<(bool, bool)>>;
 
-/// Runs one pass per frame, each sorted by the priority contract (longest placed first, then id), and checks every
-/// pass against the model. Returns, per symbol (in the frames' order), what each pass showed.
-fn run(view: [f32; 2], passes: usize, frame: impl Fn(usize) -> Vec<Sym>) -> History {
+/// What [`run_every`] saw, per symbol in the frames' order.
+struct Runs {
+    /// What each pass placed.
+    placed: History,
+    /// What was shown right after each pass.
+    shown: History,
+    /// Parts shown without being placed (held), summed over the passes.
+    held: usize,
+}
+
+/// Runs a pass every `every_ns`, each sorted by the priority contract (layer, here the id modulo `layers`; longest
+/// placed first; id), and checks every pass against the model and what is shown for overlaps, right after the pass and
+/// halfway to the next.
+fn run_every(view: [f32; 2], passes: usize, every_ns: u64, layers: u32, frame: impl Fn(usize) -> Vec<Sym>) -> Runs {
     let mut placement = Placement::new();
-    let mut history: History = Vec::new();
+    let mut runs = Runs { placed: Vec::new(), shown: Vec::new(), held: 0 };
     let mut last: HashMap<u32, Prev> = HashMap::new();
     for k in 0..passes {
         let syms = frame(k);
-        history.resize(syms.len(), Vec::new());
+        runs.placed.resize(syms.len(), Vec::new());
+        runs.shown.resize(syms.len(), Vec::new());
         let mut order: Vec<usize> = (0..syms.len()).collect();
-        order.sort_by_key(|&i| (placement.placed_since(syms[i].id).unwrap_or(u64::MAX), syms[i].id));
+        order.sort_by_key(|&i| {
+            let id = syms[i].id;
+            (id % layers, placement.placed_since(id).unwrap_or(u64::MAX), id)
+        });
         let sorted: Vec<&Sym> = order.iter().map(|&i| &syms[i]).collect();
         let candidates: Vec<Candidate<'_>> = sorted.iter().map(|s| s.candidate()).collect();
-        placement.place(&candidates, view, k as u64 * 100 * MS);
+        let now = k as u64 * every_ns;
+        placement.place(&candidates, view, now);
         let results = placement.results();
         check_pass(&sorted, results, view, &|id| last.get(&id).copied().unwrap_or_default());
-        last = sorted.iter().zip(results).map(|(s, r)| (s.id, Prev::from(*r))).collect();
+        runs.held += check_shown(&placement, &sorted, results, now);
+        check_shown(&placement, &sorted, results, now + every_ns / 2);
+        remember(&mut last, &sorted, results);
         for (&i, r) in order.iter().zip(results) {
-            history[i].push((r.text, r.icon));
+            runs.placed[i].push((r.text, r.icon));
+            let on = placement.shown(syms[i].id, now);
+            runs.shown[i].push((on.text, on.icon));
         }
     }
-    history
+    runs
+}
+
+/// [`run_every`] with a pass every 100 ms (while panning, the runtime places at most that often). Returns what each
+/// pass placed.
+fn run(view: [f32; 2], passes: usize, frame: impl Fn(usize) -> Vec<Sym>) -> History {
+    run_every(view, passes, 100 * MS, 1, frame).placed
 }
 
 /// Picks one part of a history entry.
@@ -836,6 +1048,87 @@ fn zooming_out_hides_labels_only_when_crowded_out() {
     assert!(dropped > 100, "labels get crowded out: {dropped}");
 }
 
+/// Turns every anchor about the viewport's centre by `angle` (radians), keeping each shape's size and orientation
+/// (point labels stay upright as the map turns). Rotation scenes are centred point labels, like zoom scenes.
+fn rotated(base: &[Sym], view: [f32; 2], angle: f64) -> Vec<Sym> {
+    let c = [f64::from(view[0]) / 2.0, f64::from(view[1]) / 2.0];
+    let (sin, cos) = angle.sin_cos();
+    base.iter()
+        .map(|s| {
+            let Some(Text::Boxes(boxes)) = &s.text else { unreachable!("rotation scenes are point labels") };
+            let a = [0, 1].map(|i| f64::from(boxes[0].min[i] + boxes[0].max[i]) / 2.0 - c[i]);
+            let to = [c[0] + a[0] * cos - a[1] * sin, c[1] + a[0] * sin + a[1] * cos];
+            s.translated([(to[0] - c[0] - a[0]) as f32, (to[1] - c[1] - a[1]) as f32])
+        })
+        .collect()
+}
+
+/// Whether the symbol's first text box is on screen.
+fn on_screen(s: &Sym, view: [f32; 2]) -> bool {
+    let Some(Text::Boxes(boxes)) = &s.text else { unreachable!() };
+    let b = boxes[0];
+    b.max[0] > 0.0 && b.min[0] < view[0] && b.max[1] > 0.0 && b.min[1] < view[1]
+}
+
+/// What happened to shown parts over a run of passes.
+#[derive(Debug)]
+struct Blinks {
+    /// Times a part stopped being shown while its symbol was on screen,
+    hidden: usize,
+    /// of which after being shown for less than [`MIN_SHOWN_NS`],
+    under_min_shown: usize,
+    /// of which for at most 3 frames.
+    three_frames: usize,
+    /// Parts shown without being placed (held), summed over the passes.
+    held: usize,
+}
+
+/// Runs a pass every frame (16 ms) over `frame` (`run_every` checks that shown labels never overlap) and counts how
+/// shown parts were hidden.
+fn blinks(view: [f32; 2], layers: u32, frame: impl Fn(usize) -> Vec<Sym>) -> Blinks {
+    let runs = run_every(view, 125, 16 * MS, layers, &frame);
+    let mut out = Blinks { hidden: 0, under_min_shown: 0, three_frames: 0, held: runs.held };
+    for (i, h) in runs.shown.iter().enumerate() {
+        for part in PARTS {
+            let mut since = None;
+            for (k, p) in h.iter().enumerate() {
+                match (part(p), since) {
+                    (true, None) => since = Some(k),
+                    (false, Some(start)) => {
+                        since = None;
+                        if on_screen(&frame(k)[i], view) {
+                            out.hidden += 1;
+                            out.under_min_shown += usize::from(((k - start) as u64) * 16 * MS < MIN_SHOWN_NS);
+                            out.three_frames += usize::from(k - start <= 3);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn rotating_and_zooming_every_frame_never_show_overlaps() {
+    // The runtime places every frame while the camera rotates or zooms, and labels move relative to each other every
+    // frame. What is shown must still never overlap, at any instant (checked in `run_every`), with one layer or with
+    // three (where higher layers displace labels already shown, which are then held until the newcomer is shown).
+    // 2 s at 60 fps: turning 1° per frame, or zooming out by 0.4 % per frame.
+    let view = [800.0, 600.0];
+    let base = scene(24, 700, [-150.0, -250.0, 950.0, 850.0], false, true);
+    for layers in [1, 3] {
+        let turning = blinks(view, layers, |k| rotated(&base, view, (k as f64).to_radians()));
+        let zooming = blinks(view, layers, |k| zoomed(&base, view, 1.8 / 1.004f64.powi(k as i32)));
+        println!("{layers} layer(s): rotating {turning:?}, zooming out {zooming:?}");
+        assert!(turning.hidden > 50 && zooming.hidden > 50, "labels do get displaced");
+        if layers > 1 {
+            assert!(turning.held > 0 && zooming.held > 0, "and some are held first");
+        }
+    }
+}
+
 #[test]
 fn passes_are_deterministic() {
     let scenes: Vec<Vec<Sym>> =
@@ -910,11 +1203,9 @@ proptest! {
         let mut p = Placement::new();
         let first = place(&mut p, &syms, 0);
         check_pass(&syms.iter().collect::<Vec<_>>(), &first, VIEW, &first_pass);
-        // The previous pass as the next one sees it: the first occurrence of each id.
+        // The previous pass as the next one sees it.
         let mut last: HashMap<u32, Prev> = HashMap::new();
-        for (s, r) in syms.iter().zip(&first) {
-            last.entry(s.id).or_insert(Prev::from(*r));
-        }
+        remember(&mut last, &syms.iter().collect::<Vec<_>>(), &first);
         let moved: Vec<Sym> = syms.iter().map(|s| s.translated([shift.0, shift.1])).collect();
         let mut shuffled: Vec<&Sym> = moved.iter().collect();
         let mut rng = Rng(seed);
@@ -924,5 +1215,40 @@ proptest! {
         let candidates: Vec<Candidate<'_>> = shuffled.iter().map(|s| s.candidate()).collect();
         p.place(&candidates, VIEW, 50 * MS);
         check_pass(&shuffled, p.results(), VIEW, &|id| last.get(&id).copied().unwrap_or_default());
+    }
+
+    /// What is shown never overlaps, and text is never shown without its icon, at any instant: over passes at random
+    /// intervals that move and reshuffle the scene (so labels are displaced, held, resumed and committed to), checked
+    /// at each pass and at instants up to the next one, on both sides of the delays ending. Every pass also matches the
+    /// brute-force model.
+    #[test]
+    fn shown_symbols_never_overlap(
+        syms in arb_scene(),
+        seed in any::<u64>(),
+        steps in prop::collection::vec((-40.0f32..40.0, -40.0f32..40.0, 1u64..400), 1..10),
+    ) {
+        let mut p = Placement::new();
+        let mut rng = Rng(seed);
+        let mut last: HashMap<u32, Prev> = HashMap::new();
+        let (mut now, mut offset) = (0, [0.0f32; 2]);
+        for (dx, dy, gap_ms) in steps {
+            let moved: Vec<Sym> = syms.iter().map(|s| s.translated(offset)).collect();
+            let mut order: Vec<&Sym> = moved.iter().collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+            }
+            let candidates: Vec<Candidate<'_>> = order.iter().map(|s| s.candidate()).collect();
+            p.place(&candidates, VIEW, now);
+            let results = p.results();
+            check_pass(&order, results, VIEW, &|id| last.get(&id).copied().unwrap_or_default());
+            remember(&mut last, &order, results);
+            let next = now + gap_ms * MS;
+            for at in [0, 1, 100 * MS, SHOW_DELAY_NS - 1, SHOW_DELAY_NS, 200 * MS, 390 * MS].map(|d| now + d) {
+                if at < next {
+                    check_shown(&p, &order, results, at);
+                }
+            }
+            (now, offset) = (next, [offset[0] + dx, offset[1] + dy]);
+        }
     }
 }
