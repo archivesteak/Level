@@ -22,7 +22,6 @@ http = ["dep:ureq"]
 level-render = { workspace = true, features = [] }
 level-core.workspace = true
 level-geo.workspace = true
-level-geometry.workspace = true
 level-style.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -45,6 +44,7 @@ libc.workspace = true
 wgpu = { workspace = true, features = ["dx12", "vulkan", "metal"] }
 # Failing tests save what they drew.
 png.workspace = true
+level-geometry.workspace = true
 
 [lints]
 workspace = true

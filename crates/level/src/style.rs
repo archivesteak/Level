@@ -6,11 +6,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use level_core::bucket::{BuildSpec, FillFeaturePaint, LayerBuild, LayerBuildKind, LineFeaturePaint};
-use level_geometry::{LineCap as GeoCap, LineJoin as GeoJoin, LineStyle};
+use level_core::bucket::{BuildSpec, LayerBuild, LayerBuildKind};
 use level_style::{
-    Color, Diagnostic, EvalContext, LayerKind, LineCap, LineJoin, Palette, Property, PropertyType, Source, Style,
-    StyleError, TileSource as StyleTiles,
+    Color, Diagnostic, EvalContext, LayerKind, Palette, Property, PropertyType, Source, Style, StyleError,
+    TileSource as StyleTiles,
 };
 
 /// A parsed and validated Level Style document, and the theme to show it in. Cheap to clone.
@@ -136,11 +135,6 @@ fn per_feature<T: PropertyType>(property: &Property<T>) -> bool {
     property.class().depends_on_feature()
 }
 
-/// The property, if it's built per feature.
-fn feature_part<T: PropertyType>(property: &Property<T>) -> Option<Property<T>> {
-    per_feature(property).then(|| property.clone())
-}
-
 impl CompiledStyle {
     /// Prepares `style`. Layers of types the runtime doesn't draw yet (symbols, circles) and GeoJSON sources are
     /// skipped with a log message.
@@ -180,63 +174,17 @@ impl CompiledStyle {
             let source = layer.source.as_deref().and_then(|s| source_ids.iter().position(|id| *id == s));
             let draw = match (&layer.kind, source) {
                 (LayerKind::Background(_), _) => DrawKind::Background,
-                (LayerKind::Fill(fill), Some(source)) => {
-                    let paint = &fill.paint;
-                    let fill_paint =
-                        FillFeaturePaint { color: feature_part(&paint.color), opacity: feature_part(&paint.opacity) };
-                    let outline = paint.outline_color.as_ref().map(|color| LineFeaturePaint {
-                        color: feature_part(color),
-                        opacity: feature_part(&paint.opacity),
-                        width: feature_part(&paint.outline_width),
-                        ..LineFeaturePaint::default()
-                    });
-                    let draw = DrawKind::Fill {
-                        source,
-                        per_feature: !fill_paint.is_empty(),
-                        outline: outline.as_ref().map(|o| !o.is_empty()),
-                    };
-                    builds[source].push(LayerBuild {
-                        layer: index,
-                        source_layer: layer.source_layer.clone().unwrap_or_default(),
-                        filter: layer.filter.clone(),
-                        min_zoom: layer.minzoom,
-                        max_zoom: layer.maxzoom,
-                        kind: LayerBuildKind::Fill { paint: fill_paint, outline },
-                    });
-                    draw
-                }
-                (LayerKind::Line(line), Some(source)) => {
-                    let paint = &line.paint;
-                    let line_paint = LineFeaturePaint {
-                        color: feature_part(&paint.color),
-                        opacity: feature_part(&paint.opacity),
-                        width: feature_part(&paint.width),
-                        offset: feature_part(&paint.offset),
-                        blur: feature_part(&paint.blur),
-                    };
-                    let layout = &line.layout;
-                    let style = LineStyle::new(
-                        match layout.join {
-                            LineJoin::Miter => GeoJoin::Miter,
-                            LineJoin::Bevel => GeoJoin::Bevel,
-                            LineJoin::Round => GeoJoin::Round,
+                (LayerKind::Fill(_) | LayerKind::Line(_), Some(source)) => {
+                    let Some(build) = LayerBuild::from_style_layer(index, layer) else { continue };
+                    let draw = match &build.kind {
+                        LayerBuildKind::Fill { paint, outline } => DrawKind::Fill {
+                            source,
+                            per_feature: !paint.is_empty(),
+                            outline: outline.as_ref().map(|o| !o.is_empty()),
                         },
-                        match layout.cap {
-                            LineCap::Butt => GeoCap::Butt,
-                            LineCap::Square => GeoCap::Square,
-                            LineCap::Round => GeoCap::Round,
-                        },
-                    )
-                    .with_miter_limit(layout.miter_limit as f32);
-                    let draw = DrawKind::Line { source, per_feature: !line_paint.is_empty() };
-                    builds[source].push(LayerBuild {
-                        layer: index,
-                        source_layer: layer.source_layer.clone().unwrap_or_default(),
-                        filter: layer.filter.clone(),
-                        min_zoom: layer.minzoom,
-                        max_zoom: layer.maxzoom,
-                        kind: LayerBuildKind::Line { style, paint: line_paint },
-                    });
+                        LayerBuildKind::Line { paint, .. } => DrawKind::Line { source, per_feature: !paint.is_empty() },
+                    };
+                    builds[source].push(build);
                     draw
                 }
                 (LayerKind::Fill(_) | LayerKind::Line(_), None) => {
@@ -407,6 +355,8 @@ pub(crate) enum LayerUniforms {
 
 #[cfg(test)]
 mod tests {
+    use level_geometry::{LineCap as GeoCap, LineJoin as GeoJoin};
+
     use super::*;
 
     const STYLE: &str = r##"{

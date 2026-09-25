@@ -246,6 +246,27 @@ fn rotation_and_wheel_zoom_turn_around_their_anchor() {
     assert!(share > 0.99, "only {:.2}% of pixels scaled around the cursor", share * 100.0);
 }
 
+#[test]
+fn prefetched_parents_make_zooming_out_instant() {
+    let engine = engine(Arc::new(Fixtures));
+    let map = headless_map(&engine, downtown());
+    snapshot(&map, "prefetch-before");
+    // The parents of the view's centre load after it, below every visible tile (local files: well within a second).
+    std::thread::sleep(Duration::from_secs(1));
+
+    map.scroll_zoom(-1.0, f64::from(SIZE) / 2.0, f64::from(SIZE) / 2.0, false);
+    let zoomed_out = map.snapshot(Duration::ZERO).expect("snapshot");
+    save("prefetch-zoomed-out", &zoomed_out.image);
+    assert!(zoomed_out.complete, "the z13 tile was prefetched, so the first frame after zooming out is complete");
+    // And it's the same picture as a map that loaded that view from scratch.
+    let camera = map.camera();
+    assert!((camera.zoom - 13.5).abs() < 1e-9);
+    let fresh = engine.create_map(camera);
+    fresh.resize(SIZE, SIZE, 1.0);
+    fresh.set_style(style());
+    assert_eq!(snapshot(&fresh, "prefetch-fresh").rgba, zoomed_out.image.rgba);
+}
+
 /// The fixture style in palette tokens, with a `dark` theme and a slow transition. Residential landuse computes its
 /// colour with tokens, so the source's tiles bake the palette in and get rebuilt on theme switches.
 fn themed_style() -> MapStyle {

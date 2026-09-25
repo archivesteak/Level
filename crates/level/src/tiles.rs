@@ -6,6 +6,15 @@
 //! children and its nearest ready ancestor (up to [`MAX_FALLBACK_LEVELS`] up). The renderer's clip keeps a coarse
 //! fallback tile from painting over finer ones, so mixing levels is safe. Nothing flashes to the background: a tile
 //! only disappears when something at least as good covers its area, or when it's no longer near the view.
+//!
+//! Below every visible tile, it **prefetches**: the tiles where the camera will come to rest (a fling's or an
+//! animation's end is known in advance), then the parents of the view's tiles up to [`PREFETCH_PARENT_LEVELS`] up,
+//! which show at once when zooming out. Prefetched tiles upload only with what the frame's upload budget has left.
+//!
+//! A tile is built for an **evaluation zoom** (see `level_core::bucket`): its own zoom, or, for a tile shown beyond
+//! the source's maximum zoom whose paint samples zoom, the zoom level it's shown at. Ready tiles are **rebuilt** when
+//! that changes, or when a theme switch changes colours they bake in ([`TileSet::refresh`]); the old build keeps
+//! drawing until the new one is uploaded.
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,6 +26,10 @@ use crate::loader::{LoadHandle, Loaded};
 
 /// How far up to look for a ready ancestor to draw in place of a missing tile.
 pub(crate) const MAX_FALLBACK_LEVELS: u8 = 4;
+/// How many levels of parents of the view's tiles to prefetch.
+pub(crate) const PREFETCH_PARENT_LEVELS: u8 = 3;
+/// Load priority of the view's nearest tile; the others count down from it, and prefetches go below zero.
+const VISIBLE_PRIORITY: i32 = 1_000_000;
 /// First retry of an unavailable tile after this long, doubling up to [`RETRY_MAX_NS`].
 const RETRY_BASE_NS: u64 = 1_000_000_000;
 const RETRY_MAX_NS: u64 = 60_000_000_000;
@@ -28,6 +41,8 @@ const MAX_NEGATIVE_ENTRIES: usize = 2048;
 pub(crate) struct BuiltTile {
     pub mesh: Option<PreparedMesh>,
     pub layers: Vec<LayerRange>,
+    /// The zoom its paint was evaluated at.
+    pub eval_zoom: u8,
 }
 
 /// A tile on the GPU.
@@ -36,6 +51,8 @@ pub(crate) struct ReadyTile {
     pub mesh: Option<TileMesh>,
     /// Sorted by layer.
     pub layers: Vec<LayerRange>,
+    /// The zoom its paint was evaluated at.
+    pub eval_zoom: u8,
 }
 
 impl ReadyTile {
@@ -63,8 +80,7 @@ enum Slot {
     Corrupt,
 }
 
-/// A ready tile being rebuilt after a theme switch changed colours it bakes in. The old build keeps drawing until
-/// the new one is uploaded, so nothing flashes.
+/// A ready tile being rebuilt. The old build keeps drawing until the new one is uploaded, so nothing flashes.
 enum Refresh {
     /// Load it (again, after a failure) from this time.
     Wanted {
@@ -78,10 +94,24 @@ struct Entry {
     slot: Slot,
     /// Only for [`Slot::Ready`] tiles.
     refresh: Option<Refresh>,
-    /// The frame this tile was last wanted or drawn in.
+    /// The ready tile bakes in colours of a palette that's no longer shown.
+    palette_stale: bool,
+    /// The frame this tile was last wanted, prefetched or drawn in.
     last_used: u64,
     /// Failed attempts in a row (for the retry backoff).
     failures: u32,
+}
+
+impl Entry {
+    fn new(frame: u64) -> Self {
+        Self {
+            slot: Slot::Unavailable { retry_at_ns: 0 },
+            refresh: None,
+            palette_stale: false,
+            last_used: frame,
+            failures: 0,
+        }
+    }
 }
 
 impl Drop for Entry {
@@ -112,9 +142,33 @@ impl UploadBudget {
     pub fn per_frame() -> Self {
         Self { tiles: 3, bytes: 2 * 1024 * 1024 }
     }
+}
 
+/// Puts built tiles' meshes on the GPU, within the frame's budget.
+pub(crate) trait Uploader {
+    /// Whether the frame's budget is spent.
+    fn spent(&self) -> bool;
+    /// Uploads a tile's mesh (none for a tile with nothing to draw), charging the budget.
+    fn upload(&mut self, mesh: Option<PreparedMesh>) -> Option<TileMesh>;
+}
+
+/// The engine's uploader.
+pub(crate) struct GpuUploader<'a> {
+    pub ctx: &'a GpuContext,
+    pub arena: &'a mut GeometryArena,
+    pub budget: &'a mut UploadBudget,
+}
+
+impl Uploader for GpuUploader<'_> {
     fn spent(&self) -> bool {
-        self.tiles == 0 || self.bytes == 0
+        self.budget.tiles == 0 || self.budget.bytes == 0
+    }
+
+    fn upload(&mut self, mesh: Option<PreparedMesh>) -> Option<TileMesh> {
+        let mesh = mesh.map(|prepared| self.arena.upload(self.ctx, prepared));
+        self.budget.tiles = self.budget.tiles.saturating_sub(1);
+        self.budget.bytes = self.budget.bytes.saturating_sub(mesh.as_ref().map_or(0, TileMesh::bytes));
+        mesh
     }
 }
 
@@ -123,17 +177,52 @@ impl UploadBudget {
 pub(crate) struct UpdateResult {
     /// When the next failed tile should be retried.
     pub next_retry_ns: Option<u64>,
-    /// Every wanted tile is ready, empty or bad: nothing more will arrive for this view.
+    /// Every wanted tile is ready, empty or bad, and built for the view: nothing more will arrive for it.
     pub complete: bool,
+    /// Built tiles of the view are waiting for the next frame's upload budget.
+    pub waiting_uploads: bool,
 }
+
+/// What [`TileSet::update`] loads tiles for.
+pub(crate) struct View<'a> {
+    pub transform: &'a Transform,
+    /// Where the camera will come to rest, while it moves on its own.
+    pub predicted: Option<&'a Transform>,
+    pub options: &'a TileCoverOptions,
+    /// The evaluation zoom of over-zoomed tiles, when the source's paint samples zoom; `None` builds every tile at
+    /// its own zoom.
+    pub overzoom_eval: Option<u8>,
+}
+
+impl View<'_> {
+    /// The zoom tile `id` is built for.
+    fn eval_zoom(&self, id: TileId) -> u8 {
+        match self.overzoom_eval {
+            Some(zoom) if id.z >= self.options.max_zoom => zoom.max(id.z),
+            _ => id.z,
+        }
+    }
+}
+
+/// Starts loading a tile: its id, evaluation zoom and priority.
+pub(crate) type Load<'a> = dyn FnMut(TileId, u8, i32) -> LoadHandle + 'a;
 
 #[derive(Default)]
 pub(crate) struct TileSet {
     entries: HashMap<TileId, Entry>,
     frame: u64,
+    /// The tiles covering the view, nearest the centre first.
     wanted: Vec<WrappedTileId>,
+    wanted_ids: HashSet<TileId>,
+    /// Tiles loaded ahead of need, most useful first.
+    prefetch: Vec<WrappedTileId>,
+    prefetch_ids: HashSet<TileId>,
+    /// Scratch: the tiles covering the predicted view.
+    predicted: Vec<WrappedTileId>,
     draw: Vec<WrappedTileId>,
     ready_bytes: u64,
+    /// The last update found the view complete.
+    complete: bool,
 }
 
 impl Drop for TileSet {
@@ -147,8 +236,12 @@ impl TileSet {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.wanted.clear();
+        self.wanted_ids.clear();
+        self.prefetch.clear();
+        self.prefetch_ids.clear();
         self.draw.clear();
         self.ready_bytes = 0;
+        self.complete = false;
     }
 
     /// Rebuilds every tile, with the source's new build step: a theme switch changed colours the tiles bake in.
@@ -166,6 +259,7 @@ impl TileSet {
                 if let Some(Refresh::Loading(handle)) = entry.refresh.replace(Refresh::Wanted { retry_at_ns: 0 }) {
                     handle.cancel();
                 }
+                entry.palette_stale = true;
                 true
             }
             Slot::Loading(_) | Slot::Built(_) => {
@@ -179,14 +273,17 @@ impl TileSet {
             Slot::Unavailable { .. } | Slot::Empty | Slot::Corrupt => true,
         });
         self.ready_bytes -= freed;
+        self.complete = false;
     }
 
-    /// Records the outcome of a load. Results for tiles that were cancelled meanwhile are dropped.
-    pub fn loaded(&mut self, id: TileId, loaded: Loaded<BuiltTile>, now_ns: u64) {
-        let Some(entry) = self.entries.get_mut(&id) else { return };
+    /// Records the outcome of a load, and returns whether it can change the picture: a tile in view, or a possible
+    /// stand-in while the view is incomplete. Results for tiles that were cancelled meanwhile are dropped.
+    pub fn loaded(&mut self, id: TileId, loaded: Loaded<BuiltTile>, now_ns: u64) -> bool {
+        let shows = self.wanted_ids.contains(&id) || !self.complete;
+        let Some(entry) = self.entries.get_mut(&id) else { return false };
         let refreshing = matches!(entry.refresh, Some(Refresh::Loading(_)));
         if !refreshing && !matches!(entry.slot, Slot::Loading(_)) {
-            return;
+            return false;
         }
         let slot = match loaded {
             Loaded::Data { value, .. } => {
@@ -216,7 +313,7 @@ impl TileSet {
         };
         if !refreshing {
             entry.slot = slot;
-            return;
+            return shows;
         }
         entry.refresh = match slot {
             Slot::Built(built) => Some(Refresh::Built(built)),
@@ -230,96 +327,93 @@ impl TileSet {
                 None
             }
         };
+        shows
     }
 
-    /// Uploads built tiles and rebuilds, most wanted first, within `budget`. Returns whether any are still waiting.
-    pub fn upload(&mut self, ctx: &GpuContext, arena: &mut GeometryArena, budget: &mut UploadBudget) -> bool {
-        let mut waiting = false;
-        for wanted in &self.wanted {
-            let Some(entry) = self.entries.get_mut(&wanted.id) else { continue };
-            let rebuilt = matches!(entry.refresh, Some(Refresh::Built(_)));
-            if !rebuilt && !matches!(entry.slot, Slot::Built(_)) {
-                continue;
-            }
-            if budget.spent() {
-                waiting = true;
-                break;
-            }
-            let built = if rebuilt {
-                let Some(Refresh::Built(built)) = entry.refresh.take() else { unreachable!() };
-                built
-            } else {
-                let Slot::Built(built) = std::mem::replace(&mut entry.slot, Slot::Empty) else { unreachable!() };
-                built
-            };
-            let mesh = built.mesh.map(|prepared| arena.upload(ctx, prepared));
-            let ready = ReadyTile { mesh, layers: built.layers };
-            let bytes = ready.bytes();
-            if let Slot::Ready(old) = std::mem::replace(&mut entry.slot, Slot::Ready(ready)) {
-                self.ready_bytes -= old.bytes();
-            }
-            self.ready_bytes += bytes;
-            budget.tiles -= 1;
-            budget.bytes = budget.bytes.saturating_sub(bytes);
-        }
-        waiting
+    /// Uploads prefetched tiles with what's left of the frame's budget (after every source's
+    /// [`update`](Self::update)).
+    pub fn upload_prefetched(&mut self, uploader: &mut dyn Uploader) {
+        upload_tiles(&self.prefetch, &mut self.entries, &mut self.ready_bytes, uploader);
     }
 
-    /// Works out the tiles for `transform`'s view: starts loads (through `load`, given the tile and its priority),
-    /// cancels loads that are no longer wanted, and picks what to draw ([`draw_list`](Self::draw_list)).
+    /// Works out the tiles for `view`: starts loads and rebuilds through `load`, prefetches, cancels loads that are
+    /// no longer wanted, uploads the view's built tiles and rebuilds (nearest first, within the budget), and picks
+    /// what to draw ([`draw_list`](Self::draw_list)).
     pub fn update(
         &mut self,
-        transform: &Transform,
-        options: &TileCoverOptions,
+        view: &View<'_>,
         now_ns: u64,
-        load: &mut dyn FnMut(TileId, i32) -> LoadHandle,
+        load: &mut Load<'_>,
+        uploader: &mut dyn Uploader,
     ) -> UpdateResult {
         self.frame += 1;
         let frame = self.frame;
-        transform.covering_tiles_into(options, &mut self.wanted);
-        let wanted: HashSet<TileId> = self.wanted.iter().map(|w| w.id).collect();
+        view.transform.covering_tiles_into(view.options, &mut self.wanted);
+        self.wanted_ids.clear();
+        self.wanted_ids.extend(self.wanted.iter().map(|w| w.id));
+        self.plan_prefetch(view);
 
-        // Loads for tiles that left the view stop (dropping an entry cancels its loads), and built-but-unwanted tiles
-        // are dropped.
+        // Loads for tiles neither wanted nor prefetched stop (dropping an entry cancels its loads), and so do built
+        // tiles.
+        let (wanted, prefetch) = (&self.wanted_ids, &self.prefetch_ids);
         self.entries.retain(|id, entry| match &entry.slot {
-            Slot::Loading(_) | Slot::Built(_) => wanted.contains(id),
+            Slot::Loading(_) | Slot::Built(_) => wanted.contains(id) || prefetch.contains(id),
             _ => true,
         });
 
         // Start what's missing, and rebuilds, nearest first.
-        let mut result = UpdateResult { next_retry_ns: None, complete: true };
         let mut next_retry: Option<u64> = None;
         let mut retry = |at: u64| next_retry = Some(next_retry.map_or(at, |t: u64| t.min(at)));
         for (rank, tile) in self.wanted.iter().enumerate() {
-            let priority = 1_000_000 - rank as i32;
-            let entry = self.entries.entry(tile.id).or_insert_with(|| Entry {
-                slot: Slot::Unavailable { retry_at_ns: 0 },
-                refresh: None,
-                last_used: frame,
-                failures: 0,
-            });
+            let priority = VISIBLE_PRIORITY - rank as i32;
+            let eval_zoom = view.eval_zoom(tile.id);
+            let entry = self.entries.entry(tile.id).or_insert_with(|| Entry::new(frame));
             entry.last_used = frame;
             if let Slot::Unavailable { retry_at_ns } = entry.slot {
                 if now_ns >= retry_at_ns {
-                    entry.slot = Slot::Loading(load(tile.id, priority));
+                    entry.slot = Slot::Loading(load(tile.id, eval_zoom, priority));
                 } else {
                     retry(retry_at_ns);
+                }
+            }
+            // A ready tile built for another evaluation zoom, or with an old palette baked in, is rebuilt.
+            if let Slot::Ready(ready) = &entry.slot {
+                let rebuild = entry.palette_stale || ready.eval_zoom != eval_zoom;
+                match &entry.refresh {
+                    None if rebuild => entry.refresh = Some(Refresh::Wanted { retry_at_ns: 0 }),
+                    Some(Refresh::Built(built)) if built.eval_zoom != eval_zoom => {
+                        entry.refresh = rebuild.then_some(Refresh::Wanted { retry_at_ns: 0 });
+                    }
+                    _ => {}
                 }
             }
             if let Some(Refresh::Wanted { retry_at_ns }) = entry.refresh {
                 if now_ns >= retry_at_ns {
-                    entry.refresh = Some(Refresh::Loading(load(tile.id, priority)));
+                    entry.refresh = Some(Refresh::Loading(load(tile.id, eval_zoom, priority)));
                 } else {
                     retry(retry_at_ns);
                 }
             }
-            if entry.refresh.is_some()
-                || matches!(entry.slot, Slot::Loading(_) | Slot::Built(_) | Slot::Unavailable { .. })
+        }
+        // Then prefetches, below every visible tile. Failed ones are retried when a frame comes anyway.
+        for (rank, tile) in self.prefetch.iter().enumerate() {
+            let entry = self.entries.entry(tile.id).or_insert_with(|| Entry::new(frame));
+            entry.last_used = frame;
+            if let Slot::Unavailable { retry_at_ns } = entry.slot
+                && now_ns >= retry_at_ns
             {
-                result.complete = false;
+                entry.slot = Slot::Loading(load(tile.id, view.eval_zoom(tile.id), -1 - rank as i32));
             }
         }
-        result.next_retry_ns = next_retry;
+
+        // Tiles that arrived, or just came into view having been prefetched, go up now, so this frame shows them.
+        let waiting_uploads = upload_tiles(&self.wanted, &mut self.entries, &mut self.ready_bytes, uploader);
+        let complete = self.wanted.iter().all(|tile| {
+            self.entries.get(&tile.id).is_some_and(|entry| {
+                entry.refresh.is_none() && matches!(entry.slot, Slot::Ready(_) | Slot::Empty | Slot::Corrupt)
+            })
+        });
+        let result = UpdateResult { next_retry_ns: next_retry, complete, waiting_uploads };
 
         // What to draw: each wanted tile, or its stand-ins.
         let mut draw: Vec<WrappedTileId> = Vec::with_capacity(self.wanted.len());
@@ -373,6 +467,7 @@ impl TileSet {
         // they came back as stand-ins. Stand-ins don't get rebuilt.
         if self.entries.values().any(|e| e.refresh.is_some()) {
             let drawn: HashSet<TileId> = draw.iter().map(|t| t.id).collect();
+            let wanted = &self.wanted_ids;
             let mut freed = 0;
             self.entries.retain(|id, entry| {
                 if entry.refresh.is_none() || wanted.contains(id) {
@@ -395,7 +490,34 @@ impl TileSet {
         // Coarsest first: finer tiles get the higher clip ids and win where they overlap.
         draw.sort_unstable_by_key(|t| (t.id.z, t.wrap, t.id.x, t.id.y));
         self.draw = draw;
+        self.complete = result.complete;
         result
+    }
+
+    /// Picks the tiles to load ahead of need, most useful first: where the camera will come to rest, then the
+    /// parents of the view's tiles, one level up at a time and nearest the centre first. That's a third more tiles
+    /// (¼ + 1/16 + 1/64), and zooming out shows at once what was on screen.
+    fn plan_prefetch(&mut self, view: &View<'_>) {
+        self.prefetch.clear();
+        self.prefetch_ids.clear();
+        let (wanted, prefetch, ids) = (&self.wanted_ids, &mut self.prefetch, &mut self.prefetch_ids);
+        let mut add = |tile: WrappedTileId| {
+            if !wanted.contains(&tile.id) && ids.insert(tile.id) {
+                prefetch.push(tile);
+            }
+        };
+        if let Some(predicted) = view.predicted {
+            predicted.covering_tiles_into(view.options, &mut self.predicted);
+            self.predicted.iter().copied().for_each(&mut add);
+        }
+        for levels in 1..=PREFETCH_PARENT_LEVELS {
+            for tile in &self.wanted {
+                let ancestor = (0..levels).try_fold(*tile, |t, _| t.parent());
+                if let Some(ancestor) = ancestor.filter(|a| a.id.z >= view.options.min_zoom) {
+                    add(ancestor);
+                }
+            }
+        }
     }
 
     /// The tiles to draw this frame, coarsest first, with their GPU data.
@@ -444,5 +566,320 @@ impl TileSet {
                 self.entries.remove(&id);
             }
         }
+    }
+}
+
+/// Uploads the built tiles and rebuilds among `tiles`, in order, while the budget lasts. Returns whether any are
+/// still waiting.
+fn upload_tiles(
+    tiles: &[WrappedTileId],
+    entries: &mut HashMap<TileId, Entry>,
+    ready_bytes: &mut u64,
+    uploader: &mut dyn Uploader,
+) -> bool {
+    for tile in tiles {
+        let Some(entry) = entries.get_mut(&tile.id) else { continue };
+        let rebuilt = matches!(entry.refresh, Some(Refresh::Built(_)));
+        if !rebuilt && !matches!(entry.slot, Slot::Built(_)) {
+            continue;
+        }
+        if uploader.spent() {
+            return true;
+        }
+        let built = if rebuilt {
+            let Some(Refresh::Built(built)) = entry.refresh.take() else { unreachable!() };
+            entry.palette_stale = false;
+            built
+        } else {
+            let Slot::Built(built) = std::mem::replace(&mut entry.slot, Slot::Empty) else { unreachable!() };
+            built
+        };
+        let ready = ReadyTile { mesh: uploader.upload(built.mesh), layers: built.layers, eval_zoom: built.eval_zoom };
+        *ready_bytes += ready.bytes();
+        if let Slot::Ready(old) = std::mem::replace(&mut entry.slot, Slot::Ready(ready)) {
+            *ready_bytes -= old.bytes();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use level_geo::{Camera, LngLat, Viewport};
+
+    use super::*;
+
+    /// A 1024×768 view of Portland at `zoom`.
+    fn transform(zoom: f64) -> Transform {
+        Transform::new(Camera::new(LngLat::new(-122.68, 45.52), zoom), Viewport::new(1024.0, 768.0, 1.0))
+    }
+
+    /// Uploads up to this many tiles. Tiles in these tests have no meshes, so no GPU is needed.
+    struct Budget(u32);
+
+    impl Uploader for Budget {
+        fn spent(&self) -> bool {
+            self.0 == 0
+        }
+
+        fn upload(&mut self, mesh: Option<PreparedMesh>) -> Option<TileMesh> {
+            assert!(mesh.is_none());
+            self.0 -= 1;
+            None
+        }
+    }
+
+    type Loads = Vec<(TileId, u8, i32)>;
+
+    /// Runs a frame's update at `now_ns` with `budget`, returning the loads it started as (tile, eval zoom, priority).
+    fn frame(tiles: &mut TileSet, view: &View<'_>, now_ns: u64, budget: &mut Budget) -> (UpdateResult, Loads) {
+        let mut loads = Vec::new();
+        let mut load = |tile, eval, priority| {
+            loads.push((tile, eval, priority));
+            LoadHandle::detached()
+        };
+        let result = tiles.update(view, now_ns, &mut load, budget);
+        (result, loads)
+    }
+
+    /// A frame with an unlimited budget.
+    fn update(tiles: &mut TileSet, view: &View<'_>) -> (UpdateResult, Loads) {
+        frame(tiles, view, 0, &mut Budget(u32::MAX))
+    }
+
+    /// A tile's build, with nothing to draw.
+    fn built(eval_zoom: u8) -> Loaded<BuiltTile> {
+        Loaded::Data { value: BuiltTile { mesh: None, layers: Vec::new(), eval_zoom }, stale: false }
+    }
+
+    /// Delivers a build for every load, at its evaluation zoom. Returns how many deliveries could change the picture.
+    fn deliver(tiles: &mut TileSet, loads: &Loads) -> usize {
+        loads.iter().filter(|&&(tile, eval, _)| tiles.loaded(tile, built(eval), 0)).count()
+    }
+
+    /// The tiles drawn, with the zoom each was built for.
+    fn drawn(tiles: &TileSet) -> Vec<(TileId, u8)> {
+        tiles.draw_list().map(|(tile, ready)| (tile.id, ready.eval_zoom)).collect()
+    }
+
+    fn options() -> TileCoverOptions {
+        TileCoverOptions { min_zoom: 0, max_zoom: 14, ..TileCoverOptions::default() }
+    }
+
+    #[test]
+    fn prefetches_below_the_view_where_the_camera_is_heading_and_parents() {
+        let options = TileCoverOptions { min_zoom: 0, max_zoom: 14, ..TileCoverOptions::default() };
+        let here = transform(12.3);
+        let mut there = transform(12.3);
+        there.set_camera(Camera::new(LngLat::new(-122.5, 45.6), 12.3));
+        let mut tiles = TileSet::default();
+        let view = View { transform: &here, predicted: Some(&there), options: &options, overzoom_eval: None };
+        let (result, loads) = update(&mut tiles, &view);
+        assert!(!result.complete);
+
+        let visible: Vec<_> = loads.iter().filter(|l| l.2 > 0).collect();
+        let prefetched: Vec<_> = loads.iter().filter(|l| l.2 < 0).collect();
+        assert_eq!(visible.len(), tiles.wanted.len());
+        assert!(visible.iter().all(|l| l.0.z == 12 && l.1 == 12), "visible tiles at the data zoom");
+        assert!(visible.windows(2).all(|w| w[0].2 > w[1].2), "nearest first");
+        // Where the camera is heading comes first, then parents up to three levels.
+        let first_parent = prefetched.iter().position(|l| l.0.z < 12).expect("parents");
+        assert!(first_parent > 0 && prefetched[..first_parent].iter().all(|l| l.0.z == 12));
+        let parent_levels: HashSet<u8> = prefetched[first_parent..].iter().map(|l| l.0.z).collect();
+        assert_eq!(parent_levels, HashSet::from([11, 10, 9]));
+        assert!(prefetched.windows(2).all(|w| w[0].2 > w[1].2), "in order of usefulness");
+        let wanted: HashSet<TileId> = tiles.wanted.iter().map(|w| w.id).collect();
+        assert!(prefetched.iter().all(|l| !wanted.contains(&l.0)), "nothing twice");
+
+        // Loads in flight aren't started again, and prefetches stay loading while they're still useful.
+        let (_, again) = update(&mut tiles, &view);
+        assert!(again.is_empty(), "{again:?}");
+        // Once the camera stops, the destination's loads are dropped, the parents' kept.
+        let resting = View { predicted: None, ..view };
+        let (_, again) = update(&mut tiles, &resting);
+        assert!(again.is_empty());
+        let loading = tiles.entries.values().filter(|e| matches!(e.slot, Slot::Loading(_))).count();
+        assert_eq!(loading, tiles.wanted.len() + tiles.prefetch.len());
+        assert!(tiles.prefetch.iter().all(|t| t.id.z < 12));
+    }
+
+    #[test]
+    fn overzoomed_tiles_are_built_for_the_zoom_they_show() {
+        let options = TileCoverOptions { min_zoom: 0, max_zoom: 14, ..TileCoverOptions::default() };
+        let deep = transform(16.4);
+        let mut tiles = TileSet::default();
+        let view = View { transform: &deep, predicted: None, options: &options, overzoom_eval: Some(16) };
+        let (_, loads) = update(&mut tiles, &view);
+        let visible: Vec<_> = loads.iter().filter(|l| l.2 > 0).collect();
+        assert!(!visible.is_empty() && visible.iter().all(|l| l.0.z == 14 && l.1 == 16), "{visible:?}");
+        // Parents are built at their own zoom.
+        assert!(loads.iter().filter(|l| l.0.z < 14).all(|l| l.1 == l.0.z));
+        // Sources whose paint doesn't sample zoom build at the tile zoom.
+        let mut tiles = TileSet::default();
+        let (_, loads) = update(&mut tiles, &View { overzoom_eval: None, ..view });
+        assert!(loads.iter().all(|l| l.1 == l.0.z));
+    }
+
+    #[test]
+    fn arrivals_go_up_and_complete_the_view() {
+        let options = options();
+        let here = transform(12.3);
+        let view = View { transform: &here, predicted: None, options: &options, overzoom_eval: None };
+        let mut tiles = TileSet::default();
+        let (result, loads) = update(&mut tiles, &view);
+        assert!(!result.complete && drawn(&tiles).is_empty());
+        let visible: Loads = loads.iter().copied().filter(|l| l.2 > 0).collect();
+        assert_eq!(deliver(&mut tiles, &visible), visible.len(), "view tiles redraw");
+
+        let (result, again) = update(&mut tiles, &view);
+        assert!(again.is_empty());
+        assert!(result.complete && !result.waiting_uploads);
+        let mut shown: Vec<TileId> = drawn(&tiles).into_iter().map(|d| d.0).collect();
+        let mut wanted: Vec<TileId> = visible.iter().map(|l| l.0).collect();
+        shown.sort_unstable_by_key(|t| (t.x, t.y));
+        wanted.sort_unstable_by_key(|t| (t.x, t.y));
+        assert_eq!(shown, wanted);
+
+        // Now the view is complete, prefetched tiles arriving don't redraw: they wait for the next frame.
+        let parents: Loads = loads.iter().copied().filter(|l| l.2 < 0).collect();
+        assert!(!parents.is_empty());
+        assert_eq!(deliver(&mut tiles, &parents), 0);
+    }
+
+    #[test]
+    fn the_view_uploads_before_prefetches() {
+        let options = options();
+        let here = transform(12.3);
+        let view = View { transform: &here, predicted: None, options: &options, overzoom_eval: None };
+        let mut tiles = TileSet::default();
+        let (_, loads) = update(&mut tiles, &view);
+        // Everything arrives at once; the budget takes two tiles a frame.
+        deliver(&mut tiles, &loads);
+        let visible = tiles.wanted.len();
+        let mut frames = 0;
+        loop {
+            frames += 1;
+            let mut budget = Budget(2);
+            let (result, _) = frame(&mut tiles, &view, 0, &mut budget);
+            let uploaded_prefetch = tiles
+                .prefetch
+                .iter()
+                .any(|t| matches!(tiles.entries.get(&t.id).map(|e| &e.slot), Some(Slot::Ready(_))));
+            // No prefetch goes up before the whole view is.
+            assert!(!uploaded_prefetch || result.complete);
+            if result.complete {
+                assert!(!result.waiting_uploads);
+                break;
+            }
+            assert!(result.waiting_uploads && budget.0 == 0);
+            tiles.upload_prefetched(&mut budget);
+        }
+        assert_eq!(frames, visible.div_ceil(2));
+    }
+
+    #[test]
+    fn missing_tiles_are_covered_by_stand_ins() {
+        let options = options();
+        let (near, nearer) = (transform(12.3), transform(13.2));
+        let mut tiles = TileSet::default();
+        let view = View { transform: &near, predicted: None, options: &options, overzoom_eval: None };
+        let (_, loads) = update(&mut tiles, &view);
+        deliver(&mut tiles, &loads);
+        assert!(update(&mut tiles, &view).0.complete);
+
+        // Zooming in: the z13 tiles are loading, so their z12 parents stand in.
+        let closer = View { transform: &nearer, ..view };
+        let (result, loads) = update(&mut tiles, &closer);
+        assert!(!result.complete && loads.iter().any(|l| l.0.z == 13));
+        let shown = drawn(&tiles);
+        assert!(!shown.is_empty() && shown.iter().all(|d| d.0.z == 12), "{shown:?}");
+        // As they arrive, they replace their parents.
+        deliver(&mut tiles, &loads);
+        assert!(update(&mut tiles, &closer).0.complete);
+        assert!(drawn(&tiles).iter().all(|d| d.0.z == 13));
+    }
+
+    #[test]
+    fn overzoomed_tiles_are_rebuilt_while_the_old_build_draws() {
+        let options = options();
+        let (at16, at17) = (transform(16.4), transform(17.2));
+        let mut tiles = TileSet::default();
+        let view16 = View { transform: &at16, predicted: None, options: &options, overzoom_eval: Some(16) };
+        let (_, loads) = update(&mut tiles, &view16);
+        deliver(&mut tiles, &loads);
+        assert!(update(&mut tiles, &view16).0.complete);
+        assert!(drawn(&tiles).iter().all(|d| d.1 == 16));
+
+        // One level deeper: rebuilds at 17 start, and the builds for 16 keep drawing meanwhile.
+        let view17 = View { transform: &at17, overzoom_eval: Some(17), ..view16 };
+        let (result, loads) = update(&mut tiles, &view17);
+        let rebuilds: Loads = loads.iter().copied().filter(|l| l.2 > 0).collect();
+        assert!(!result.complete && !rebuilds.is_empty() && rebuilds.iter().all(|l| l.1 == 17));
+        assert!(!drawn(&tiles).is_empty() && drawn(&tiles).iter().all(|d| d.1 == 16));
+        deliver(&mut tiles, &rebuilds);
+        assert!(update(&mut tiles, &view17).0.complete);
+        assert!(drawn(&tiles).iter().all(|d| d.1 == 17));
+
+        // Back at 16 before a rebuild for 17 lands: the late build is dropped instead of swapped in and redone.
+        let (_, loads) = update(&mut tiles, &view16);
+        let rebuilds: Loads = loads.iter().copied().filter(|l| l.2 > 0 && l.1 == 16).collect();
+        deliver(&mut tiles, &rebuilds);
+        assert!(update(&mut tiles, &view16).0.complete);
+        let (_, loads) = update(&mut tiles, &view17);
+        let late: Loads = loads.iter().copied().filter(|l| l.2 > 0).collect();
+        assert!(!late.is_empty());
+        let (_, loads) = update(&mut tiles, &view16);
+        assert!(loads.iter().all(|l| l.2 < 0), "the tiles are right for 16 again: no rebuild");
+        deliver(&mut tiles, &late);
+        let (result, loads) = update(&mut tiles, &view16);
+        assert!(result.complete && loads.is_empty());
+        assert!(drawn(&tiles).iter().all(|d| d.1 == 16));
+    }
+
+    #[test]
+    fn theme_refreshes_rebuild_the_view_and_forget_the_rest() {
+        let options = options();
+        let here = transform(12.3);
+        let view = View { transform: &here, predicted: None, options: &options, overzoom_eval: None };
+        let mut tiles = TileSet::default();
+        let (_, loads) = update(&mut tiles, &view);
+        deliver(&mut tiles, &loads);
+        update(&mut tiles, &view);
+        tiles.upload_prefetched(&mut Budget(u32::MAX));
+        let parents = tiles.prefetch.len();
+        let ready = |tiles: &TileSet| tiles.entries.values().filter(|e| matches!(e.slot, Slot::Ready(_))).count();
+        assert_eq!(ready(&tiles), tiles.wanted.len() + parents);
+
+        tiles.refresh();
+        assert_eq!(ready(&tiles), tiles.wanted.len(), "out of view, old colours are dropped");
+        let before = drawn(&tiles);
+        let (result, loads) = update(&mut tiles, &view);
+        assert!(!result.complete);
+        assert_eq!(drawn(&tiles), before, "the old builds keep drawing");
+        let rebuilds: Loads = loads.iter().copied().filter(|l| l.2 > 0).collect();
+        assert_eq!(rebuilds.len(), tiles.wanted.len());
+        assert_eq!(deliver(&mut tiles, &rebuilds), rebuilds.len());
+        let (result, loads) = update(&mut tiles, &view);
+        assert!(result.complete && loads.iter().all(|l| l.2 < 0), "rebuilt once: {loads:?}");
+    }
+
+    #[test]
+    fn unavailable_tiles_retry_with_backoff() {
+        let options = options();
+        let here = transform(12.3);
+        let view = View { transform: &here, predicted: None, options: &options, overzoom_eval: None };
+        let mut tiles = TileSet::default();
+        let (_, loads) = update(&mut tiles, &view);
+        let (tile, ..) = loads[0];
+        assert!(tiles.loaded(tile, Loaded::Unavailable("offline".into()), 0));
+        let (result, loads) = frame(&mut tiles, &view, 10, &mut Budget(9));
+        assert!(!loads.iter().any(|l| l.0 == tile));
+        assert_eq!(result.next_retry_ns, Some(RETRY_BASE_NS));
+        let (_, loads) = frame(&mut tiles, &view, RETRY_BASE_NS, &mut Budget(9));
+        assert!(loads.iter().any(|l| l.0 == tile));
+        // The second failure waits twice as long.
+        assert!(tiles.loaded(tile, Loaded::Unavailable("offline".into()), RETRY_BASE_NS));
+        let (result, _) = frame(&mut tiles, &view, RETRY_BASE_NS, &mut Budget(9));
+        assert_eq!(result.next_retry_ns, Some(3 * RETRY_BASE_NS));
     }
 }

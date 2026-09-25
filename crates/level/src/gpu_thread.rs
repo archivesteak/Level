@@ -17,10 +17,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use level_core::bucket::{Builder, MeshKind, Part};
+use level_core::bucket::{BuildSpec, Builder, MeshKind, Part};
 use level_geo::{
     Camera, CameraController, CubicBezier, DVec2, Easing, PlatformGesture, Pointer, TileCoverOptions, TileId,
-    TouchEvent, TouchKind, Viewport,
+    TouchEvent, TouchKind, Transform, Viewport,
 };
 use level_render::{
     Acquired, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image, LayerDraw,
@@ -33,9 +33,9 @@ use crate::clock;
 use crate::engine::{Event, FrameClock, MapId, Shared, Snapshot};
 use crate::loader::{Build, Done, LoadHandle, LoadRequest, Loaded};
 use crate::source::{self, Resolved};
-use crate::style::{CompiledSource, CompiledStyle, DrawKind, LayerUniforms, MapStyle, SourceTiles};
+use crate::style::{CompiledStyle, DrawKind, LayerUniforms, MapStyle, SourceTiles};
 use crate::surface::SurfaceSource;
-use crate::tiles::{BuiltTile, TileSet, UploadBudget};
+use crate::tiles::{BuiltTile, GpuUploader, TileSet, UploadBudget, View};
 
 /// The background before a style says otherwise: Level Light's land colour.
 const DEFAULT_BACKGROUND: [f32; 4] = [0.953, 0.953, 0.953, 1.0];
@@ -109,8 +109,6 @@ struct SourceState {
     tiles: TileSet,
     /// Every tile the last frame wanted had arrived (ready, empty or bad).
     complete: bool,
-    /// Builds this source's tiles on a worker.
-    build: Build<BuiltTile>,
 }
 
 impl Drop for SourceState {
@@ -396,12 +394,12 @@ impl GpuThread {
             }
             Msg::SetStyle { map, style } => {
                 if let Some(state) = self.maps.get_mut(&map) {
-                    set_style(state, &style, &self.arena);
+                    set_style(state, &style);
                 }
             }
             Msg::SetTheme { map, theme, animated } => {
                 if let Some(state) = self.maps.get_mut(&map) {
-                    set_theme(state, theme.as_deref(), animated, &self.arena);
+                    set_theme(state, theme.as_deref(), animated);
                 }
             }
             Msg::JumpTo { map, camera } => {
@@ -433,8 +431,8 @@ impl GpuThread {
                     && let Some(source) = state.sources.get_mut(source)
                     && source.generation == generation
                 {
-                    source.tiles.loaded(tile, loaded, clock::now_ns());
-                    state.dirty = true;
+                    // Prefetched tiles wait for the next frame, unless they can stand in for missing ones now.
+                    state.dirty |= source.tiles.loaded(tile, loaded, clock::now_ns());
                 }
             }
             Msg::SourceLoaded { map, generation, source, loaded } => {
@@ -581,21 +579,19 @@ fn source_failed(source: &mut SourceState, message: &str) {
     source.retry_at_ns = Some(clock::now_ns().saturating_add(delay));
 }
 
-/// The worker step that builds a tile of `source`.
-fn tile_build(source: &CompiledSource, arena: &GeometryArena) -> Build<BuiltTile> {
-    let spec = source.build.clone();
-    let allocator = arena.allocator().clone();
-    Arc::new(move |key, bytes| {
+/// The worker step that builds a tile with `spec`, evaluating its paint at `eval_zoom`.
+fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, eval_zoom: u8) -> Build<BuiltTile> {
+    Arc::new(move |_, bytes| {
         let buckets = BUILDER
-            .with(|builder| builder.borrow_mut().build(&spec, bytes, f64::from(key.z)))
+            .with(|builder| builder.borrow_mut().build(&spec, bytes, f64::from(eval_zoom)))
             .map_err(|e| e.to_string())?;
         let layers = buckets.layers.into_iter().filter(|r| r.part == Part::Fill && r.kind == MeshKind::Fill).collect();
         let mesh = allocator.prepare_fill(buckets.fill.vertices, buckets.fill.indices);
-        Ok(BuiltTile { mesh, layers })
+        Ok(BuiltTile { mesh, layers, eval_zoom })
     })
 }
 
-fn set_style(state: &mut MapState, style: &MapStyle, arena: &GeometryArena) {
+fn set_style(state: &mut MapState, style: &MapStyle) {
     state.sources.clear(); // cancels every load of the old style
     let compiled = CompiledStyle::compile(style);
     for source in &compiled.sources {
@@ -614,7 +610,6 @@ fn set_style(state: &mut MapState, style: &MapStyle, arena: &GeometryArena) {
             failures: 0,
             tiles: TileSet::default(),
             complete: false,
-            build: tile_build(source, arena),
         });
     }
     state.palette = compiled.palette.clone();
@@ -627,18 +622,17 @@ fn set_style(state: &mut MapState, style: &MapStyle, arena: &GeometryArena) {
 /// Shows the style in another theme (`docs/STYLE.md` §6, §11): when `animated`, the palette cross-fades over the
 /// style's transition. Tiles keep their geometry, since per-feature colours that pick a token hold the token; only
 /// sources whose tiles bake palette colours in are rebuilt, and they keep drawing until then.
-fn set_theme(state: &mut MapState, theme: Option<&str>, animated: bool, arena: &GeometryArena) {
+fn set_theme(state: &mut MapState, theme: Option<&str>, animated: bool) {
     let Some(style) = state.style.as_ref().map(|s| s.style.clone()) else { return };
     if style.theme() == theme {
         return;
     }
+    // The same document, so the same sources in the same order; later loads build with the new specs.
     let compiled = CompiledStyle::compile(&style.with_theme(theme));
     for index in 0..state.sources.len() {
-        let Some(spec) = compiled.sources.get(index) else { break };
-        let generation = if spec.bakes_palette { Some(state.next_generation()) } else { None };
-        let source = &mut state.sources[index];
-        source.build = tile_build(spec, arena);
-        if let Some(generation) = generation {
+        if compiled.sources.get(index).is_some_and(|spec| spec.bakes_palette) {
+            let generation = state.next_generation();
+            let source = &mut state.sources[index];
             source.generation = generation;
             source.tiles.refresh();
         }
@@ -690,7 +684,14 @@ fn prepare(
     let mut deadline = state.controller.next_deadline();
     let mut waiting_uploads = false;
     let transform = state.controller.transform().clone();
+    // Where a fling or animation will end: prefetched.
+    let predicted = Some(state.controller.predicted_camera())
+        .filter(|camera| state.controller.is_animating() && camera != state.controller.camera())
+        .map(|camera| Transform::new(camera, *state.controller.viewport()));
+    let data_zoom = transform.camera().zoom.floor().clamp(0.0, 30.0) as u8;
     let fading = fade_palette(state, frame_time_ns);
+    let allocator = arena.allocator().clone();
+    let mut uploader = GpuUploader { ctx, arena, budget };
 
     for (index, source) in state.sources.iter_mut().enumerate() {
         let Some(style) = &state.style else { break };
@@ -722,17 +723,14 @@ fn prepare(
         }
         let Some(resolved) = &source.resolved else { continue };
 
-        waiting_uploads |= source.tiles.upload(ctx, arena, budget);
         let options = TileCoverOptions {
             min_zoom: resolved.min_zoom,
             max_zoom: resolved.max_zoom,
             ..TileCoverOptions::default()
         };
-        let source_id = spec.id.clone();
-        let build = source.build.clone();
-        let mut load = |tile: TileId, priority: i32| {
+        let mut load = |tile: TileId, eval_zoom: u8, priority: i32| {
             let request = LoadRequest {
-                key: resolved.cache_key(&source_id, tile.z, tile.x, tile.y),
+                key: resolved.cache_key(&spec.id, tile.z, tile.x, tile.y),
                 url: resolved.url(tile.z, tile.x, tile.y),
                 priority,
             };
@@ -740,14 +738,25 @@ fn prepare(
             let done: Done<BuiltTile> = Arc::new(move |loaded| {
                 let _ = sender.send(Msg::TileLoaded { map: id, generation, source: index, tile, loaded });
             });
-            loader.load(request, build.clone(), done)
+            loader.load(request, tile_build(spec.build.clone(), allocator.clone(), eval_zoom), done)
         };
-        let update = source.tiles.update(&transform, &options, now_ns, &mut load);
+        let view = View {
+            transform: &transform,
+            predicted: predicted.as_ref(),
+            options: &options,
+            overzoom_eval: spec.samples_zoom.then_some(data_zoom),
+        };
+        let update = source.tiles.update(&view, now_ns, &mut load, &mut uploader);
         source.complete = update.complete;
+        waiting_uploads |= update.waiting_uploads;
         if let Some(at) = update.next_retry_ns {
             deadline = Some(deadline.map_or(at, |d| d.min(at)));
         }
         source.tiles.evict(TILE_CACHE_BYTES);
+    }
+    // Prefetched tiles get what the frame's upload budget has left once every view's tiles are up.
+    for source in &mut state.sources {
+        source.tiles.upload_prefetched(&mut uploader);
     }
     for snapshot in &state.snapshots {
         deadline = Some(deadline.map_or(snapshot.deadline_ns, |d| d.min(snapshot.deadline_ns)));

@@ -127,6 +127,32 @@ fn builds_every_fixture_with_valid_buffers() {
 }
 
 #[test]
+fn level_light_builds_every_fixture() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../styles/level-light.jsonc");
+    let style = level_style::Style::from_jsonc(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut builder = Builder::new();
+    for theme in [None, Some("dark")] {
+        let spec = BuildSpec::for_source(&style, "openmaptiles", Arc::new(style.palette(theme)));
+        assert!(spec.layers.len() > 20, "Level Light's fill and line layers: {}", spec.layers.len());
+        assert!(!spec.bakes_palette(), "theme switches don't rebuild Level Light's tiles");
+        let (mut fills, mut lines, mut tokens) = (0, 0, 0);
+        for ((x, y), bytes) in z14_fixtures() {
+            let b = builder.build(&spec, &bytes, 14.0).unwrap_or_else(|e| panic!("14/{x}/{y}: {e}"));
+            assert_valid(&b, &format!("Level Light 14/{x}/{y}"));
+            assert_eq!(b.skipped_features, 0, "14/{x}/{y}");
+            fills += b.fill.indices.len() + b.fill_paint.indices.len();
+            lines += b.line.indices.len() + b.line_paint.indices.len();
+            tokens += b.line_paint.vertices.iter().filter(|v| v.token != [0, 0]).count();
+        }
+        assert!(fills > 100_000 && lines > 100_000, "fills {fills}, lines {lines}");
+        assert!(tokens > 0, "bridges pick palette tokens per feature");
+    }
+    // Only the style's layers of this source build anything.
+    let none = BuildSpec::for_source(&style, "no-such-source", Arc::new(style.palette(None)));
+    assert!(none.is_empty());
+}
+
+#[test]
 fn filters_select_features() {
     let bytes = fixture(14, 2608, 5859);
     let mut builder = Builder::new();

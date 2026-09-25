@@ -81,6 +81,22 @@ impl LoadHandle {
             state.fetcher.cancel(fetch);
         }
     }
+
+    /// A handle to no load, for tests of what starts loads.
+    #[cfg(test)]
+    pub fn detached() -> Self {
+        struct Nowhere;
+        impl Fetcher for Nowhere {
+            fn fetch(&self, _request: FetchRequest, _completion: FetchCompletion) {}
+            fn cancel(&self, _id: crate::fetch::RequestId) {}
+        }
+        Self(Arc::new(LoadState {
+            cancelled: AtomicBool::new(false),
+            job: Mutex::new(None),
+            fetch: AtomicU64::new(0),
+            fetcher: Arc::new(Nowhere),
+        }))
+    }
 }
 
 /// A load in progress, carried from step to step.

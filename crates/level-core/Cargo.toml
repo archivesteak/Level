@@ -26,5 +26,9 @@ proptest.workspace = true
 criterion.workspace = true
 flate2.workspace = true
 
+[[bench]]
+name = "build"
+harness = false
+
 [lints]
 workspace = true

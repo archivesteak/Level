@@ -15,11 +15,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use level_geometry::vertex::{FillPaintVertex, LinePaintVertex, MAX_PALETTE_TOKENS, dp_i16, dp_u16, palette_slot};
-use level_geometry::{FillBuffers, FillTessellator, LineBuffers, LineStyle, LineTessellator, LineVertex};
-use level_mvt::{Feature, GeomType, Geometry, Layer, Tile};
+use level_geometry::{
+    FillBuffers, FillTessellator, LineBuffers, LineCap as GeoCap, LineJoin as GeoJoin, LineStyle, LineTessellator,
+    LineVertex,
+};
+use level_mvt::{Feature, GeomType, Geometry, Tile};
 use level_style::{
-    Color, EvalContext, Expression, FeatureAccess, GeometryType, Palette, PaletteColor, PaletteUse, Property,
-    PropertyType, Value,
+    Color, EvalContext, Expression, FeatureAccess, GeometryType, Layer, LayerKind, LineCap, LineJoin, Palette,
+    PaletteColor, PaletteUse, Property, PropertyType, Style, Value,
 };
 
 /// The tile extent all bucket geometry uses (MVT's default). Layers with another extent are rescaled.
@@ -104,7 +107,66 @@ pub struct LayerBuild {
     pub kind: LayerBuildKind,
 }
 
+/// The property, if it's computed per feature; otherwise it's a per-frame uniform and isn't built.
+fn feature_part<T: PropertyType>(property: &Property<T>) -> Option<Property<T>> {
+    property.class().depends_on_feature().then(|| property.clone())
+}
+
 impl LayerBuild {
+    /// What style layer `layer`, at `index` in its style, builds into its source's tiles. `None` for layers that
+    /// build nothing from tiles here: backgrounds, and symbol and circle layers (placed elsewhere).
+    pub fn from_style_layer(index: u32, layer: &Layer) -> Option<LayerBuild> {
+        let kind = match &layer.kind {
+            LayerKind::Fill(fill) => {
+                let paint = &fill.paint;
+                LayerBuildKind::Fill {
+                    paint: FillFeaturePaint {
+                        color: feature_part(&paint.color),
+                        opacity: feature_part(&paint.opacity),
+                    },
+                    outline: paint.outline_color.as_ref().map(|color| LineFeaturePaint {
+                        color: feature_part(color),
+                        opacity: feature_part(&paint.opacity),
+                        width: feature_part(&paint.outline_width),
+                        ..LineFeaturePaint::default()
+                    }),
+                }
+            }
+            LayerKind::Line(line) => {
+                let (paint, layout) = (&line.paint, &line.layout);
+                let join = match layout.join {
+                    LineJoin::Miter => GeoJoin::Miter,
+                    LineJoin::Bevel => GeoJoin::Bevel,
+                    LineJoin::Round => GeoJoin::Round,
+                };
+                let cap = match layout.cap {
+                    LineCap::Butt => GeoCap::Butt,
+                    LineCap::Square => GeoCap::Square,
+                    LineCap::Round => GeoCap::Round,
+                };
+                LayerBuildKind::Line {
+                    style: LineStyle::new(join, cap).with_miter_limit(layout.miter_limit as f32),
+                    paint: LineFeaturePaint {
+                        color: feature_part(&paint.color),
+                        opacity: feature_part(&paint.opacity),
+                        width: feature_part(&paint.width),
+                        offset: feature_part(&paint.offset),
+                        blur: feature_part(&paint.blur),
+                    },
+                }
+            }
+            LayerKind::Background(_) | LayerKind::Symbol(_) | LayerKind::Circle(_) => return None,
+        };
+        Some(LayerBuild {
+            layer: index,
+            source_layer: layer.source_layer.clone().unwrap_or_default(),
+            filter: layer.filter.clone(),
+            min_zoom: layer.minzoom,
+            max_zoom: layer.maxzoom,
+            kind,
+        })
+    }
+
     /// Whether the layer is shown anywhere in `[zoom, zoom + 1)`.
     fn shown_near(&self, zoom: f64) -> bool {
         self.min_zoom < zoom + 1.0 && self.max_zoom > zoom
@@ -185,6 +247,16 @@ pub struct BuildSpec {
 }
 
 impl BuildSpec {
+    /// What the visible layers of `style` that read source `source` build, with `palette` (the shown theme's).
+    pub fn for_source(style: &Style, source: &str, palette: Arc<Palette>) -> BuildSpec {
+        let layers = (0u32..)
+            .zip(style.layers())
+            .filter(|(_, layer)| layer.visible && layer.source.as_deref() == Some(source))
+            .filter_map(|(index, layer)| LayerBuild::from_style_layer(index, layer))
+            .collect();
+        BuildSpec { layers, palette }
+    }
+
     /// Whether nothing would be built.
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
@@ -507,7 +579,7 @@ impl Builder {
     fn build_layer(
         &mut self,
         layer: &LayerBuild,
-        mvt: &Layer<'_>,
+        mvt: &level_mvt::Layer<'_>,
         keys: &[(String, Option<u32>)],
         scale: f64,
         zoom: f64,
@@ -681,7 +753,7 @@ impl Builder {
 }
 
 /// Where each property key the group's expressions read sits in the MVT layer's key table.
-fn key_indices(mvt: &Layer<'_>, group: &[&LayerBuild]) -> Vec<(String, Option<u32>)> {
+fn key_indices(mvt: &level_mvt::Layer<'_>, group: &[&LayerBuild]) -> Vec<(String, Option<u32>)> {
     let mut keys: Vec<(String, Option<u32>)> = Vec::new();
     for layer in group {
         layer.properties(|expression| {
