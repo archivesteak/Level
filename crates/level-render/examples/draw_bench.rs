@@ -15,6 +15,9 @@
 //! each way of passing the tile to the shader (`TileIndex`): `first_instance`, and the per-draw immediates and uniform
 //! offsets that devices without base instances use.
 //!
+//! A third measures symbols: glyph quads with halos in batches across atlas pages, and text background boxes, with
+//! their instances written every frame (as placement and fades change them).
+//!
 //! Geometry is kept small so the numbers show the CPU cost of encoding and submitting, which is what differs.
 //!
 //! Run: `cargo run --release -p level-render --example draw_bench [-- --backend vulkan|gles|dx12|metal]`.
@@ -31,9 +34,9 @@ use std::time::{Duration, Instant};
 use bytemuck::{Pod, Zeroable};
 use level_geometry::{LineJoin, LineStyle, LineTessellator, LineVertex};
 use level_render::{
-    BackendChoice, COLOR_FORMAT, FillPaint, FirstInstance, Frame, FrameTile, GeometryAllocator, GeometryArena,
-    GpuContext, GpuOptions, LayerDraw, LinePaint, MapRenderer, MeshKind, OffscreenTarget, Pipelines, TILE_EXTENT,
-    TileDraw, TileMesh,
+    AtlasPage, BackendChoice, BoxInstance, COLOR_FORMAT, FillPaint, FirstInstance, Frame, FrameTile, GeometryAllocator,
+    GeometryArena, GpuContext, GpuOptions, LayerDraw, LinePaint, MapRenderer, MeshKind, OffscreenTarget, PageWrite,
+    Pipelines, QuadBatch, QuadInstance, SymbolAtlases, SymbolFrame, TILE_EXTENT, TileDraw, TileMesh,
 };
 use wgpu::util::DeviceExt;
 
@@ -113,6 +116,110 @@ fn main() {
         }
     }
     println!("translucent lines draw each tile-layer twice (see map.rs).");
+
+    println!("\nsymbols, ms (CPU to submit / until the GPU is done):");
+    println!("{:>6} {:>7} {:>5} | {:>15}", "glyphs", "batches", "boxes", "symbols");
+    let ctx = GpuContext::new(&GpuOptions { backend, ..Default::default() }).expect("GPU");
+    for (glyphs, batches, boxes) in SYMBOL_SCENARIOS {
+        let symbols = Symbols::new(&ctx, glyphs, batches, boxes);
+        println!(
+            "{glyphs:>6} {batches:>7} {boxes:>5} | {}",
+            cell(measure(&ctx, |encoder| symbols.encode(&ctx, encoder)))
+        );
+    }
+    println!("each batch is one draw of its fills and, on SDF pages, one of its halos (see symbols.rs).");
+}
+
+/// (glyphs, batches, boxes): a quiet street view, a dense downtown, and far past what placement lets through.
+const SYMBOL_SCENARIOS: [(u32, u32, u32); 3] = [(500, 8, 10), (2000, 24, 40), (8000, 64, 150)];
+/// Glyph pages the batches cycle through, 1024² like level_text's default.
+const SYMBOL_PAGES: u16 = 4;
+
+/// A frame of nothing but symbols: glyph quads (a 32 × 36 texel region of each page, rotated and haloed like line
+/// labels) spread over the target in batches cycling through the pages, and boxes.
+struct Symbols {
+    target: OffscreenTarget,
+    renderer: std::cell::RefCell<MapRenderer>,
+    arena: GeometryArena,
+    atlases: SymbolAtlases,
+    quads: Vec<QuadInstance>,
+    batches: Vec<QuadBatch>,
+    boxes: Vec<BoxInstance>,
+}
+
+impl Symbols {
+    fn new(ctx: &GpuContext, glyphs: u32, batches: u32, boxes: u32) -> Self {
+        let target = OffscreenTarget::new(ctx, WIDTH, HEIGHT);
+        let pipelines = Arc::new(Pipelines::new(ctx, target.format()));
+        let mut atlases = SymbolAtlases::new(ctx);
+        let glyph = [191u8; 32 * 36];
+        for page in 0..SYMBOL_PAGES {
+            let write = PageWrite {
+                page: AtlasPage::Glyph(page),
+                page_size: 1024,
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 36,
+                data: &glyph,
+            };
+            atlases.write(ctx, &write).expect("atlas page");
+        }
+        let per_batch = glyphs.div_ceil(batches);
+        let quads = (0..glyphs)
+            .map(|i| QuadInstance {
+                center: [(i * 37 % WIDTH) as f32, (i * 53 % HEIGHT) as f32],
+                rect: [0, 0, 32, 36],
+                angle: QuadInstance::encode_angle(i as f32 * 0.1),
+                scale: QuadInstance::encode_scale(0.5),
+                color: [30, 30, 30, 255],
+                halo: [255, 255, 255, 255],
+                halo_width: 12,
+                ..QuadInstance::default()
+            })
+            .collect();
+        let batches = (0..batches)
+            .map(|b| QuadBatch {
+                atlas: AtlasPage::Glyph((b % u32::from(SYMBOL_PAGES)) as u16),
+                instances: (b * per_batch).min(glyphs)..((b + 1) * per_batch).min(glyphs),
+            })
+            .collect();
+        let boxes = (0..boxes)
+            .map(|i| BoxInstance {
+                center: [(i * 97 % WIDTH) as f32, (i * 71 % HEIGHT) as f32],
+                half_size: [30.0, 10.0],
+                radius: 10.0,
+                color: [43, 108, 176, 255],
+                shadow_color: [0, 0, 0, 51],
+                shadow_offset: [0.0, 1.0],
+                shadow_blur: 3.0,
+                ..BoxInstance::default()
+            })
+            .collect();
+        let renderer = std::cell::RefCell::new(MapRenderer::new(ctx, pipelines));
+        Self { target, renderer, arena: GeometryArena::new(GeometryAllocator::new()), atlases, quads, batches, boxes }
+    }
+
+    fn encode(&self, ctx: &GpuContext, encoder: &mut wgpu::CommandEncoder) {
+        let (sx, sy) = (2.0 / WIDTH as f32, 2.0 / HEIGHT as f32);
+        let frame = Frame {
+            clear: [0.95, 0.95, 0.95, 1.0],
+            pixel_ratio: 1.0,
+            world: [[sx, 0.0, 0.0, 0.0], [0.0, -sy, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-1.0, 1.0, 0.0, 1.0]],
+            palette: &[],
+            tiles: &[],
+            groups: &[],
+            layers: &[],
+            symbols: Some(SymbolFrame {
+                atlases: &self.atlases,
+                viewport: [WIDTH as f32, HEIGHT as f32],
+                boxes: &self.boxes,
+                quads: &self.quads,
+                batches: &self.batches,
+            }),
+        };
+        self.renderer.borrow_mut().render(ctx, &self.arena, encoder, &self.target.views(), &frame);
+    }
 }
 
 /// How the batched renderer issues each layer.
@@ -320,6 +427,7 @@ impl Production {
             tiles: &tiles,
             groups: &groups,
             layers: &layers,
+            symbols: None,
         };
         self.renderer.borrow_mut().render(ctx, &self.arena, encoder, &self.target.views(), &frame);
     }

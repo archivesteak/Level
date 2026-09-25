@@ -33,6 +33,8 @@ level = { path = "crates/level" }
 
 # GPU
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+# wgpu's shader translator, the same version: render tests use it to check shaders translate to GLSL ES 3.00.
+naga = { version = "30.0.1", default-features = false }
 raw-window-handle = "0.6.2"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = "0.33.9"

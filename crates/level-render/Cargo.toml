@@ -16,6 +16,9 @@ dx12 = ["wgpu/dx12"]
 [dependencies]
 # The vertex formats tile meshes are uploaded in.
 level-geometry.workspace = true
+# The glyph atlas uploads symbol atlases apply, and the SDF encoding the text shader decodes. (The runtime links it
+# anyway, through level-core.)
+level-text.workspace = true
 wgpu.workspace = true
 parking_lot.workspace = true
 bytemuck.workspace = true
@@ -30,6 +33,11 @@ wgpu = { workspace = true, features = ["dx12", "vulkan", "metal"] }
 level-geo.workspace = true
 # Render tests save what they drew.
 png.workspace = true
+# The text render tests draw real glyphs (level-text's built-in fonts), checked against the outline's exact coverage.
+skrifa.workspace = true
+ab_glyph_rasterizer.workspace = true
+# Translating the shaders to GLSL ES 3.00, as wgpu does for GLES 3.0 devices, which the tests can't create here.
+naga = { workspace = true, features = ["wgsl-in", "glsl-out"] }
 
 [lints]
 workspace = true

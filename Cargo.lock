@@ -1928,14 +1928,18 @@ dependencies = [
 name = "level-render"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph_rasterizer",
  "bytemuck",
  "glam",
  "level-geo",
  "level-geometry",
+ "level-text",
  "log",
+ "naga",
  "parking_lot",
  "png",
  "pollster",
+ "skrifa 0.46.2",
  "wgpu",
 ]
 

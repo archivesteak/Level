@@ -37,7 +37,16 @@ fn fill<'a>(group: u32, color: [f32; 4], draws: &[(u32, &'a level_render::TileMe
 }
 
 fn frame<'a>(tiles: &'a [FrameTile], groups: &'a [std::ops::Range<u32>], layers: &'a [LayerDraw<'a>]) -> Frame<'a> {
-    Frame { clear: BACKGROUND, pixel_ratio: 1.0, world: world(SIZE, SIZE, 0.0), palette: &[], tiles, groups, layers }
+    Frame {
+        clear: BACKGROUND,
+        pixel_ratio: 1.0,
+        world: world(SIZE, SIZE, 0.0),
+        palette: &[],
+        tiles,
+        groups,
+        layers,
+        symbols: None,
+    }
 }
 
 #[test]
