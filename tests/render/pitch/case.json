@@ -1,0 +1,10 @@
+{
+  "description": "Level Light tilted 45° and turned 20°: coarser tiles towards the horizon, lines keep their screen width, tile seams stay closed.",
+  "builtin": "level-light",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 14.5,
+  "bearing": 20,
+  "pitch": 45,
+  "size": [512, 512],
+  "pixel_ratio": 2
+}

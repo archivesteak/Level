@@ -46,5 +46,10 @@ wgpu = { workspace = true, features = ["dx12", "vulkan", "metal"] }
 png.workspace = true
 level-geometry.workspace = true
 
+[[test]]
+# The render test cases in tests/render/ (docs/PLAN.md §7), with --bless to accept new pictures.
+name = "render"
+harness = false
+
 [lints]
 workspace = true

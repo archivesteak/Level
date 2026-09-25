@@ -1,0 +1,5 @@
+{
+  "description": "Line joins and caps on real streets, 14 px wide: miter joins with butt caps (black), round joins with round caps (red), bevel joins with square caps (blue).",
+  "tile_corner": [15, 5217, 11721],
+  "zoom": 15.5
+}

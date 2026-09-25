@@ -1,0 +1,8 @@
+{
+  "description": "Level Light over downtown Portland at z14.5 on a 2× screen: land use, parks, water, buildings with outlines, road casings and fills, dashed paths, railways.",
+  "builtin": "level-light",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 14.5,
+  "size": [512, 512],
+  "pixel_ratio": 2
+}

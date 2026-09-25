@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#ffffff" },
+    { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "#3070ff" },
+    { "id": "park", "type": "fill", "source": "fixtures", "source_layer": "park", "color": "#50c050" },
+    { "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['primary', 'secondary', 'tertiary', 'minor']",
+      "color": "#000000", "opacity": 0.5, "width": 12, "join": "round", "cap": "round" },
+    { "id": "rails", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['rail', 'transit']", "color": "#ff2000", "opacity": 0.6, "width": 6, "join": "miter" }
+  ]
+}

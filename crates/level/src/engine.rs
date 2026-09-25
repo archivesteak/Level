@@ -130,7 +130,8 @@ pub enum Event {
         /// What went wrong.
         message: String,
     },
-    /// A map's first frame with content has been presented.
+    /// A map presented its first complete frame (everything in view loaded and drawn): once after it gets a surface,
+    /// and again after each new surface and each new style.
     FirstFrame(MapId),
 }
 

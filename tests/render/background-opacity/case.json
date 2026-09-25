@@ -1,0 +1,5 @@
+{
+  "description": "Backgrounds: a translucent bottom background over the map's default clear colour, and a translucent background above the fills that veils everything below it.",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 14.5
+}

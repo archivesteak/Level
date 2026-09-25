@@ -1,0 +1,5 @@
+{
+  "description": "Per-feature fill colours chosen from palette tokens by class (land use and land cover), plus a computed colour (a mix of two tokens) for residential areas, which bakes the palette into the tiles.",
+  "tile_corner": [13, 1304, 2930],
+  "zoom": 13
+}

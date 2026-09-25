@@ -28,7 +28,10 @@ xcrun simctl spawn "$UDID" log show --last 5m --style compact --info --debug \
 cat ios-demo.log
 
 status=0
-if ! xcrun simctl spawn "$UDID" launchctl list | grep -q "$BUNDLE"; then
+# Not `launchctl list | grep -q`: grep stops at the first match, launchctl dies of SIGPIPE, and pipefail turns a
+# running app into a failure.
+services=$(xcrun simctl spawn "$UDID" launchctl list)
+if ! grep -q "$BUNDLE" <<<"$services"; then
   echo "::error::the demo app is not running (crashed?)"; status=1
 fi
 if ! grep -q "GPU ready" ios-demo.log; then

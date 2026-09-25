@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "colors": { "land": "#ffffff", "green": "#40b040", "grey": "#909090", "orange": "#f0a030", "blue": "#3070ff", "other": "#d040d0" },
+  "themes": {
+    "dark": { "land": "#101010", "green": "#205020", "grey": "#404040", "orange": "#704010", "blue": "#102860", "other": "#501850" }
+  },
+  "layers": [
+    { "id": "land", "type": "background", "color": "@land" },
+    { "id": "landcover", "type": "fill", "source": "fixtures", "source_layer": "landcover",
+      "color": "match(class, ['wood', 'grass', 'farmland'] => @green, 'sand' => @orange, _ => @other)" },
+    { "id": "landuse", "type": "fill", "source": "fixtures", "source_layer": "landuse",
+      "color": "match(class, ['industrial', 'commercial', 'retail', 'railway'] => @grey, ['school', 'hospital', 'university', 'college'] => @orange, ['residential', 'suburb', 'neighbourhood'] => mix(@land, @grey, 0.3), _ => @other)" },
+    { "id": "park", "type": "fill", "source": "fixtures", "source_layer": "park", "color": "@green" },
+    { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "@blue" }
+  ]
+}

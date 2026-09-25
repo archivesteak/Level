@@ -1,0 +1,9 @@
+{
+  "description": "Level Light turned 30° clockwise: tiles cover the rotated view, clipping and antialiasing hold at an angle.",
+  "builtin": "level-light",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 15,
+  "bearing": 30,
+  "size": [512, 512],
+  "pixel_ratio": 2
+}

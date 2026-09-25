@@ -1,0 +1,9 @@
+{
+  "description": "Fallback: tile 14/2608/5860 can't load, so its z13 parent (prefetched) draws in its place, clipped to it, while its neighbours draw at z14. Nothing is left blank.",
+  "builtin": "level-light",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 14.5,
+  "failing": ["14/2608/5860"],
+  "size": [512, 512],
+  "pixel_ratio": 2
+}

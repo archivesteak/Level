@@ -1,0 +1,5 @@
+{
+  "description": "Dash patterns in line widths: [2, 1] with butt caps on major streets, [0, 2] with round caps (dots) on minor streets, and an odd list [3, 1, 1] on paths, which repeats with dashes and gaps swapped.",
+  "tile_corner": [15, 5217, 11721],
+  "zoom": 15
+}

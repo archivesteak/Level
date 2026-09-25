@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#ff8000", "opacity": 0.5 },
+    { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "#0040c0" },
+    { "id": "buildings", "type": "fill", "source": "fixtures", "source_layer": "building", "color": "#202020" },
+    { "id": "veil", "type": "background", "color": "#ffffff", "opacity": 0.4 },
+    { "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['primary', 'secondary', 'tertiary']", "color": "#c00000", "width": 3 }
+  ]
+}

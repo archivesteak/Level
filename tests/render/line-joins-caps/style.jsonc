@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#ffffff" },
+    { "id": "major", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['primary', 'secondary', 'tertiary', 'trunk', 'motorway']",
+      "color": "#000000", "width": 14, "join": "miter", "cap": "butt" },
+    { "id": "minor", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class == 'minor'", "color": "#e02020", "width": 14, "join": "round", "cap": "round" },
+    { "id": "other", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['service', 'path', 'track']", "color": "#2040e0", "width": 6, "join": "bevel", "cap": "square" }
+  ]
+}

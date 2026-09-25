@@ -1,0 +1,5 @@
+{
+  "description": "Per-feature line paint: colour and width by class, width also by zoom (sampled at the tile's zoom and the next, blended halfway at z14.5), opacity by bridge.",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 14.5
+}

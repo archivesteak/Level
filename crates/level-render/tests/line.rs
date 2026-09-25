@@ -10,7 +10,7 @@
 
 mod support;
 
-use std::f32::consts::SQRT_2;
+use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 use level_geometry::vertex::{FillPaintVertex, LinePaintVertex};
 use level_geometry::{LineCap, LineJoin, LineStyle};
@@ -219,6 +219,47 @@ fn sub_pixel_lines_fade() {
         let area: f32 = (y - 3..y + 4).map(|row| ink(&image, 64, row)).sum();
         assert!((area - width).abs() < 0.02, "{width}: area {area}");
     }
+}
+
+/// Round dashes (for round-capped lines) are capsules: each dash reaches half a width past both ends with a round end,
+/// so `[0, 2]` draws dots one width across, two widths apart. Checked against the exact shapes on a horizontal and a
+/// diagonal line.
+#[test]
+fn round_dashes_are_dots_and_capsules() {
+    const ROUND: LineStyle = LineStyle::new(LineJoin::Round, LineCap::Round);
+    // The diagonal is 12 periods of 12 px long, so it ends on a dot.
+    let (a, b) = ([20.0, 70.0], [20.0 + 144.0 * FRAC_1_SQRT_2, 70.0 + 144.0 * FRAC_1_SQRT_2]);
+    let image = render("line-round-dashes", |gpu| {
+        let dots = gpu.lines(&Lines::new().add(&[[8.0, 16.5], [248.0, 16.5]], false, ROUND));
+        let dashes = gpu.lines(&Lines::new().add(&[[8.0, 48.5], [248.0, 48.5]], false, ROUND));
+        let diagonal = gpu.lines(&Lines::new().add(&[a, b], false, ROUND));
+        let tiles = [unit_tile()];
+        let dotted =
+            |width| LinePaint { dash: Some(Dash::new(&[0.0, 2.0]).rounded()), ..LinePaint::solid(BLACK, width) };
+        let layers = [
+            layer(&dots, dotted(8.0)),
+            layer(&dashes, LinePaint { dash: Some(Dash::new(&[2.0, 2.0]).rounded()), ..LinePaint::solid(BLACK, 6.0) }),
+            layer(&diagonal, dotted(6.0)),
+        ];
+        gpu.render(&frame(&tiles, &layers, 256, 200), 256, 200)
+    });
+    let sd = |p: [f32; 2]| {
+        // Dots of radius 4 every 16 px from x = 8 to 248.
+        let dots = (0..=15).map(|k| sd_disc(p, [8.0 + 16.0 * k as f32, 16.5], 4.0));
+        // Dashes 12 px long every 24 px, radius 3; the last starts at the line's end, where the cap rounds it.
+        let dashes = (0..=10).map(|k| {
+            let start = 8.0 + 24.0 * k as f32;
+            distance_to_segment(p, [start, 48.5], [(start + 12.0).min(248.0), 48.5]) - 3.0
+        });
+        // Dots of radius 3 every 12 px along the diagonal.
+        let diagonal = (0..=12).map(|k| {
+            let t = 12.0 * k as f32 * FRAC_1_SQRT_2;
+            sd_disc(p, [a[0] + t, a[1] + t], 3.0)
+        });
+        dots.chain(dashes).chain(diagonal).fold(f32::INFINITY, f32::min)
+    };
+    let (inside, outside) = assert_shape(&image, sd, 1.0, BLACK, WHITE, 2.0);
+    assert!(inside > 250 && outside > 40000, "{inside} {outside}");
 }
 
 /// The ink along the centre of a dashed line is the pattern box-filtered over each pixel: dash and gap lengths come

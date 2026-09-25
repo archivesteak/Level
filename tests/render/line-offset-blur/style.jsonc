@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#ffffff" },
+    { "id": "glow", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['primary', 'secondary', 'tertiary', 'minor']",
+      "color": "#808080", "width": 12, "blur": 6, "join": "round", "cap": "round" },
+    { "id": "right", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['primary', 'secondary', 'tertiary', 'minor']",
+      "color": "#e02020", "width": 3, "offset": 4, "join": "round" },
+    { "id": "left", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['primary', 'secondary', 'tertiary', 'minor']",
+      "color": "#2040e0", "width": 3, "offset": -4, "join": "round" }
+  ]
+}

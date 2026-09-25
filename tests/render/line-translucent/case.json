@@ -1,0 +1,5 @@
+{
+  "description": "Translucent lines blend once per pixel: 12 px streets at 50% over the land and parks, with no darker crossings or turns, while a second translucent layer (rails) still blends over the first.",
+  "tile_corner": [15, 5217, 11721],
+  "zoom": 15
+}

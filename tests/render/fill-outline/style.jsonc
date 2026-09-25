@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#f4f4f0" },
+    { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "#a0c0f0",
+      "outline_color": "#2050a0", "outline_width": "interpolate(linear, zoom, 14 => 1, 16 => 4)" },
+    { "id": "park", "type": "fill", "source": "fixtures", "source_layer": "park", "color": "#b0e0a0",
+      "outline_color": "class == 'national_park' ? #000000 : #208020", "outline_width": 2 },
+    { "id": "buildings", "type": "fill", "source": "fixtures", "source_layer": "building", "color": "#c04040",
+      "opacity": 0.6, "outline_color": "#401010", "outline_width": 1.5 }
+  ]
+}

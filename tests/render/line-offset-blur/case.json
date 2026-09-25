@@ -1,0 +1,5 @@
+{
+  "description": "Line offsets and blur: each street drawn as two 3 px lanes offset ±4 px (red right, blue left of the way's direction) over a 12 px grey line blurred by 6 px.",
+  "tile_corner": [15, 5217, 11721],
+  "zoom": 15.5
+}

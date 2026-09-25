@@ -437,7 +437,7 @@ Stroked lines. `width` and `offset` are evaluated in the shader, so zooming neve
 | `width` | number | `1` | dp, ≥ 0 | paint | Z F S |
 | `offset` | number | `0` | dp; positive is right of the line's direction | paint | Z F S |
 | `blur` | number | `0` | dp, ≥ 0 | paint | Z F S |
-| `dasharray` | number[] | none | 1–8 lengths ≥ 0, in line widths; dash, gap, dash… (odd lists repeat) | paint | Z |
+| `dasharray` | number[] | none | 1–8 lengths ≥ 0, in line widths; dash, gap, dash… (odd lists repeat). With `"cap": "round"` every dash gets round ends reaching half a width past it, so `[0, 2]` is a dotted line | paint | Z |
 | `cap` | keyword | `"butt"` | `butt`, `round`, `square` | constant | — |
 | `join` | keyword | `"miter"` | `miter`, `bevel`, `round` | constant | — |
 | `miter_limit` | number | `2` | ≥ 1; sharper joins are bevelled | constant | — |

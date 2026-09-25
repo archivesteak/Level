@@ -8,11 +8,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod support;
+
 use level::{
-    Camera, Engine, EngineConfig, FetchCompletion, FetchRequest, FetchResult, Fetcher, GesturePhase, GpuOptions, Image,
-    LngLat, Map, MapStyle, PlatformGesture, Pointer, RequestId, TouchEvent, TouchKind,
+    Camera, Engine, FetchCompletion, FetchRequest, Fetcher, GesturePhase, Image, LngLat, Map, MapStyle,
+    PlatformGesture, Pointer, RequestId, TouchEvent, TouchKind,
 };
 use parking_lot::Mutex;
+use support::{Fixtures, builtin_style, engine, save_png};
 
 /// Physical px, at a pixel ratio of 1.
 const SIZE: u32 = 256;
@@ -22,31 +25,6 @@ const BACKGROUND: [u8; 3] = [255, 255, 255];
 const WATER: [u8; 3] = [0, 0, 255];
 const PARK: [u8; 3] = [0, 255, 0];
 const BUILDING: [u8; 3] = [255, 0, 0];
-
-fn fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/openmaptiles")
-}
-
-/// Serves `fixture://z/x/y` from the fixture folder, gzipped as a server would send it; missing tiles are 404s.
-struct Fixtures;
-
-impl Fetcher for Fixtures {
-    fn fetch(&self, request: FetchRequest, completion: FetchCompletion) {
-        // Answer on another thread, as a real fetcher would.
-        std::thread::spawn(move || {
-            let result = match request.url.strip_prefix("fixture://") {
-                Some(path) => match std::fs::read(fixtures_dir().join(format!("{path}.pbf.gz"))) {
-                    Ok(bytes) => FetchResult::Ok(bytes),
-                    Err(_) => FetchResult::NoContent,
-                },
-                None => FetchResult::Failed(format!("not a fixture URL: {}", request.url)),
-            };
-            completion.complete(result);
-        });
-    }
-
-    fn cancel(&self, _id: RequestId) {}
-}
 
 /// Never answers (a network that hangs).
 #[derive(Default)]
@@ -90,13 +68,6 @@ fn downtown() -> Camera {
     Camera::new(tile_corner(14, 2609, 5860), 14.5)
 }
 
-fn engine(fetcher: Arc<dyn Fetcher>) -> Engine {
-    let mut config = EngineConfig::new(fetcher);
-    config.gpu = GpuOptions { force_software: true, ..GpuOptions::default() };
-    config.worker_threads = 2;
-    Engine::new(config)
-}
-
 fn headless_map(engine: &Engine, camera: Camera) -> Map {
     let map = engine.create_map(camera);
     map.resize(SIZE, SIZE, 1.0);
@@ -112,13 +83,7 @@ fn snapshot(map: &Map, name: &str) -> Image {
 }
 
 fn save(name: &str, image: &Image) {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("level-engine");
-    std::fs::create_dir_all(&dir).expect("output folder");
-    let file = std::fs::File::create(dir.join(format!("{name}.png"))).expect("output file");
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header().and_then(|mut w| w.write_image_data(&image.rgba)).expect("write PNG");
+    save_png(&PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("level-engine/{name}.png")), image);
 }
 
 fn pixel(image: &Image, x: u32, y: u32) -> [u8; 3] {
@@ -168,7 +133,7 @@ fn agreement(actual: &Image, tolerance: u8, expected: impl Fn(u32, u32) -> Optio
 
 #[test]
 fn draws_the_fixture_tiles() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     let map = headless_map(&engine, downtown());
     let image = snapshot(&map, "downtown");
     assert_eq!((image.width, image.height), (SIZE, SIZE));
@@ -193,7 +158,7 @@ fn draws_the_fixture_tiles() {
 
 #[test]
 fn touch_drags_move_the_map_with_the_finger() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     let map = headless_map(&engine, downtown());
     let before = snapshot(&map, "pan-before");
 
@@ -208,7 +173,7 @@ fn touch_drags_move_the_map_with_the_finger() {
 
 #[test]
 fn rotation_and_wheel_zoom_turn_around_their_anchor() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     let map = headless_map(&engine, downtown());
     let before = snapshot(&map, "turn-before");
 
@@ -249,7 +214,7 @@ fn rotation_and_wheel_zoom_turn_around_their_anchor() {
 
 #[test]
 fn prefetched_parents_make_zooming_out_instant() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     let map = headless_map(&engine, downtown());
     snapshot(&map, "prefetch-before");
     // The parents of the view's centre load after it, below every visible tile (local files: well within a second).
@@ -293,7 +258,7 @@ fn themed_style() -> MapStyle {
 
 #[test]
 fn themes_cross_fade_every_colour() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     let map = engine.create_map(downtown());
     map.resize(SIZE, SIZE, 1.0);
     map.set_style(themed_style());
@@ -378,8 +343,27 @@ fn common_red(image: &Image) -> u8 {
 }
 
 #[test]
+fn restyling_a_map_shows_the_new_style() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    let before = snapshot(&map, "restyle-before");
+    // What the viewer does when a style file is saved: another style on the same map, with other sources and layers.
+    let other = fixture_style(
+        r#"{ "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
+             "color": "@road", "width": 3 }"#,
+    );
+    map.set_style(other.clone());
+    let after = snapshot(&map, "restyle-after");
+    assert_ne!(after.rgba, before.rgba);
+    // Nothing of the old style is left: the same picture as a fresh map of the new style.
+    assert_eq!(after.rgba, snapshot_of(&engine, other, "restyle-fresh").rgba);
+    map.set_style(style());
+    assert_eq!(snapshot(&map, "restyle-back").rgba, before.rgba);
+}
+
+#[test]
 fn translucent_lines_blend_once_per_pixel() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     // Every street at half opacity. Streets cross and turn, and line geometry overlaps itself inside turns: blended
     // twice, those pixels would be darker than the rest of the street.
     let line = r#"{ "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
@@ -403,7 +387,7 @@ fn translucent_lines_blend_once_per_pixel() {
 
 #[test]
 fn per_feature_paint_draws_like_per_frame_paint() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     // The same paint as per-frame values, and built into the vertices (reading `class` makes it per feature): palette
     // colours, zoom-dependent widths (sampled at the tile's zoom and the next, blended per frame) and opacity.
     let per_frame = r#"
@@ -468,7 +452,7 @@ fn per_feature_paint_draws_like_per_frame_paint() {
 
 #[test]
 fn dashes_draw_part_of_each_line() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     let streets = |dash: &str| {
         fixture_style(&format!(
             r#"{{ "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
@@ -502,7 +486,7 @@ fn dashes_draw_part_of_each_line() {
 
 #[test]
 fn backgrounds_above_the_bottom_cover_the_layers_below() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     let style = fixture_style(
         r#"{ "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "@water" },
            { "id": "veil", "type": "background", "color": "@road", "opacity": 0.5 }"#,
@@ -518,16 +502,9 @@ fn backgrounds_above_the_bottom_cover_the_layers_below() {
 
 /// Level Light over the fixtures, as a phone draws it: 2 physical px per dp.
 fn level_light_map(engine: &Engine, zoom: f64) -> Map {
-    let text =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../styles/level-light.jsonc"))
-            .expect("Level Light");
-    let text = text.replace(
-        r#""tilejson": "https://tiles.openfreemap.org/planet""#,
-        r#""tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14"#,
-    );
     let map = engine.create_map(Camera::new(downtown().center, zoom));
     map.resize(2 * SIZE, 2 * SIZE, 2.0);
-    map.set_style(MapStyle::from_jsonc(&text).expect("Level Light"));
+    map.set_style(builtin_style("level-light"));
     map
 }
 
@@ -537,7 +514,7 @@ fn rgb(hex: u32) -> [u8; 3] {
 
 #[test]
 fn level_light_and_dark_draw_downtown() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     let map = level_light_map(&engine, 14.5);
     let light = snapshot(&map, "level-light-z14.5");
     let total = light.rgba.len() / 4;
@@ -607,7 +584,7 @@ fn snapshots_time_out_to_what_has_arrived() {
 
 #[test]
 fn snapshots_need_a_size() {
-    let engine = engine(Arc::new(Fixtures));
+    let engine = engine(Arc::new(Fixtures::default()));
     let map = engine.create_map(downtown());
     let error = map.snapshot(TIMEOUT).expect_err("a map without a size can't be pictured");
     assert!(error.contains("size"), "{error}");

@@ -1,0 +1,9 @@
+{
+  "description": "Level Dark: the same view in Level Light's dark theme. Every colour is a palette token, so the tiles are the same and only the palette changes.",
+  "builtin": "level-light",
+  "theme": "dark",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 14.5,
+  "size": [512, 512],
+  "pixel_ratio": 2
+}

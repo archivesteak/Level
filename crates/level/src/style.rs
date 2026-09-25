@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use level_core::bucket::{BuildSpec, LayerBuild, LayerBuildKind};
 use level_render::{Dash, FillPaint, LinePaint};
 use level_style::{
-    Color, Diagnostic, EvalContext, LayerKind, Palette, Property, PropertyType, Source, Style, StyleError,
+    Color, Diagnostic, EvalContext, LayerKind, LineCap, Palette, Property, PropertyType, Source, Style, StyleError,
     TileSource as StyleTiles,
 };
 
@@ -251,7 +251,9 @@ impl CompiledStyle {
                     for (slot, value) in lengths.iter_mut().zip(&values) {
                         *slot = value.max(0.0) as f32;
                     }
-                    Dash::new(&lengths[..values.len().min(8)])
+                    let dash = Dash::new(&lengths[..values.len().min(8)]);
+                    // Round caps round every dash (`[0, 2]` is dotted), as in MapLibre.
+                    if line.layout.cap == LineCap::Round { dash.rounded() } else { dash }
                 });
                 LayerUniforms::Line(LinePaint {
                     color: eval.color(&paint.color),

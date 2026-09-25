@@ -113,7 +113,7 @@ struct PaintUniform {
     line: [f32; 4],
     /// Dashes as (start, end) pairs, two per row.
     dash: [[f32; 4]; 4],
-    /// Dash count, period and duty cycle.
+    /// Dash count, period, duty cycle, and 1 for round dash ends.
     dash_info: [f32; 4],
 }
 
@@ -151,7 +151,8 @@ fn premultiply([r, g, b, a]: [f32; 4], opacity: f32) -> [f32; 4] {
 }
 
 /// A dash pattern as the shader wants it: each dash's (start, end) within one period, two per row, and
-/// `[dashes, period, share of the period that is dashes, 0]`. No pattern, or one without length, is a solid line.
+/// `[dashes, period, share of the period that is dashes, round]`. No pattern, or one without length, is a solid line.
+/// Round dashes reach half a width past both ends, which adds a width per dash to the share (at most all of it).
 fn dash_uniform(dash: Option<&Dash>) -> ([[f32; 4]; 4], [f32; 4]) {
     const SOLID: ([[f32; 4]; 4], [f32; 4]) = ([[0.0; 4]; 4], [0.0; 4]);
     let Some(dash) = dash else { return SOLID };
@@ -173,6 +174,9 @@ fn dash_uniform(dash: Option<&Dash>) -> ([[f32; 4]; 4], [f32; 4]) {
     }
     if !(at > 0.0 && at.is_finite()) {
         return SOLID;
+    }
+    if dash.round {
+        return (out, [dashes as f32, at, ((on + dashes as f32) / at).min(1.0), 1.0]);
     }
     (out, [dashes as f32, at, on / at, 0.0])
 }
@@ -585,15 +589,25 @@ pub struct Dash {
     /// How many of [`lengths`](Self::lengths) the pattern has, 1–8 (0 draws a solid line). An odd list repeats so that
     /// dashes and gaps alternate: `[3]` is 3 on, 3 off; `[2, 1, 3]` is 2 on, 1 off, 3 on, 2 off, 1 on, 3 off.
     pub count: u8,
+    /// Round dash ends, for lines with round caps: each dash reaches half the line's width past both of its ends,
+    /// rounded, so zero-length dashes are dots (`[0, 2]` is a dotted line).
+    pub round: bool,
 }
 
 impl Dash {
-    /// The pattern of `lengths` (the first 8).
+    /// The pattern of `lengths` (the first 8), with square-cut ends.
     pub fn new(lengths: &[f32]) -> Self {
         let count = lengths.len().min(8);
-        let mut dash = Self { lengths: [0.0; 8], count: count as u8 };
+        let mut dash = Self { lengths: [0.0; 8], count: count as u8, round: false };
         dash.lengths[..count].copy_from_slice(&lengths[..count]);
         dash
+    }
+
+    /// This pattern with round dash ends.
+    #[must_use]
+    pub const fn rounded(mut self) -> Self {
+        self.round = true;
+        self
     }
 }
 
@@ -1082,8 +1096,15 @@ mod tests {
         assert_eq!(dash_uniform(Some(&Dash::new(&[0.0, 2.0]))).1, [1.0, 2.0, 0.0, 0.0]);
         // Negative and infinite lengths count as 0; counts past 8 are ignored.
         assert_eq!(dash_uniform(Some(&Dash::new(&[-1.0, 2.0, f32::INFINITY, 1.0]))).1, [2.0, 3.0, 0.0, 0.0]);
-        let long = Dash { lengths: [1.0; 8], count: 200 };
+        let long = Dash { lengths: [1.0; 8], count: 200, round: false };
         assert_eq!(dash_uniform(Some(&long)).1[..2], [4.0, 8.0]);
+
+        // Round ends: zero-length dashes are dots a width long, so [0, 2] inks half the line; longer dashes are capped
+        // at all of it.
+        assert_eq!(dash_uniform(Some(&Dash::new(&[0.0, 2.0]).rounded())).1, [1.0, 2.0, 0.5, 1.0]);
+        assert_eq!(dash_uniform(Some(&Dash::new(&[2.0, 0.5]).rounded())).1, [1.0, 2.5, 1.0, 1.0]);
+        // Still nothing to draw without a period.
+        assert_eq!(dash_uniform(Some(&Dash::new(&[0.0, 0.0]).rounded())).1[0], 0.0);
     }
 
     #[test]

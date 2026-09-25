@@ -279,11 +279,12 @@ pub fn sd_stroke(p: [f32; 2], a: [f32; 2], b: [f32; 2], half: f32, extend: f32) 
     sd_box([along, across], [-extend, -half], [len + extend, half])
 }
 
-/// Distance from `p` to the segment from `a` to `b`.
+/// Distance from `p` to the segment from `a` to `b` (a point when they're equal).
 pub fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let d = sub(b, a);
     let q = sub(p, a);
-    let t = ((q[0] * d[0] + q[1] * d[1]) / (d[0] * d[0] + d[1] * d[1])).clamp(0.0, 1.0);
+    let length2 = d[0] * d[0] + d[1] * d[1];
+    let t = if length2 > 0.0 { ((q[0] * d[0] + q[1] * d[1]) / length2).clamp(0.0, 1.0) } else { 0.0 };
     length([q[0] - t * d[0], q[1] - t * d[1]])
 }
 

@@ -1,0 +1,5 @@
+{
+  "description": "Fill outlines: buildings at 60% opacity with a 1.5 px outline, parks with a per-feature outline colour, water with a zoom-dependent outline width.",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 14.5
+}

@@ -46,7 +46,8 @@ struct Paint {
     line: vec4<f32>,
     // Dashes as (start, end) pairs within one period of the pattern, in line widths, two per vec4.
     dash: array<vec4<f32>, 4>,
-    // The number of dashes (0: a solid line), the length of the pattern, and the share of it that is dashes.
+    // The number of dashes (0: a solid line), the length of the pattern, the share of it that is dashes, and 1 when
+    // dashes have round ends (half a width past each end, so zero-length dashes are dots).
     dash_info: vec4<f32>,
 }
 
@@ -155,6 +156,8 @@ struct LineOut {
     // width of the antialiasing ramp inside that; all in centre px. w: distance along the line in line widths, for
     // dashes.
     @location(1) shape: vec4<f32>,
+    // The line's width in centre px (for round dash ends).
+    @location(2) width: f32,
 }
 
 fn line_vertex(
@@ -226,6 +229,7 @@ fn line_vertex(
     out.position = place_world(tile, anchor + shift / ratio);
     out.color = vec4<f32>(c.rgb, c.a * paint.line.w * fade);
     out.shape = vec4<f32>(s, edge, ramp, dist * tile.z * ratio / max(width, 1e-6));
+    out.width = width;
     return out;
 }
 
@@ -295,17 +299,50 @@ fn dash_coverage(pos: f32, footprint: f32) -> f32 {
     return min(covered / (2.0 * half), 1.0);
 }
 
+// Coverage of round dashes: each dash is a capsule around its stretch of the centre line, as wide as the line, so its
+// ends reach half a width past the dash and a zero-length dash is a dot. The antialiasing ramp applies to the distance
+// from the nearest capsule's axis, which rounds the ends exactly. A pattern finer than a pixel averages out.
+fn round_dash_coverage(shape: vec4<f32>, footprint: f32, width: f32) -> f32 {
+    let across = clamp((shape.y - abs(shape.x)) / shape.z, 0.0, 1.0);
+    let count = u32(paint.dash_info.x);
+    let period = paint.dash_info.y;
+    if footprint >= period {
+        return across * paint.dash_info.z;
+    }
+    let p = shape.w - floor(shape.w / period) * period;
+    // Distance along the line to the nearest dash, in line widths (0 inside one). The copies one period either side
+    // catch the ends of dashes that wrap.
+    var along = period;
+    for (var i = 0u; i < count; i++) {
+        let pair = paint.dash[i / 2u];
+        let dash = select(pair.xy, pair.zw, (i & 1u) == 1u);
+        for (var k = -1; k <= 1; k++) {
+            let shift = f32(k) * period;
+            along = min(along, max(max(dash.x + shift - p, p - dash.y - shift), 0.0));
+        }
+    }
+    let d = length(vec2<f32>(along * width, shape.x));
+    return clamp((shape.y - d) / shape.z, 0.0, 1.0);
+}
+
 // Coverage of the line at a fragment: across it (the antialiasing ramp) times along it (dashes).
-fn line_coverage(shape: vec4<f32>, footprint: f32) -> f32 {
+fn line_coverage(shape: vec4<f32>, footprint: f32, width: f32) -> f32 {
+    if paint.dash_info.w > 0.5 && paint.dash_info.x > 0.5 {
+        return round_dash_coverage(shape, footprint, width);
+    }
     let across = clamp((shape.y - abs(shape.x)) / shape.z, 0.0, 1.0);
     return across * dash_coverage(shape.w, footprint);
 }
 
 // Opaque lines: one pass, premultiplied.
 @fragment
-fn fs_line(@location(0) color: vec4<f32>, @location(1) shape: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_line(
+    @location(0) color: vec4<f32>,
+    @location(1) shape: vec4<f32>,
+    @location(2) width: f32,
+) -> @location(0) vec4<f32> {
     let footprint = fwidth(shape.w);
-    let a = color.a * line_coverage(shape, footprint);
+    let a = color.a * line_coverage(shape, footprint, width);
     return vec4<f32>(color.rgb * a, a);
 }
 
@@ -315,14 +352,23 @@ fn fs_line(@location(0) color: vec4<f32>, @location(1) shape: vec4<f32>) -> @loc
 // Pass 1 writes alpha only, with blend `min`: each pixel ends up holding 1 − the highest alpha any fragment of the
 // layer had there (where the geometry overlaps itself, the most opaque one, not the sum).
 @fragment
-fn fs_line_mark(@location(0) color: vec4<f32>, @location(1) shape: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_line_mark(
+    @location(0) color: vec4<f32>,
+    @location(1) shape: vec4<f32>,
+    @location(2) width: f32,
+) -> @location(0) vec4<f32> {
     let footprint = fwidth(shape.w);
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0 - color.a * line_coverage(shape, footprint));
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0 - color.a * line_coverage(shape, footprint, width));
 }
 
 // Pass 2 blends the colour by that note (source × (1 − destination alpha) + destination × destination alpha) and
 // sets alpha back to 1, which turns every later fragment of the layer on the pixel into a no-op.
+// (It takes the line's other outputs too, unused, so the vertex stage's interface is consumed in every pass.)
 @fragment
-fn fs_line_color(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_line_color(
+    @location(0) color: vec4<f32>,
+    @location(1) shape: vec4<f32>,
+    @location(2) width: f32,
+) -> @location(0) vec4<f32> {
     return vec4<f32>(color.rgb, 1.0);
 }

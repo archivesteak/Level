@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "colors": { "major": "#d03030", "minor": "#303030", "path": "#3060d0", "rail": "#20a040" },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#ffffff" },
+    { "id": "ways", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "color": "match(class, ['primary', 'secondary', 'tertiary'] => @major, 'minor' => @minor, ['rail', 'transit'] => @rail, _ => @path)",
+      "width": "match(class, ['primary', 'secondary', 'tertiary'] => interpolate(linear, zoom, 14 => 3, 15 => 9), 'minor' => interpolate(linear, zoom, 14 => 1, 15 => 5), _ => 1.5)",
+      "opacity": "brunnel == 'bridge' ? 0.5 : 1",
+      "join": "round", "cap": "round" }
+  ]
+}

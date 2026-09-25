@@ -1,0 +1,5 @@
+{
+  "description": "Hairlines: streets 0.25, 0.5 and 1 px wide by class, drawn one px wide with their alpha scaled by the width, so thin lines fade instead of breaking up.",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 13.5
+}

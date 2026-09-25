@@ -1,0 +1,7 @@
+{
+  "description": "fill-data-driven in its dark theme: tokens chosen per feature take the dark colours from the palette table, and the computed residential colour is baked from the dark palette.",
+  "style": "../fill-data-driven/style.jsonc",
+  "tile_corner": [13, 1304, 2930],
+  "zoom": 13,
+  "theme": "dark"
+}

@@ -254,13 +254,26 @@ struct Status {
 /// A style file shown by the viewer, reloaded when it's saved.
 struct StyleFile {
     path: PathBuf,
-    /// When it was last read.
+    /// Whether it has been read, and its modification time then.
+    read: bool,
     modified: Option<SystemTime>,
 }
 
 impl StyleFile {
-    fn modified_now(&self) -> Option<SystemTime> {
-        std::fs::metadata(&self.path).and_then(|m| m.modified()).ok()
+    fn new(path: PathBuf) -> Self {
+        Self { path, read: false, modified: None }
+    }
+
+    /// Reads the file if it was saved (or deleted) since it was last read, and on the first call: its style, or what's
+    /// wrong with it. `None` when it hasn't changed.
+    fn poll(&mut self) -> Option<Result<MapStyle, String>> {
+        let modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if self.read && modified == self.modified {
+            return None;
+        }
+        self.read = true;
+        self.modified = modified;
+        Some(load_style(&self.path))
     }
 }
 
@@ -503,8 +516,7 @@ impl App {
     /// The style file's style (read now), or Level Light.
     fn initial_style(&mut self) -> MapStyle {
         let Some(file) = &mut self.style_file else { return MapStyle::light() };
-        file.modified = file.modified_now();
-        match load_style(&file.path) {
+        match file.poll().expect("the first poll reads the file") {
             Ok(style) => style,
             Err(message) => {
                 log::error!("style not shown:\n{message}");
@@ -517,12 +529,8 @@ impl App {
     /// Shows the style file again if it was saved since it was last read. A style with errors isn't shown.
     fn reload_style(&mut self) {
         let (Some(file), Some(view)) = (&mut self.style_file, &self.map) else { return };
-        let modified = file.modified_now();
-        if modified == file.modified {
-            return;
-        }
-        file.modified = modified;
-        match load_style(&file.path) {
+        let Some(loaded) = file.poll() else { return };
+        match loaded {
             Ok(style) => {
                 log::info!("reloaded {}", file.path.display());
                 view.show_style(style);
@@ -557,11 +565,13 @@ impl ApplicationHandler<EngineWake> for App {
             match event {
                 Event::GpuReady { backend, adapter } => self.status.gpu = Some(format!("{adapter} ({backend})")),
                 Event::Failed { message } => self.status.failure = Some(message),
-                Event::FirstFrame(_) => {
+                // Also after each new style: only the start-up one is timed.
+                Event::FirstFrame(_) if self.status.first_frame.is_none() => {
                     let t = self.status.started.elapsed();
                     log::info!("first complete frame after {} ms", t.as_millis());
-                    self.status.first_frame.get_or_insert(t);
+                    self.status.first_frame = Some(t);
                 }
+                Event::FirstFrame(_) => {}
             }
         }
         if let Some(inspector) = &self.inspector {
@@ -653,11 +663,67 @@ fn main() {
     let mut app = App {
         proxy: event_loop.create_proxy(),
         start: args.camera,
-        style_file: args.style.map(|path| StyleFile { path, modified: None }),
+        style_file: args.style.map(StyleFile::new),
         map: None,
         inspector: None,
         engine: None,
         status: Status { started: Instant::now(), gpu: None, failure: None, first_frame: None, style_error: None },
     };
     event_loop.run_app(&mut app).expect("run");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A style with `layers` background layers.
+    fn style(layers: usize) -> String {
+        let layer = r##"{ "id": "L", "type": "background", "color": "#808080" }"##;
+        let layers: Vec<String> = (0..layers).map(|i| layer.replace('L', &format!("bg{i}"))).collect();
+        format!(r#"{{ "version": 1, "layers": [{}] }}"#, layers.join(", "))
+    }
+
+    /// Writes `text` to `path`, marking it saved `seconds` from now (so saves are told apart whatever the file system's
+    /// timestamp resolution).
+    fn save(path: &Path, text: &str, seconds: u64) {
+        std::fs::write(path, text).expect("write");
+        let file = std::fs::File::options().write(true).open(path).expect("open");
+        file.set_modified(SystemTime::now() + Duration::from_secs(seconds)).expect("set the modification time");
+    }
+
+    fn layers(loaded: Option<Result<MapStyle, String>>) -> usize {
+        loaded.expect("read").expect("valid").document().layers().len()
+    }
+
+    #[test]
+    fn style_files_reload_when_saved() {
+        let dir = std::env::temp_dir().join(format!("level-viewer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let path = dir.join("style.jsonc");
+        save(&path, &style(1), 0);
+
+        let mut file = StyleFile::new(path.clone());
+        assert_eq!(layers(file.poll()), 1, "the first poll reads the file");
+        assert!(file.poll().is_none(), "unchanged");
+
+        save(&path, &style(2), 2);
+        assert_eq!(layers(file.poll()), 2, "saved: reloaded");
+        assert!(file.poll().is_none());
+
+        // A save with errors reports them once (the viewer keeps showing the last good style) ...
+        save(&path, r#"{ "version": 1, "layers": [ { "id": "x", "type": "nonsense" } ] }"#, 4);
+        let error = file.poll().expect("read").expect_err("invalid");
+        assert!(error.contains("nonsense"), "{error}");
+        assert!(file.poll().is_none(), "not re-reported until saved again");
+        // ... and the fix shows.
+        save(&path, &style(3), 6);
+        assert_eq!(layers(file.poll()), 3);
+
+        // A deleted file is reported, and shows again when it's back.
+        std::fs::remove_file(&path).expect("delete");
+        assert!(file.poll().expect("noticed").expect_err("gone").contains("can't read"));
+        save(&path, &style(1), 8);
+        assert_eq!(layers(file.poll()), 1);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
 }
