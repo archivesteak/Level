@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c185530d3e652c6b528fcfd95f65274c498528bbdf4b8bfe30c9cbae5f46e81c # shrinks to config = GestureConfig { touch_slop: 8.0, double_tap_timeout: 300ms, double_tap_min_time: 40ms, double_tap_slop: 100.0, long_press_timeout: 400ms, min_fling_velocity: 50.0, max_fling_velocity: 8000.0, two_finger_tap_timeout: 150ms, two_finger_tap_slop: 5.0, rotation_threshold_deg: 15.3, snap_to_north_deg: 7.0, zoom_start_span: 7.0, enabled: GestureFlags { pan: true, zoom: true, rotate: true, pitch: false, double_tap_zoom: true, two_finger_tap_zoom: true, quick_zoom: true }, quick_zoom_direction: UpZoomsIn, quick_zoom_sensitivity: Linear { px_per_level: 100.0 }, fling: IosDecay { deceleration_rate: 0.998 }, zoom_limits: RubberBand, easing: Spring(Spring { response_s: 0.5, damping_ratio: 1.0 }) }, touches = [RawTouch { kind: Down, dt_ms: 0, action: 0, pointers: [(3, 0.0, 0.0), (0, 0.0, 950.1809805035514)], history: [], tick_ms: None }, RawTouch { kind: PointerDown, dt_ms: 0, action: 0, pointers: [(3, 1e300, 0.0)], history: [], tick_ms: None }, RawTouch { kind: PointerDown, dt_ms: 0, action: 0, pointers: [], history: [], tick_ms: None }], pitch = 0.0, bearing = 0.0

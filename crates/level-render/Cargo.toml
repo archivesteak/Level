@@ -6,12 +6,24 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+vulkan = ["wgpu/vulkan"]
+gles = ["wgpu/gles"]
+metal = ["wgpu/metal"]
+dx12 = ["wgpu/dx12"]
+
 [dependencies]
-level-core.workspace = true
 wgpu.workspace = true
+parking_lot.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 log.workspace = true
+pollster.workspace = true
+
+[dev-dependencies]
+# Render tests run on WARP, Windows' built-in software GPU (docs/PLAN.md §7).
+wgpu = { workspace = true, features = ["dx12", "vulkan", "metal"] }
 
 [lints]
 workspace = true

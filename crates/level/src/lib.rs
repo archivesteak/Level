@@ -1,7 +1,28 @@
 //! Level map engine: the runtime and the public Rust API.
 //!
-//! An [`Engine`] is created once per process. It owns the GPU device, the worker threads and the caches.
-//! Each map view on screen is a `Map` created from the engine.
+//! An [`Engine`] is created once per process. It owns the GPU device, the worker threads and the caches. Each map view
+//! on screen is a [`Map`] created from the engine. The design is in `docs/PLAN.md`.
+
+pub mod cache;
+pub mod clock;
+mod engine;
+pub mod fetch;
+mod gpu_thread;
+mod loader;
+mod source;
+mod style;
+mod surface;
+mod tiles;
+pub mod worker;
+
+pub use engine::{Engine, EngineConfig, Event, FrameClock, Map, MapId, Snapshot, VsyncRequester, VsyncSink};
+pub use fetch::{FetchCompletion, FetchRequest, FetchResult, Fetcher, RequestId};
+pub use level_geo::{
+    Camera, DVec2, EdgeInsets, GesturePhase, LngLat, PlatformGesture, Pointer, TouchEvent, TouchHistory, TouchKind,
+};
+pub use level_render::{BackendChoice, GpuOptions, Image};
+pub use style::{LayerKind, LayerSpec, MapStyle, SourceSpec, TileSource};
+pub use surface::{MetalLayer, RawSurface, SurfaceSource, WindowSurface};
 
 /// The Level version, from Cargo.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

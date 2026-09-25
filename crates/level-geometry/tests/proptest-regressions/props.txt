@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 738d35389d0d428b929dd595ca5a0f9776fbedd8af69c196421c9ca89f5afb3c # shrinks to rings = [[[0, 28382], [1388, 168], [0, 187], [524, 180], [224, 0], [-1, 790], [-17366511, 0], [1520, 18], [0, 0]]]
+cc 43f6ab6f5af48336d307b1293f6265a9de7df167c3f409a8a1948d9e9a6914f1 # shrinks to pts = [[147, 23], [17, 104], [125, 1], [135, 0], [110, 138]], closed = true, style = LineStyle { join: Bevel, cap: Butt, miter_limit: 2.0 }, hw = 3.371013939109112

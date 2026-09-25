@@ -1,0 +1,814 @@
+//! The GPU thread: owns the device, every map's surface, camera and tiles, and renders frames.
+//!
+//! All GPU work happens here (surface configure, uploads, drawing, snapshots). wgpu's `configure` waits for the whole
+//! device to go idle, so funnelling everything through one thread avoids stalls and timeouts (docs/PLAN.md §4.1).
+//!
+//! A frame, per map that needs one: tick the camera (gestures, animations, momentum) to the frame time, resolve
+//! sources, upload tiles that finished building (within a per-frame budget), work out which tiles the view needs and
+//! which stand in for missing ones, then draw. Frames happen only while something changes; timers (a pending tap
+//! confirmation, a tile retry) wake the thread without a frame.
+
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use level_core::bucket::Builder;
+use level_geo::{
+    Camera, CameraController, DVec2, PlatformGesture, Pointer, TileCoverOptions, TileId, TouchEvent, TouchKind,
+    Viewport,
+};
+use level_render::{
+    Acquired, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image, LayerDraw,
+    MapRenderer, OffscreenTarget, Pipelines, SurfaceTarget, TILE_EXTENT, TileDraw,
+};
+use parking_lot::Mutex;
+
+use crate::clock;
+use crate::engine::{Event, FrameClock, MapId, Shared, Snapshot};
+use crate::loader::{Build, Done, LoadHandle, LoadRequest, Loaded};
+use crate::source::{self, Resolved};
+use crate::style::{CompiledStyle, LayerDraw as StyleDraw, MapStyle, TileSource};
+use crate::surface::SurfaceSource;
+use crate::tiles::{BuiltTile, TileSet, UploadBudget};
+
+/// The background before a style says otherwise: Level Light's land colour.
+const DEFAULT_BACKGROUND: [f32; 4] = [0.953, 0.953, 0.953, 1.0];
+/// GPU memory for one source's tiles in one map, beyond what the view needs.
+const TILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Retry a source whose TileJSON couldn't be loaded after this long (doubling, capped).
+const SOURCE_RETRY_NS: u64 = 2_000_000_000;
+const SOURCE_RETRY_MAX_NS: u64 = 120_000_000_000;
+
+/// A touch event with owned buffers, to cross to the GPU thread.
+#[derive(Debug)]
+pub(crate) struct OwnedTouch {
+    kind: TouchKind,
+    time_ns: u64,
+    action_pointer_id: u32,
+    pointers: Vec<Pointer>,
+    history_times_ns: Vec<u64>,
+    history_pointers: Vec<Pointer>,
+}
+
+impl OwnedTouch {
+    pub fn new(event: &TouchEvent<'_>) -> Self {
+        Self {
+            kind: event.kind,
+            time_ns: event.time_ns,
+            action_pointer_id: event.action_pointer_id,
+            pointers: event.pointers.to_vec(),
+            history_times_ns: event.history.times_ns.to_vec(),
+            history_pointers: event.history.pointers.to_vec(),
+        }
+    }
+
+    fn event(&self) -> TouchEvent<'_> {
+        TouchEvent::new(self.kind, self.time_ns, self.action_pointer_id, &self.pointers)
+            .with_history(&self.history_times_ns, &self.history_pointers)
+    }
+}
+
+/// Messages to the GPU thread.
+pub(crate) enum Msg {
+    CreateMap { map: MapId, camera: Arc<Mutex<Camera>> },
+    DestroyMap { map: MapId, done: Sender<()> },
+    AttachSurface { map: MapId, source: SurfaceSource, width: u32, height: u32, pixel_ratio: f32 },
+    Resize { map: MapId, width: u32, height: u32, pixel_ratio: f32 },
+    DetachSurface { map: MapId, done: Sender<()> },
+    SetBackground { map: MapId, rgba: [f32; 4] },
+    SetStyle { map: MapId, style: Box<MapStyle> },
+    JumpTo { map: MapId, camera: Camera },
+    Touch { map: MapId, touch: OwnedTouch },
+    Gesture { map: MapId, gesture: PlatformGesture, time_ns: u64 },
+    ScrollZoom { map: MapId, delta: f64, anchor: DVec2, animated: bool },
+    TileLoaded { map: MapId, generation: u64, source: usize, tile: TileId, loaded: Loaded<BuiltTile> },
+    SourceLoaded { map: MapId, generation: u64, source: usize, loaded: Loaded<Resolved> },
+    Snapshot { map: MapId, timeout_ns: u64, done: Sender<Result<Snapshot, String>> },
+    Vsync(u64),
+    Pause(Sender<()>),
+    Resume,
+    Shutdown,
+}
+
+/// One source of one map.
+struct SourceState {
+    resolved: Option<Resolved>,
+    /// The TileJSON load in flight.
+    pending: Option<LoadHandle>,
+    retry_at_ns: Option<u64>,
+    failures: u32,
+    tiles: TileSet,
+    /// Every tile the last frame wanted had arrived (ready, empty or bad).
+    complete: bool,
+    /// Builds this source's tiles on a worker.
+    build: Build<BuiltTile>,
+}
+
+impl Drop for SourceState {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.cancel();
+        }
+    }
+}
+
+/// A snapshot waiting for its map to finish loading.
+struct PendingSnapshot {
+    deadline_ns: u64,
+    done: Sender<Result<Snapshot, String>>,
+}
+
+struct MapState {
+    target: Option<SurfaceTarget>,
+    /// The window a desktop surface draws on, kept alive until after the surface (so declared after it).
+    surface_owner: Option<Box<dyn Any + Send>>,
+    renderer: Option<MapRenderer>,
+    /// Draws snapshots (a different format from the surface's).
+    snapshot_renderer: Option<MapRenderer>,
+    snapshots: Vec<PendingSnapshot>,
+    /// Physical px.
+    size: (u32, u32),
+    pixel_ratio: f32,
+    background: Option<[f32; 4]>,
+    controller: CameraController,
+    camera_out: Arc<Mutex<Camera>>,
+    style: Option<CompiledStyle>,
+    sources: Vec<SourceState>,
+    /// Bumped on every style change, so results for the old style are dropped.
+    generation: u64,
+    dirty: bool,
+    /// Frames are wanted until this is false (animations, uploads waiting).
+    moving: bool,
+    presented_complete: bool,
+    /// The earliest timer: a tap confirmation, a tile or source retry.
+    deadline_ns: Option<u64>,
+}
+
+impl MapState {
+    fn new(camera: Arc<Mutex<Camera>>) -> Self {
+        let initial = *camera.lock();
+        Self {
+            target: None,
+            surface_owner: None,
+            renderer: None,
+            snapshot_renderer: None,
+            snapshots: Vec::new(),
+            size: (0, 0),
+            pixel_ratio: 1.0,
+            background: None,
+            controller: CameraController::new(initial, Viewport::default()),
+            camera_out: camera,
+            style: None,
+            sources: Vec::new(),
+            generation: 0,
+            dirty: true,
+            moving: false,
+            presented_complete: false,
+            deadline_ns: None,
+        }
+    }
+
+    fn set_size(&mut self, width: u32, height: u32, pixel_ratio: f32) {
+        let ratio = f64::from(pixel_ratio.max(0.1));
+        self.size = (width, height);
+        self.pixel_ratio = ratio as f32;
+        self.controller.set_viewport(Viewport::new(f64::from(width) / ratio, f64::from(height) / ratio, ratio));
+        self.dirty = true;
+    }
+
+    /// Something changed and there's somewhere to show it: a surface, or a snapshot waiting.
+    fn wants_frame(&self) -> bool {
+        (self.dirty || self.moving) && (self.target.is_some() || !self.snapshots.is_empty())
+    }
+
+    /// Every source is resolved and every tile the view wants has arrived.
+    fn is_complete(&self) -> bool {
+        self.sources.iter().all(|s| s.resolved.is_some() && s.complete)
+    }
+
+    /// Lets go of the surface, then of the window it was on.
+    fn release_surface(&mut self) {
+        self.target = None;
+        self.surface_owner = None;
+        self.presented_complete = false;
+    }
+}
+
+struct GpuThread {
+    shared: Arc<Shared>,
+    inbox: Receiver<Msg>,
+    clock: FrameClock,
+    ctx: Option<GpuContext>,
+    arena: GeometryArena,
+    pipelines: HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
+    maps: BTreeMap<MapId, MapState>,
+    paused: bool,
+    vsync_requested: bool,
+}
+
+pub(crate) fn spawn(
+    shared: Arc<Shared>,
+    inbox: Receiver<Msg>,
+    options: GpuOptions,
+    clock: FrameClock,
+    allocator: GeometryAllocator,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("level-gpu".into())
+        .spawn(move || {
+            let mut thread = GpuThread {
+                shared,
+                inbox,
+                clock,
+                ctx: None,
+                arena: GeometryArena::new(allocator),
+                pipelines: HashMap::new(),
+                maps: BTreeMap::new(),
+                paused: false,
+                vsync_requested: false,
+            };
+            thread.init(&options);
+            thread.run();
+        })
+        .expect("spawn GPU thread")
+}
+
+thread_local! {
+    /// Each worker's reusable tile builder.
+    static BUILDER: std::cell::RefCell<Builder> = std::cell::RefCell::new(Builder::new());
+}
+
+impl GpuThread {
+    fn init(&mut self, options: &GpuOptions) {
+        match catch_unwind(|| GpuContext::new(options)) {
+            Ok(Ok(ctx)) => {
+                self.shared.push_event(Event::GpuReady {
+                    backend: format!("{:?}", ctx.info.backend),
+                    adapter: ctx.info.name.clone(),
+                });
+                self.ctx = Some(ctx);
+            }
+            Ok(Err(e)) => self.fail(e.to_string()),
+            Err(_) => self.fail("the GPU driver panicked during initialisation".into()),
+        }
+    }
+
+    fn fail(&self, message: String) {
+        log::error!("Level can't render: {message}");
+        self.shared.push_event(Event::Failed { message });
+    }
+
+    fn run(&mut self) {
+        loop {
+            // Drain everything queued before drawing, so a burst of input becomes one frame.
+            let msg = if self.self_paced_frame_due() {
+                match self.inbox.try_recv() {
+                    Ok(msg) => Some(msg),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            } else {
+                let deadline = self.maps.values().filter_map(|m| m.deadline_ns).min();
+                let received = match deadline {
+                    Some(at) => {
+                        let wait = Duration::from_nanos(at.saturating_sub(clock::now_ns()));
+                        self.inbox.recv_timeout(wait)
+                    }
+                    None => self.inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match received {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.timers_due(clock::now_ns());
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            };
+            match msg {
+                Some(Msg::Shutdown) => return,
+                Some(msg) => self.handle(msg),
+                None => self.render_frame(clock::now_ns()),
+            }
+        }
+    }
+
+    fn self_paced_frame_due(&self) -> bool {
+        matches!(self.clock, FrameClock::SelfPaced) && !self.paused && self.maps.values().any(MapState::wants_frame)
+    }
+
+    /// A timer went off: the maps whose deadline passed get a frame (which ticks the camera and retries tiles).
+    fn timers_due(&mut self, now_ns: u64) {
+        for state in self.maps.values_mut() {
+            if state.deadline_ns.is_some_and(|at| at <= now_ns) {
+                state.deadline_ns = None;
+                state.dirty = true;
+            }
+        }
+        self.schedule_frame();
+    }
+
+    fn schedule_frame(&mut self) {
+        if self.paused || self.vsync_requested {
+            return;
+        }
+        if let FrameClock::External(requester) = &self.clock
+            && self.maps.values().any(MapState::wants_frame)
+        {
+            self.vsync_requested = true;
+            requester.request_vsync();
+        }
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::CreateMap { map, camera } => {
+                self.maps.insert(map, MapState::new(camera));
+            }
+            Msg::DestroyMap { map, done } => {
+                self.maps.remove(&map);
+                let _ = done.send(());
+            }
+            Msg::AttachSurface { map, source, width, height, pixel_ratio } => {
+                self.attach(map, source, width, height, pixel_ratio);
+            }
+            Msg::Resize { map, width, height, pixel_ratio } => {
+                if let (Some(ctx), Some(state)) = (&self.ctx, self.maps.get_mut(&map)) {
+                    if let Some(target) = &mut state.target {
+                        target.resize(ctx, width, height);
+                    }
+                    state.set_size(width, height, pixel_ratio);
+                }
+            }
+            Msg::DetachSurface { map, done } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    state.release_surface();
+                }
+                let _ = done.send(());
+            }
+            Msg::SetBackground { map, rgba } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    state.background = Some(rgba);
+                    state.dirty = true;
+                }
+            }
+            Msg::SetStyle { map, style } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    set_style(state, &style, &self.arena);
+                }
+            }
+            Msg::JumpTo { map, camera } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    state.controller.jump_to(camera);
+                    state.dirty = true;
+                }
+            }
+            Msg::Touch { map, touch } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    state.controller.handle_touch(&touch.event());
+                    state.dirty = true;
+                }
+            }
+            Msg::Gesture { map, gesture, time_ns } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    state.controller.handle_platform_gesture(&gesture, time_ns);
+                    state.dirty = true;
+                }
+            }
+            Msg::ScrollZoom { map, delta, anchor, animated } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    state.controller.scroll_zoom(delta, anchor, animated);
+                    state.dirty = true;
+                }
+            }
+            Msg::TileLoaded { map, generation, source, tile, loaded } => {
+                if let Some(state) = self.maps.get_mut(&map)
+                    && state.generation == generation
+                    && let Some(source) = state.sources.get_mut(source)
+                {
+                    source.tiles.loaded(tile, loaded, clock::now_ns());
+                    state.dirty = true;
+                }
+            }
+            Msg::SourceLoaded { map, generation, source, loaded } => {
+                if let Some(state) = self.maps.get_mut(&map)
+                    && state.generation == generation
+                    && let Some(source) = state.sources.get_mut(source)
+                {
+                    source.pending = None;
+                    match loaded {
+                        Loaded::Data { value, stale } => {
+                            if stale {
+                                log::info!("using a cached TileJSON (offline?)");
+                            }
+                            source.resolved = Some(value);
+                            source.failures = 0;
+                        }
+                        Loaded::Empty => source_failed(source, "the TileJSON URL returned no content"),
+                        Loaded::Unavailable(message) | Loaded::Corrupt(message) => source_failed(source, &message),
+                    }
+                    state.dirty = true;
+                }
+            }
+            Msg::Snapshot { map, timeout_ns, done } => {
+                let error = match (&self.ctx, self.maps.get_mut(&map)) {
+                    (None, _) => Some("the GPU isn't available"),
+                    (_, None) => Some("the map was destroyed"),
+                    (_, Some(state)) if state.size.0 == 0 || state.size.1 == 0 => {
+                        Some("the map has no size: attach a surface or call resize first")
+                    }
+                    (_, Some(state)) => {
+                        let deadline_ns = clock::now_ns().saturating_add(timeout_ns);
+                        state.snapshots.push(PendingSnapshot { deadline_ns, done: done.clone() });
+                        state.dirty = true;
+                        None
+                    }
+                };
+                if let Some(error) = error {
+                    let _ = done.send(Err(error.into()));
+                }
+            }
+            Msg::Vsync(frame_time_ns) => {
+                self.vsync_requested = false;
+                self.render_frame(frame_time_ns);
+            }
+            Msg::Pause(done) => {
+                self.paused = true;
+                if let Some(ctx) = &self.ctx {
+                    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+                }
+                let _ = done.send(());
+            }
+            Msg::Resume => {
+                self.paused = false;
+                self.maps.values_mut().for_each(|m| m.dirty = true);
+            }
+            Msg::Shutdown => {}
+        }
+        self.schedule_frame();
+    }
+
+    fn attach(&mut self, map: MapId, source: SurfaceSource, width: u32, height: u32, pixel_ratio: f32) {
+        let Some(ctx) = &self.ctx else { return };
+        let Some(state) = self.maps.get_mut(&map) else { return };
+        state.release_surface();
+        let target = source.create(&ctx.instance).and_then(|created| {
+            let target = SurfaceTarget::new(ctx, created.surface, width, height).map_err(|e| e.to_string())?;
+            Ok((target, created.owner))
+        });
+        match target {
+            Ok((target, owner)) => {
+                state.target = Some(target);
+                state.surface_owner = owner;
+                state.set_size(width, height, pixel_ratio);
+            }
+            Err(message) => {
+                log::error!("can't draw on the map's surface: {message}");
+                self.shared.push_event(Event::Failed { message });
+            }
+        }
+    }
+
+    fn render_frame(&mut self, frame_time_ns: u64) {
+        if self.paused {
+            return;
+        }
+        let Some(ctx) = &self.ctx else { return };
+        let now_ns = clock::now_ns();
+        let mut budget = UploadBudget::per_frame();
+        let mut skipped = false;
+        let ids: Vec<MapId> = self.maps.keys().copied().collect();
+        for id in ids {
+            let Some(state) = self.maps.get_mut(&id) else { continue };
+            if !state.wants_frame() {
+                continue;
+            }
+            let loader = &self.shared.loader;
+            let sender = &self.shared.commands;
+            let pipelines = &mut self.pipelines;
+            let arena = &mut self.arena;
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                prepare(state, id, frame_time_ns, now_ns, loader, sender, ctx, arena, &mut budget);
+                let outcome =
+                    if state.target.is_some() { draw(ctx, arena, pipelines, state) } else { DrawOutcome::Headless };
+                serve_snapshots(ctx, arena, pipelines, state, now_ns);
+                outcome
+            }));
+            match outcome {
+                Ok(DrawOutcome::Headless) => state.dirty = false,
+                Ok(DrawOutcome::Presented { complete }) => {
+                    state.dirty = false;
+                    if complete && !state.presented_complete {
+                        state.presented_complete = true;
+                        self.shared.push_event(Event::FirstFrame(id));
+                    }
+                }
+                Ok(DrawOutcome::Retry) => {}
+                Ok(DrawOutcome::Skipped) => skipped = true,
+                Ok(DrawOutcome::Lost) => {
+                    log::warn!("map {id:?}: surface lost; waiting for the host to attach a new one");
+                    state.release_surface();
+                }
+                Err(_) => {
+                    state.release_surface();
+                    for snapshot in state.snapshots.drain(..) {
+                        let _ = snapshot.done.send(Err("rendering panicked".into()));
+                    }
+                    self.shared
+                        .push_event(Event::Failed { message: "rendering panicked; the map stopped drawing".into() });
+                }
+            }
+        }
+        if skipped && matches!(self.clock, FrameClock::SelfPaced) {
+            // Occluded or minimised windows: don't spin.
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        self.schedule_frame();
+    }
+}
+
+fn source_failed(source: &mut SourceState, message: &str) {
+    source.failures += 1;
+    let delay = SOURCE_RETRY_NS.saturating_mul(1 << (source.failures - 1).min(6)).min(SOURCE_RETRY_MAX_NS);
+    log::warn!("can't load a source's TileJSON ({message}); retrying in {} s", delay / 1_000_000_000);
+    source.retry_at_ns = Some(clock::now_ns().saturating_add(delay));
+}
+
+fn set_style(state: &mut MapState, style: &MapStyle, arena: &GeometryArena) {
+    state.generation += 1;
+    state.sources.clear(); // cancels every load of the old style
+    let compiled = CompiledStyle::compile(style);
+    state.sources = compiled
+        .sources
+        .iter()
+        .map(|source| {
+            let resolved = match &source.spec.tiles {
+                TileSource::Template { url, min_zoom, max_zoom } => {
+                    Some(Resolved::from_template(url, *min_zoom, *max_zoom))
+                }
+                TileSource::TileJson { .. } => None,
+            };
+            let spec = source.build.clone();
+            let allocator = arena.allocator().clone();
+            let build: Build<BuiltTile> = Arc::new(move |_, bytes| {
+                let buckets =
+                    BUILDER.with(|builder| builder.borrow_mut().build(&spec, bytes)).map_err(|e| e.to_string())?;
+                let mesh = allocator.prepare_fill(buckets.fill.vertices, buckets.fill.indices);
+                Ok(BuiltTile { mesh, layers: buckets.fill_layers })
+            });
+            SourceState {
+                resolved,
+                pending: None,
+                retry_at_ns: None,
+                failures: 0,
+                tiles: TileSet::default(),
+                complete: false,
+                build,
+            }
+        })
+        .collect();
+    state.style = Some(compiled);
+    state.presented_complete = false;
+    state.dirty = true;
+}
+
+/// Everything before drawing: camera, sources, uploads and tile choice. Sets the map's timers and `moving`.
+#[allow(clippy::too_many_arguments)]
+fn prepare(
+    state: &mut MapState,
+    id: MapId,
+    frame_time_ns: u64,
+    now_ns: u64,
+    loader: &crate::loader::Loader,
+    sender: &Sender<Msg>,
+    ctx: &GpuContext,
+    arena: &mut GeometryArena,
+    budget: &mut UploadBudget,
+) {
+    let animating = state.controller.tick(frame_time_ns);
+    // Camera events (clicks, idle) are routed to the host in L4; for now they're only drained.
+    state.controller.drain_events().for_each(drop);
+    *state.camera_out.lock() = *state.controller.camera();
+    let mut deadline = state.controller.next_deadline();
+    let mut waiting_uploads = false;
+    let transform = state.controller.transform().clone();
+    let generation = state.generation;
+
+    for (index, source) in state.sources.iter_mut().enumerate() {
+        let Some(style) = &state.style else { break };
+        let spec = &style.sources[index].spec;
+        // Resolve the source (TileJSON), retrying on failure.
+        if source.resolved.is_none()
+            && source.pending.is_none()
+            && let TileSource::TileJson { url } = &spec.tiles
+        {
+            if source.retry_at_ns.is_none_or(|at| now_ns >= at) {
+                source.retry_at_ns = None;
+                let unix_s =
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let request =
+                    LoadRequest { key: source::tilejson_key(&spec.id, unix_s), url: url.clone(), priority: i32::MAX };
+                let build: Build<Resolved> = Arc::new(|_, bytes| Resolved::from_tilejson(bytes));
+                let sender = sender.clone();
+                let done: Done<Resolved> = Arc::new(move |loaded| {
+                    let _ = sender.send(Msg::SourceLoaded { map: id, generation, source: index, loaded });
+                });
+                source.pending = Some(loader.load(request, build, done));
+            } else if let Some(at) = source.retry_at_ns {
+                deadline = Some(deadline.map_or(at, |d| d.min(at)));
+            }
+        }
+        let Some(resolved) = &source.resolved else { continue };
+
+        waiting_uploads |= source.tiles.upload(ctx, arena, budget);
+        let options = TileCoverOptions {
+            min_zoom: resolved.min_zoom,
+            max_zoom: resolved.max_zoom,
+            ..TileCoverOptions::default()
+        };
+        let source_id = spec.id.clone();
+        let build = source.build.clone();
+        let mut load = |tile: TileId, priority: i32| {
+            let request = LoadRequest {
+                key: resolved.cache_key(&source_id, tile.z, tile.x, tile.y),
+                url: resolved.url(tile.z, tile.x, tile.y),
+                priority,
+            };
+            let sender = sender.clone();
+            let done: Done<BuiltTile> = Arc::new(move |loaded| {
+                let _ = sender.send(Msg::TileLoaded { map: id, generation, source: index, tile, loaded });
+            });
+            loader.load(request, build.clone(), done)
+        };
+        let update = source.tiles.update(&transform, &options, now_ns, &mut load);
+        source.complete = update.complete;
+        if let Some(at) = update.next_retry_ns {
+            deadline = Some(deadline.map_or(at, |d| d.min(at)));
+        }
+        source.tiles.evict(TILE_CACHE_BYTES);
+    }
+    for snapshot in &state.snapshots {
+        deadline = Some(deadline.map_or(snapshot.deadline_ns, |d| d.min(snapshot.deadline_ns)));
+    }
+    state.deadline_ns = deadline;
+    state.moving = animating || waiting_uploads;
+}
+
+enum DrawOutcome {
+    Presented {
+        complete: bool,
+    },
+    /// No surface: only snapshots were waiting.
+    Headless,
+    Retry,
+    Skipped,
+    Lost,
+}
+
+/// What a frame shows, borrowed from a [`MapState`].
+struct Scene<'a> {
+    controller: &'a CameraController,
+    style: Option<&'a CompiledStyle>,
+    sources: &'a [SourceState],
+    background: Option<[f32; 4]>,
+    pixel_ratio: f32,
+}
+
+/// The renderer in `slot`, (re)created for `format`.
+fn renderer_for<'r>(
+    ctx: &GpuContext,
+    pipelines: &mut HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
+    slot: &'r mut Option<MapRenderer>,
+    format: wgpu::TextureFormat,
+) -> &'r mut MapRenderer {
+    if slot.as_ref().is_none_or(|r| r.pipelines().format() != format) {
+        let pipelines = pipelines.entry(format).or_insert_with(|| Arc::new(Pipelines::new(ctx, format))).clone();
+        *slot = Some(MapRenderer::new(ctx, pipelines));
+    }
+    slot.as_mut().expect("created above")
+}
+
+fn draw(
+    ctx: &GpuContext,
+    arena: &mut GeometryArena,
+    pipelines: &mut HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
+    state: &mut MapState,
+) -> DrawOutcome {
+    let complete = state.is_complete();
+    let MapState { target, renderer, pixel_ratio, background, controller, style, sources, .. } = state;
+    let Some(target) = target else { return DrawOutcome::Skipped };
+    let surface_frame = match target.acquire(ctx) {
+        Acquired::Frame(frame) => frame,
+        Acquired::Reconfigured => return DrawOutcome::Retry,
+        Acquired::Skip => return DrawOutcome::Skipped,
+        Acquired::Lost => return DrawOutcome::Lost,
+    };
+    let renderer = renderer_for(ctx, pipelines, renderer, target.format());
+    let scene =
+        Scene { controller, style: style.as_ref(), sources, background: *background, pixel_ratio: *pixel_ratio };
+    let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("level frame") });
+    encode(ctx, arena, renderer, &scene, &target.views(&surface_frame), &mut encoder);
+    ctx.queue.submit([encoder.finish()]);
+    surface_frame.present(ctx);
+    DrawOutcome::Presented { complete }
+}
+
+/// Answers the snapshots that are due: all of them once the map is complete, the rest at their deadlines.
+fn serve_snapshots(
+    ctx: &GpuContext,
+    arena: &mut GeometryArena,
+    pipelines: &mut HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
+    state: &mut MapState,
+    now_ns: u64,
+) {
+    let complete = state.is_complete();
+    if state.snapshots.is_empty() || (!complete && state.snapshots.iter().all(|s| now_ns < s.deadline_ns)) {
+        return;
+    }
+    let image = render_snapshot(ctx, arena, pipelines, state);
+    let (due, waiting): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut state.snapshots).into_iter().partition(|s| complete || now_ns >= s.deadline_ns);
+    state.snapshots = waiting;
+    for snapshot in due {
+        let _ = snapshot.done.send(image.clone().map(|image| Snapshot { image, complete }));
+    }
+}
+
+fn render_snapshot(
+    ctx: &GpuContext,
+    arena: &mut GeometryArena,
+    pipelines: &mut HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
+    state: &mut MapState,
+) -> Result<Image, String> {
+    let MapState { snapshot_renderer, size, pixel_ratio, background, controller, style, sources, .. } = state;
+    let target = OffscreenTarget::new(ctx, size.0, size.1);
+    let renderer = renderer_for(ctx, pipelines, snapshot_renderer, target.format());
+    let scene =
+        Scene { controller, style: style.as_ref(), sources, background: *background, pixel_ratio: *pixel_ratio };
+    let mut encoder =
+        ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("level snapshot") });
+    encode(ctx, arena, renderer, &scene, &target.views(), &mut encoder);
+    ctx.queue.submit([encoder.finish()]);
+    target.read(ctx).map_err(|e| e.to_string())
+}
+
+/// Records one frame of `scene` into `views`.
+fn encode(
+    ctx: &GpuContext,
+    arena: &GeometryArena,
+    renderer: &mut MapRenderer,
+    scene: &Scene<'_>,
+    views: &FrameViews<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+) {
+    let Scene { controller, style, sources, background, pixel_ratio } = *scene;
+    let transform = controller.transform();
+    let zoom = transform.camera().zoom as f32;
+    // Frame tiles, one clip group per source.
+    let mut tiles: Vec<FrameTile> = Vec::new();
+    let mut groups: Vec<Range<u32>> = Vec::with_capacity(sources.len());
+    for source in sources {
+        let start = tiles.len() as u32;
+        for (tile, ready) in source.tiles.draw_list() {
+            let offset = transform.tile_offset(tile);
+            tiles.push(FrameTile {
+                offset: [offset.x as f32, offset.y as f32],
+                px_per_unit: transform.pixels_per_tile_unit(tile, TILE_EXTENT) as f32,
+                mesh: ready.mesh.as_ref(),
+            });
+        }
+        groups.push(start..tiles.len() as u32);
+    }
+    let mut layers: Vec<LayerDraw> = Vec::new();
+    if let Some(style) = style {
+        for layer in &style.layers {
+            if zoom < layer.min_zoom || zoom >= layer.max_zoom {
+                continue;
+            }
+            match layer.draw {
+                StyleDraw::Fill { source, color } => {
+                    let Some(group) = groups.get(source) else { continue };
+                    let draws = sources[source]
+                        .tiles
+                        .draw_list()
+                        .enumerate()
+                        .filter_map(|(i, (_, ready))| {
+                            let range = ready.layer(layer.index)?;
+                            Some(TileDraw { tile: group.start + i as u32, indices: range.indices.clone() })
+                        })
+                        .collect();
+                    layers.push(LayerDraw::Fill { group: source as u32, color, draws });
+                }
+            }
+        }
+    }
+    let clear = background.or(style.map(|s| s.background)).unwrap_or(DEFAULT_BACKGROUND);
+    let frame =
+        Frame { clear, pixel_ratio, world: transform.world_matrix(), tiles: &tiles, groups: &groups, layers: &layers };
+    renderer.render(ctx, arena, encoder, views, &frame);
+}

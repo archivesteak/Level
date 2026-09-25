@@ -1,0 +1,1988 @@
+{
+  "$id": "https://level.monogon.dev/schemas/level-style-v1.json",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "Accessibility": {
+      "additionalProperties": false,
+      "description": "Accessibility information for a layer's features.",
+      "markdownDescription": "Accessibility information for a layer's features.",
+      "properties": {
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "The label reported for each visible feature: a String expression, such as `name + ', café'`.",
+          "markdownDescription": "The label reported for each visible feature: a String expression, such as `name + ', café'`."
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "Anchor": {
+      "description": "The part of a label or icon placed at its anchor point.",
+      "markdownDescription": "The part of a label or icon placed at its anchor point.",
+      "oneOf": [
+        {
+          "const": "center",
+          "description": "The centre.",
+          "markdownDescription": "The centre.",
+          "type": "string"
+        },
+        {
+          "const": "left",
+          "description": "The middle of the left edge.",
+          "markdownDescription": "The middle of the left edge.",
+          "type": "string"
+        },
+        {
+          "const": "right",
+          "description": "The middle of the right edge.",
+          "markdownDescription": "The middle of the right edge.",
+          "type": "string"
+        },
+        {
+          "const": "top",
+          "description": "The middle of the top edge.",
+          "markdownDescription": "The middle of the top edge.",
+          "type": "string"
+        },
+        {
+          "const": "bottom",
+          "description": "The middle of the bottom edge.",
+          "markdownDescription": "The middle of the bottom edge.",
+          "type": "string"
+        },
+        {
+          "const": "top_left",
+          "description": "The top-left corner.",
+          "markdownDescription": "The top-left corner.",
+          "type": "string"
+        },
+        {
+          "const": "top_right",
+          "description": "The top-right corner.",
+          "markdownDescription": "The top-right corner.",
+          "type": "string"
+        },
+        {
+          "const": "bottom_left",
+          "description": "The bottom-left corner.",
+          "markdownDescription": "The bottom-left corner.",
+          "type": "string"
+        },
+        {
+          "const": "bottom_right",
+          "description": "The bottom-right corner.",
+          "markdownDescription": "The bottom-right corner.",
+          "type": "string"
+        }
+      ]
+    },
+    "BackgroundLayer": {
+      "additionalProperties": false,
+      "description": "A `background` layer: fills the whole map.",
+      "markdownDescription": "A `background` layer: fills the whole map.",
+      "properties": {
+        "color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#000000",
+          "description": "The fill colour.",
+          "markdownDescription": "The fill colour."
+        },
+        "id": {
+          "description": "The layer's unique id.",
+          "markdownDescription": "The layer's unique id.",
+          "type": "string"
+        },
+        "maxzoom": {
+          "default": 24,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "minzoom": {
+          "default": 0,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "opacity": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The opacity, 0–1.",
+          "markdownDescription": "The opacity, 0–1.",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        "transition": {
+          "description": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "format": "uint32",
+          "markdownDescription": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "background",
+          "description": "The layer type: `\"background\"`.",
+          "markdownDescription": "The layer type: `\"background\"`.",
+          "type": "string"
+        },
+        "visible": {
+          "default": true,
+          "description": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "markdownDescription": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "type": "object"
+    },
+    "CircleLayer": {
+      "additionalProperties": false,
+      "description": "A `circle` layer: circles at points.",
+      "markdownDescription": "A `circle` layer: circles at points.",
+      "properties": {
+        "accessibility": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Accessibility"
+            }
+          ],
+          "description": "Report the layer's visible features to accessibility services.",
+          "markdownDescription": "Report the layer's visible features to accessibility services."
+        },
+        "blur": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "Blur as a fraction of the radius, 0–1.",
+          "markdownDescription": "Blur as a fraction of the radius, 0–1.",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        "color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#000000",
+          "description": "The fill colour.",
+          "markdownDescription": "The fill colour."
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "Which features to draw: a Bool expression that may use `zoom` and feature data.",
+          "markdownDescription": "Which features to draw: a Bool expression that may use `zoom` and feature data."
+        },
+        "id": {
+          "description": "The layer's unique id.",
+          "markdownDescription": "The layer's unique id.",
+          "type": "string"
+        },
+        "interactive": {
+          "default": false,
+          "description": "Include this layer's features in click hit tests and events.",
+          "markdownDescription": "Include this layer's features in click hit tests and events.",
+          "type": "boolean"
+        },
+        "maxzoom": {
+          "default": 24,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "minzoom": {
+          "default": 0,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "opacity": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The fill opacity, 0–1.",
+          "markdownDescription": "The fill opacity, 0–1.",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        "radius": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 5,
+          "description": "The radius in dp.",
+          "markdownDescription": "The radius in dp.",
+          "minimum": 0.0
+        },
+        "shadow": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Shadow"
+            }
+          ],
+          "description": "A drop shadow.",
+          "markdownDescription": "A drop shadow."
+        },
+        "sort_key": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "Circles with lower sort keys are drawn first (below).",
+          "markdownDescription": "Circles with lower sort keys are drawn first (below)."
+        },
+        "source": {
+          "description": "The id of the source to draw.",
+          "markdownDescription": "The id of the source to draw.",
+          "type": "string"
+        },
+        "source_layer": {
+          "description": "The tile layer to read: required for vector sources, not allowed for GeoJSON sources.",
+          "markdownDescription": "The tile layer to read: required for vector sources, not allowed for GeoJSON sources.",
+          "type": "string"
+        },
+        "stroke_color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#000000",
+          "description": "The stroke colour.",
+          "markdownDescription": "The stroke colour."
+        },
+        "stroke_opacity": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The stroke opacity, 0–1.",
+          "markdownDescription": "The stroke opacity, 0–1.",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        "stroke_width": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "The stroke width in dp, drawn outside the radius.",
+          "markdownDescription": "The stroke width in dp, drawn outside the radius.",
+          "minimum": 0.0
+        },
+        "transition": {
+          "description": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "format": "uint32",
+          "markdownDescription": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "circle",
+          "description": "The layer type: `\"circle\"`.",
+          "markdownDescription": "The layer type: `\"circle\"`.",
+          "type": "string"
+        },
+        "visible": {
+          "default": true,
+          "description": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "markdownDescription": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "source"
+      ],
+      "type": "object"
+    },
+    "ClusterOp": {
+      "description": "How a cluster property combines the values of its points.",
+      "markdownDescription": "How a cluster property combines the values of its points.",
+      "oneOf": [
+        {
+          "const": "sum",
+          "description": "The sum of the values.",
+          "markdownDescription": "The sum of the values.",
+          "type": "string"
+        },
+        {
+          "const": "min",
+          "description": "The smallest value.",
+          "markdownDescription": "The smallest value.",
+          "type": "string"
+        },
+        {
+          "const": "max",
+          "description": "The largest value.",
+          "markdownDescription": "The largest value.",
+          "type": "string"
+        },
+        {
+          "const": "any",
+          "description": "`true` if any value is `true`.",
+          "markdownDescription": "`true` if any value is `true`.",
+          "type": "string"
+        },
+        {
+          "const": "all",
+          "description": "`true` if every value is `true`.",
+          "markdownDescription": "`true` if every value is `true`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ClusterProperty": {
+      "additionalProperties": false,
+      "description": "An aggregated cluster property.",
+      "markdownDescription": "An aggregated cluster property.",
+      "properties": {
+        "op": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ClusterOp"
+            }
+          ],
+          "description": "How the values of a cluster's points are combined.",
+          "markdownDescription": "How the values of a cluster's points are combined."
+        },
+        "value": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "The value per point: a Number expression for `sum`, `min` and `max`, a Bool expression for `any` and `all`.",
+          "markdownDescription": "The value per point: a Number expression for `sum`, `min` and `max`, a Bool expression for `any` and `all`."
+        }
+      },
+      "required": [
+        "op",
+        "value"
+      ],
+      "type": "object"
+    },
+    "Expression": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      ],
+      "description": "An expression (docs/STYLE.md §9), such as `rank < 3 ? 4 : 2`, `@water` or `localized_name()`. An array of strings is one expression written over several lines.",
+      "markdownDescription": "An expression (docs/STYLE.md §9), such as `rank < 3 ? 4 : 2`, `@water` or `localized_name()`. An array of strings is one expression written over several lines."
+    },
+    "FillLayer": {
+      "additionalProperties": false,
+      "description": "A `fill` layer: filled polygons.",
+      "markdownDescription": "A `fill` layer: filled polygons.",
+      "properties": {
+        "accessibility": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Accessibility"
+            }
+          ],
+          "description": "Report the layer's visible features to accessibility services.",
+          "markdownDescription": "Report the layer's visible features to accessibility services."
+        },
+        "antialias": {
+          "default": true,
+          "description": "Whether polygon edges are antialiased.",
+          "markdownDescription": "Whether polygon edges are antialiased.",
+          "type": "boolean"
+        },
+        "color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#000000",
+          "description": "The fill colour.",
+          "markdownDescription": "The fill colour."
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "Which features to draw: a Bool expression that may use `zoom` and feature data.",
+          "markdownDescription": "Which features to draw: a Bool expression that may use `zoom` and feature data."
+        },
+        "id": {
+          "description": "The layer's unique id.",
+          "markdownDescription": "The layer's unique id.",
+          "type": "string"
+        },
+        "interactive": {
+          "default": false,
+          "description": "Include this layer's features in click hit tests and events.",
+          "markdownDescription": "Include this layer's features in click hit tests and events.",
+          "type": "boolean"
+        },
+        "maxzoom": {
+          "default": 24,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "minzoom": {
+          "default": 0,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "opacity": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The opacity, 0–1.",
+          "markdownDescription": "The opacity, 0–1.",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        "outline_color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "When set, an antialiased outline in this colour is drawn.",
+          "markdownDescription": "When set, an antialiased outline in this colour is drawn."
+        },
+        "outline_width": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The outline width in dp.",
+          "markdownDescription": "The outline width in dp.",
+          "minimum": 0.0
+        },
+        "source": {
+          "description": "The id of the source to draw.",
+          "markdownDescription": "The id of the source to draw.",
+          "type": "string"
+        },
+        "source_layer": {
+          "description": "The tile layer to read: required for vector sources, not allowed for GeoJSON sources.",
+          "markdownDescription": "The tile layer to read: required for vector sources, not allowed for GeoJSON sources.",
+          "type": "string"
+        },
+        "transition": {
+          "description": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "format": "uint32",
+          "markdownDescription": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "fill",
+          "description": "The layer type: `\"fill\"`.",
+          "markdownDescription": "The layer type: `\"fill\"`.",
+          "type": "string"
+        },
+        "visible": {
+          "default": true,
+          "description": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "markdownDescription": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "source"
+      ],
+      "type": "object"
+    },
+    "GeoJsonData": {
+      "anyOf": [
+        {
+          "description": "A URL.",
+          "markdownDescription": "A URL.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Inline GeoJSON.",
+          "markdownDescription": "Inline GeoJSON.",
+          "type": "object"
+        }
+      ],
+      "description": "A URL, or an inline GeoJSON object.",
+      "markdownDescription": "A URL, or an inline GeoJSON object."
+    },
+    "GeoJsonSource": {
+      "additionalProperties": false,
+      "description": "GeoJSON data from a URL or inline, tiled on the device, optionally clustered.",
+      "markdownDescription": "GeoJSON data from a URL or inline, tiled on the device, optionally clustered.",
+      "properties": {
+        "attribution": {
+          "description": "Attribution text.",
+          "markdownDescription": "Attribution text.",
+          "type": "string"
+        },
+        "buffer": {
+          "default": 128,
+          "description": "Tile buffer in dp (a tile is 512 dp wide).",
+          "format": "uint32",
+          "markdownDescription": "Tile buffer in dp (a tile is 512 dp wide).",
+          "maximum": 512,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cluster": {
+          "default": false,
+          "description": "Group nearby points into clusters.",
+          "markdownDescription": "Group nearby points into clusters.",
+          "type": "boolean"
+        },
+        "cluster_max_zoom": {
+          "description": "The highest zoom that clusters points (default: `max_zoom - 1`).",
+          "format": "uint8",
+          "markdownDescription": "The highest zoom that clusters points (default: `max_zoom - 1`).",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cluster_properties": {
+          "additionalProperties": {
+            "$ref": "#/definitions/ClusterProperty"
+          },
+          "description": "Aggregated cluster properties, by name.",
+          "markdownDescription": "Aggregated cluster properties, by name.",
+          "type": "object"
+        },
+        "cluster_radius": {
+          "default": 50,
+          "description": "The cluster radius, in dp.",
+          "format": "double",
+          "markdownDescription": "The cluster radius, in dp.",
+          "minimum": 0,
+          "type": "number"
+        },
+        "data": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GeoJsonData"
+            }
+          ],
+          "description": "A URL, or an inline GeoJSON object (`FeatureCollection`, `Feature` or a geometry).",
+          "markdownDescription": "A URL, or an inline GeoJSON object (`FeatureCollection`, `Feature` or a geometry)."
+        },
+        "max_zoom": {
+          "default": 18,
+          "description": "The highest zoom the data is tiled at.",
+          "format": "uint8",
+          "markdownDescription": "The highest zoom the data is tiled at.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "promote_id": {
+          "description": "A property to use as the feature id, instead of the GeoJSON `id`.",
+          "markdownDescription": "A property to use as the feature id, instead of the GeoJSON `id`.",
+          "type": "string"
+        },
+        "tolerance": {
+          "default": 0.375,
+          "description": "Douglas–Peucker simplification tolerance, in dp at each zoom.",
+          "format": "double",
+          "markdownDescription": "Douglas–Peucker simplification tolerance, in dp at each zoom.",
+          "minimum": 0,
+          "type": "number"
+        },
+        "type": {
+          "const": "geojson",
+          "description": "The source type: `\"geojson\"`.",
+          "markdownDescription": "The source type: `\"geojson\"`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    "Layer": {
+      "anyOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/BackgroundLayer"
+            }
+          ],
+          "description": "A background layer.",
+          "markdownDescription": "A background layer."
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FillLayer"
+            }
+          ],
+          "description": "A fill layer.",
+          "markdownDescription": "A fill layer."
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LineLayer"
+            }
+          ],
+          "description": "A line layer.",
+          "markdownDescription": "A line layer."
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SymbolLayer"
+            }
+          ],
+          "description": "A symbol layer.",
+          "markdownDescription": "A symbol layer."
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CircleLayer"
+            }
+          ],
+          "description": "A circle layer.",
+          "markdownDescription": "A circle layer."
+        }
+      ],
+      "description": "A layer. Its `type` decides which properties it has.",
+      "markdownDescription": "A layer. Its `type` decides which properties it has."
+    },
+    "LineCap": {
+      "description": "How line ends are drawn.",
+      "markdownDescription": "How line ends are drawn.",
+      "oneOf": [
+        {
+          "const": "butt",
+          "description": "Square, ending exactly at the end point.",
+          "markdownDescription": "Square, ending exactly at the end point.",
+          "type": "string"
+        },
+        {
+          "const": "round",
+          "description": "A half circle beyond the end point.",
+          "markdownDescription": "A half circle beyond the end point.",
+          "type": "string"
+        },
+        {
+          "const": "square",
+          "description": "A half square beyond the end point.",
+          "markdownDescription": "A half square beyond the end point.",
+          "type": "string"
+        }
+      ]
+    },
+    "LineJoin": {
+      "description": "How line segments are joined.",
+      "markdownDescription": "How line segments are joined.",
+      "oneOf": [
+        {
+          "const": "miter",
+          "description": "A sharp corner, bevelled beyond `miter_limit`.",
+          "markdownDescription": "A sharp corner, bevelled beyond `miter_limit`.",
+          "type": "string"
+        },
+        {
+          "const": "bevel",
+          "description": "A flat corner.",
+          "markdownDescription": "A flat corner.",
+          "type": "string"
+        },
+        {
+          "const": "round",
+          "description": "A rounded corner.",
+          "markdownDescription": "A rounded corner.",
+          "type": "string"
+        }
+      ]
+    },
+    "LineLayer": {
+      "additionalProperties": false,
+      "description": "A `line` layer: stroked lines.",
+      "markdownDescription": "A `line` layer: stroked lines.",
+      "properties": {
+        "accessibility": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Accessibility"
+            }
+          ],
+          "description": "Report the layer's visible features to accessibility services.",
+          "markdownDescription": "Report the layer's visible features to accessibility services."
+        },
+        "blur": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "Edge blur in dp.",
+          "markdownDescription": "Edge blur in dp.",
+          "minimum": 0.0
+        },
+        "cap": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LineCap"
+            }
+          ],
+          "default": "butt",
+          "description": "How line ends are drawn.",
+          "markdownDescription": "How line ends are drawn."
+        },
+        "color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#000000",
+          "description": "The line colour.",
+          "markdownDescription": "The line colour."
+        },
+        "dasharray": {
+          "anyOf": [
+            {
+              "items": {
+                "minimum": 0,
+                "type": "number"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "Dash and gap lengths in line widths: dash, gap, dash… (1–8 values; odd lists repeat). Unset for a solid line.",
+          "markdownDescription": "Dash and gap lengths in line widths: dash, gap, dash… (1–8 values; odd lists repeat). Unset for a solid line.",
+          "minimum": 0.0
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "Which features to draw: a Bool expression that may use `zoom` and feature data.",
+          "markdownDescription": "Which features to draw: a Bool expression that may use `zoom` and feature data."
+        },
+        "id": {
+          "description": "The layer's unique id.",
+          "markdownDescription": "The layer's unique id.",
+          "type": "string"
+        },
+        "interactive": {
+          "default": false,
+          "description": "Include this layer's features in click hit tests and events.",
+          "markdownDescription": "Include this layer's features in click hit tests and events.",
+          "type": "boolean"
+        },
+        "join": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LineJoin"
+            }
+          ],
+          "default": "miter",
+          "description": "How segments are joined.",
+          "markdownDescription": "How segments are joined."
+        },
+        "maxzoom": {
+          "default": 24,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "minzoom": {
+          "default": 0,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "miter_limit": {
+          "default": 2,
+          "description": "Miter joins sharper than this ratio are bevelled.",
+          "format": "double",
+          "markdownDescription": "Miter joins sharper than this ratio are bevelled.",
+          "minimum": 1.0,
+          "type": "number"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "A sideways offset in dp; positive is right of the line's direction.",
+          "markdownDescription": "A sideways offset in dp; positive is right of the line's direction."
+        },
+        "opacity": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The opacity, 0–1.",
+          "markdownDescription": "The opacity, 0–1.",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        "source": {
+          "description": "The id of the source to draw.",
+          "markdownDescription": "The id of the source to draw.",
+          "type": "string"
+        },
+        "source_layer": {
+          "description": "The tile layer to read: required for vector sources, not allowed for GeoJSON sources.",
+          "markdownDescription": "The tile layer to read: required for vector sources, not allowed for GeoJSON sources.",
+          "type": "string"
+        },
+        "transition": {
+          "description": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "format": "uint32",
+          "markdownDescription": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "line",
+          "description": "The layer type: `\"line\"`.",
+          "markdownDescription": "The layer type: `\"line\"`.",
+          "type": "string"
+        },
+        "visible": {
+          "default": true,
+          "description": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "markdownDescription": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "type": "boolean"
+        },
+        "width": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The width in dp.",
+          "markdownDescription": "The width in dp.",
+          "minimum": 0.0
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "source"
+      ],
+      "type": "object"
+    },
+    "RotationAlignment": {
+      "description": "What text rotates with.",
+      "markdownDescription": "What text rotates with.",
+      "oneOf": [
+        {
+          "const": "map",
+          "description": "Rotates with the map (follows lines).",
+          "markdownDescription": "Rotates with the map (follows lines).",
+          "type": "string"
+        },
+        {
+          "const": "viewport",
+          "description": "Stays upright on screen.",
+          "markdownDescription": "Stays upright on screen.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "`map` for line placement, `viewport` otherwise.",
+          "markdownDescription": "`map` for line placement, `viewport` otherwise.",
+          "type": "string"
+        }
+      ]
+    },
+    "Shadow": {
+      "description": "A drop shadow.",
+      "markdownDescription": "A drop shadow.",
+      "properties": {
+        "blur": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 4,
+          "description": "The blur radius, in dp.",
+          "markdownDescription": "The blur radius, in dp.",
+          "minimum": 0.0
+        },
+        "color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#00000040",
+          "description": "The shadow colour.",
+          "markdownDescription": "The shadow colour."
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": [
+            0,
+            1
+          ],
+          "description": "The offset `[x, y]` in dp; y points down.",
+          "markdownDescription": "The offset `[x, y]` in dp; y points down."
+        }
+      },
+      "type": "object"
+    },
+    "Source": {
+      "anyOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/VectorSource"
+            }
+          ],
+          "description": "Vector tiles.",
+          "markdownDescription": "Vector tiles."
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GeoJsonSource"
+            }
+          ],
+          "description": "GeoJSON.",
+          "markdownDescription": "GeoJSON."
+        }
+      ],
+      "description": "A data source.",
+      "markdownDescription": "A data source."
+    },
+    "SymbolLayer": {
+      "additionalProperties": false,
+      "description": "A `symbol` layer: text and icons.",
+      "markdownDescription": "A `symbol` layer: text and icons.",
+      "properties": {
+        "accessibility": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Accessibility"
+            }
+          ],
+          "description": "Report the layer's visible features to accessibility services.",
+          "markdownDescription": "Report the layer's visible features to accessibility services."
+        },
+        "allow_overlap": {
+          "default": false,
+          "description": "Draw even when colliding with other symbols.",
+          "markdownDescription": "Draw even when colliding with other symbols.",
+          "type": "boolean"
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "Which features to draw: a Bool expression that may use `zoom` and feature data.",
+          "markdownDescription": "Which features to draw: a Bool expression that may use `zoom` and feature data."
+        },
+        "font": {
+          "description": "The name of a font stack in `fonts`. Unset uses the `default` stack, or the engine's built-in font.",
+          "markdownDescription": "The name of a font stack in `fonts`. Unset uses the `default` stack, or the engine's built-in font.",
+          "type": "string"
+        },
+        "halo_blur": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "The halo blur, in dp.",
+          "markdownDescription": "The halo blur, in dp.",
+          "minimum": 0.0
+        },
+        "halo_color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#00000000",
+          "description": "The halo (outline) colour.",
+          "markdownDescription": "The halo (outline) colour."
+        },
+        "halo_width": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "The halo width, in dp.",
+          "markdownDescription": "The halo width, in dp.",
+          "minimum": 0.0
+        },
+        "icon": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "The icon: the name of an image registered with the engine. Always an expression: `\"'pin'\"`.",
+          "markdownDescription": "The icon: the name of an image registered with the engine. Always an expression: `\"'pin'\"`."
+        },
+        "icon_anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Anchor"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "center",
+          "description": "The part of the icon placed at the anchor point.",
+          "markdownDescription": "The part of the icon placed at the anchor point."
+        },
+        "icon_color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#000000",
+          "description": "The tint of SDF icons.",
+          "markdownDescription": "The tint of SDF icons."
+        },
+        "icon_offset": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": [
+            0,
+            0
+          ],
+          "description": "The icon offset `[x, y]` in dp; y points down.",
+          "markdownDescription": "The icon offset `[x, y]` in dp; y points down."
+        },
+        "icon_opacity": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The icon opacity, 0–1.",
+          "markdownDescription": "The icon opacity, 0–1.",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        "icon_rotate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "The icon rotation, in degrees clockwise.",
+          "markdownDescription": "The icon rotation, in degrees clockwise."
+        },
+        "icon_size": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The icon scale.",
+          "markdownDescription": "The icon scale.",
+          "minimum": 0.0
+        },
+        "id": {
+          "description": "The layer's unique id.",
+          "markdownDescription": "The layer's unique id.",
+          "type": "string"
+        },
+        "ignore_placement": {
+          "default": false,
+          "description": "Don't block other symbols.",
+          "markdownDescription": "Don't block other symbols.",
+          "type": "boolean"
+        },
+        "interactive": {
+          "default": false,
+          "description": "Include this layer's features in click hit tests and events.",
+          "markdownDescription": "Include this layer's features in click hit tests and events.",
+          "type": "boolean"
+        },
+        "max_angle": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 45,
+          "description": "The most a line label may bend within 1 em, in degrees.",
+          "markdownDescription": "The most a line label may bend within 1 em, in degrees.",
+          "maximum": 180.0,
+          "minimum": 0.0
+        },
+        "maxzoom": {
+          "default": 24,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "minzoom": {
+          "default": 0,
+          "description": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "format": "double",
+          "markdownDescription": "The layer is drawn when `minzoom <= zoom < maxzoom`.",
+          "maximum": 24,
+          "minimum": 0,
+          "type": "number"
+        },
+        "optional": {
+          "default": false,
+          "description": "With text and icon: show the icon alone when the text collides.",
+          "markdownDescription": "With text and icon: show the icon alone when the text collides.",
+          "type": "boolean"
+        },
+        "padding": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 2,
+          "description": "Extra space around the collision box, in dp.",
+          "markdownDescription": "Extra space around the collision box, in dp.",
+          "minimum": 0.0
+        },
+        "placement": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SymbolPlacement"
+            }
+          ],
+          "default": "point",
+          "description": "Where symbols are placed: at points, repeated along lines, or once at the middle of each line.",
+          "markdownDescription": "Where symbols are placed: at points, repeated along lines, or once at the middle of each line."
+        },
+        "sort_key": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "Symbols with lower sort keys are placed first.",
+          "markdownDescription": "Symbols with lower sort keys are placed first."
+        },
+        "source": {
+          "description": "The id of the source to draw.",
+          "markdownDescription": "The id of the source to draw.",
+          "type": "string"
+        },
+        "source_layer": {
+          "description": "The tile layer to read: required for vector sources, not allowed for GeoJSON sources.",
+          "markdownDescription": "The tile layer to read: required for vector sources, not allowed for GeoJSON sources.",
+          "type": "string"
+        },
+        "spacing": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 250,
+          "description": "The distance between labels along a line, in dp.",
+          "markdownDescription": "The distance between labels along a line, in dp.",
+          "minimum": 1.0
+        },
+        "text": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "description": "The label text. Always an expression: `\"name\"` shows the `name` property, `\"'Hello'\"` literal text.",
+          "markdownDescription": "The label text. Always an expression: `\"name\"` shows the `name` property, `\"'Hello'\"` literal text."
+        },
+        "text_anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Anchor"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "center",
+          "description": "The part of the text placed at the anchor point.",
+          "markdownDescription": "The part of the text placed at the anchor point."
+        },
+        "text_background": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TextBackground"
+            }
+          ],
+          "description": "A box behind the text, for pill labels.",
+          "markdownDescription": "A box behind the text, for pill labels."
+        },
+        "text_color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#000000",
+          "description": "The text colour.",
+          "markdownDescription": "The text colour."
+        },
+        "text_justify": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TextJustify"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "center",
+          "description": "How the lines of multi-line text are aligned.",
+          "markdownDescription": "How the lines of multi-line text are aligned."
+        },
+        "text_letter_spacing": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "Extra space between letters, in em.",
+          "markdownDescription": "Extra space between letters, in em."
+        },
+        "text_line_height": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1.2,
+          "description": "The line height, in em.",
+          "markdownDescription": "The line height, in em.",
+          "minimum": 0.0
+        },
+        "text_max_width": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 10,
+          "description": "Text wraps at this width, in em (balanced lines); 0 disables wrapping.",
+          "markdownDescription": "Text wraps at this width, in em (balanced lines); 0 disables wrapping.",
+          "minimum": 0.0
+        },
+        "text_offset": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": [
+            0,
+            0
+          ],
+          "description": "The text offset `[x, y]`, in em; y points down.",
+          "markdownDescription": "The text offset `[x, y]`, in em; y points down."
+        },
+        "text_opacity": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 1,
+          "description": "The text opacity, 0–1.",
+          "markdownDescription": "The text opacity, 0–1.",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        "text_rotation_alignment": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RotationAlignment"
+            }
+          ],
+          "default": "auto",
+          "description": "Whether text rotates with the map or stays upright on screen.",
+          "markdownDescription": "Whether text rotates with the map or stays upright on screen."
+        },
+        "text_size": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 16,
+          "description": "The text size in dp.",
+          "markdownDescription": "The text size in dp.",
+          "minimum": 0.0
+        },
+        "text_slant": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "Synthetic italic: the slant in degrees.",
+          "markdownDescription": "Synthetic italic: the slant in degrees.",
+          "maximum": 45.0,
+          "minimum": -45.0
+        },
+        "text_transform": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TextTransform"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "none",
+          "description": "Case conversion.",
+          "markdownDescription": "Case conversion."
+        },
+        "text_variable_anchors": {
+          "description": "Anchors tried in order until one fits; overrides `text_anchor`.",
+          "items": {
+            "$ref": "#/definitions/Anchor"
+          },
+          "markdownDescription": "Anchors tried in order until one fits; overrides `text_anchor`.",
+          "type": "array"
+        },
+        "transition": {
+          "description": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "format": "uint32",
+          "markdownDescription": "The paint transition for this layer, in ms (default: the style's `transition`).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "symbol",
+          "description": "The layer type: `\"symbol\"`.",
+          "markdownDescription": "The layer type: `\"symbol\"`.",
+          "type": "string"
+        },
+        "visible": {
+          "default": true,
+          "description": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "markdownDescription": "Hidden layers aren't drawn, and their tiles aren't built.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "source"
+      ],
+      "type": "object"
+    },
+    "SymbolPlacement": {
+      "description": "Where symbols are placed.",
+      "markdownDescription": "Where symbols are placed.",
+      "oneOf": [
+        {
+          "const": "point",
+          "description": "At the feature's point (or a polygon's label point).",
+          "markdownDescription": "At the feature's point (or a polygon's label point).",
+          "type": "string"
+        },
+        {
+          "const": "line",
+          "description": "Repeated along lines, following them.",
+          "markdownDescription": "Repeated along lines, following them.",
+          "type": "string"
+        },
+        {
+          "const": "line_center",
+          "description": "Once, at the middle of each line.",
+          "markdownDescription": "Once, at the middle of each line.",
+          "type": "string"
+        }
+      ]
+    },
+    "TextBackground": {
+      "description": "A box drawn behind a label, for pill labels.",
+      "markdownDescription": "A box drawn behind a label, for pill labels.",
+      "properties": {
+        "color": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": "#ffffff",
+          "description": "The box colour.",
+          "markdownDescription": "The box colour."
+        },
+        "padding": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": [
+            6,
+            3
+          ],
+          "description": "Space between the text and the box edge, `[x, y]` in dp.",
+          "markdownDescription": "Space between the text and the box edge, `[x, y]` in dp.",
+          "minimum": 0.0
+        },
+        "radius": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ],
+          "default": 0,
+          "description": "The corner radius in dp, clamped to half the box height (so large values make a pill).",
+          "markdownDescription": "The corner radius in dp, clamped to half the box height (so large values make a pill).",
+          "minimum": 0.0
+        },
+        "shadow": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Shadow"
+            }
+          ],
+          "description": "A drop shadow under the box.",
+          "markdownDescription": "A drop shadow under the box."
+        }
+      },
+      "type": "object"
+    },
+    "TextJustify": {
+      "description": "How the lines of multi-line text are aligned.",
+      "markdownDescription": "How the lines of multi-line text are aligned.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Follows the anchor: left-anchored text is left-aligned, and so on.",
+          "markdownDescription": "Follows the anchor: left-anchored text is left-aligned, and so on.",
+          "type": "string"
+        },
+        {
+          "const": "left",
+          "description": "Left-aligned.",
+          "markdownDescription": "Left-aligned.",
+          "type": "string"
+        },
+        {
+          "const": "center",
+          "description": "Centred.",
+          "markdownDescription": "Centred.",
+          "type": "string"
+        },
+        {
+          "const": "right",
+          "description": "Right-aligned.",
+          "markdownDescription": "Right-aligned.",
+          "type": "string"
+        }
+      ]
+    },
+    "TextTransform": {
+      "description": "Case conversion applied to label text.",
+      "markdownDescription": "Case conversion applied to label text.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "Unchanged.",
+          "markdownDescription": "Unchanged.",
+          "type": "string"
+        },
+        {
+          "const": "uppercase",
+          "description": "UPPER CASE.",
+          "markdownDescription": "UPPER CASE.",
+          "type": "string"
+        },
+        {
+          "const": "lowercase",
+          "description": "lower case.",
+          "markdownDescription": "lower case.",
+          "type": "string"
+        }
+      ]
+    },
+    "VectorSource": {
+      "additionalProperties": false,
+      "description": "Mapbox Vector Tiles from a TileJSON URL or URL templates. Exactly one of `tilejson` and `tiles` is required.",
+      "markdownDescription": "Mapbox Vector Tiles from a TileJSON URL or URL templates. Exactly one of `tilejson` and `tiles` is required.",
+      "properties": {
+        "attribution": {
+          "description": "Attribution text (may contain HTML links).",
+          "markdownDescription": "Attribution text (may contain HTML links).",
+          "type": "string"
+        },
+        "bounds": {
+          "description": "`[west, south, east, north]` in degrees. No tiles are requested outside.",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "markdownDescription": "`[west, south, east, north]` in degrees. No tiles are requested outside.",
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "maxzoom": {
+          "description": "The highest zoom with tiles (TileJSON's, or 14 for templates). Beyond it, tiles are over-zoomed.",
+          "format": "uint8",
+          "markdownDescription": "The highest zoom with tiles (TileJSON's, or 14 for templates). Beyond it, tiles are over-zoomed.",
+          "maximum": 30,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "minzoom": {
+          "description": "The lowest zoom with tiles (TileJSON's, or 0 for templates).",
+          "format": "uint8",
+          "markdownDescription": "The lowest zoom with tiles (TileJSON's, or 0 for templates).",
+          "maximum": 30,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tilejson": {
+          "description": "The URL of a TileJSON document.",
+          "markdownDescription": "The URL of a TileJSON document.",
+          "type": "string"
+        },
+        "tiles": {
+          "description": "Tile URL templates, each with `{z}`, `{x}` and `{y}`.",
+          "items": {
+            "type": "string"
+          },
+          "markdownDescription": "Tile URL templates, each with `{z}`, `{x}` and `{y}`.",
+          "minItems": 1,
+          "type": "array"
+        },
+        "type": {
+          "const": "vector",
+          "description": "The source type: `\"vector\"`.",
+          "markdownDescription": "The source type: `\"vector\"`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "A Level Style v1 document: sources, fonts, palette, themes and layers. See docs/STYLE.md.",
+  "markdownDescription": "A Level Style v1 document: sources, fonts, palette, themes and layers. See docs/STYLE.md.",
+  "properties": {
+    "$schema": {
+      "description": "The JSON Schema of this document, for editors. Ignored by Level.",
+      "markdownDescription": "The JSON Schema of this document, for editors. Ignored by Level.",
+      "type": "string"
+    },
+    "colors": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "format": "color-hex",
+            "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+            "type": "string"
+          },
+          {
+            "$ref": "#/definitions/Expression"
+          }
+        ]
+      },
+      "description": "The base palette: token → colour. Anything that takes a colour can use a token as `@name`. Values may refer to other tokens, like `mix(@water, #000000, 0.1)`.",
+      "markdownDescription": "The base palette: token → colour. Anything that takes a colour can use a token as `@name`. Values may refer to other tokens, like `mix(@water, #000000, 0.1)`.",
+      "propertyNames": {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      },
+      "type": "object"
+    },
+    "fonts": {
+      "additionalProperties": {
+        "description": "Font names, tried in order for each character.",
+        "items": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "markdownDescription": "Font names, tried in order for each character.",
+        "minItems": 1,
+        "type": "array"
+      },
+      "description": "Font stacks, by name. Symbol layers refer to them with `font`; the stack named `default` is used when a layer sets no font.",
+      "markdownDescription": "Font stacks, by name. Symbol layers refer to them with `font`; the stack named `default` is used when a layer sets no font.",
+      "type": "object"
+    },
+    "layers": {
+      "description": "The layers, drawn in order: the first layer is at the bottom.",
+      "items": {
+        "$ref": "#/definitions/Layer"
+      },
+      "markdownDescription": "The layers, drawn in order: the first layer is at the bottom.",
+      "type": "array"
+    },
+    "metadata": {
+      "description": "Free-form data for tools. Level ignores it and keeps it verbatim.",
+      "markdownDescription": "Free-form data for tools. Level ignores it and keeps it verbatim."
+    },
+    "name": {
+      "description": "A human-readable name.",
+      "markdownDescription": "A human-readable name.",
+      "type": "string"
+    },
+    "sources": {
+      "additionalProperties": {
+        "$ref": "#/definitions/Source"
+      },
+      "description": "Data sources, by id.",
+      "markdownDescription": "Data sources, by id.",
+      "type": "object"
+    },
+    "themes": {
+      "additionalProperties": {
+        "additionalProperties": {
+          "anyOf": [
+            {
+              "format": "color-hex",
+              "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/Expression"
+            }
+          ]
+        },
+        "type": "object"
+      },
+      "description": "Themes: theme name → palette overrides. A theme can only override tokens defined in `colors`.",
+      "markdownDescription": "Themes: theme name → palette overrides. A theme can only override tokens defined in `colors`.",
+      "type": "object"
+    },
+    "transition": {
+      "default": 300,
+      "description": "The default duration of paint transitions, in milliseconds.",
+      "format": "uint32",
+      "markdownDescription": "The default duration of paint transitions, in milliseconds.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "version": {
+      "description": "The format version: always 1.",
+      "format": "uint32",
+      "markdownDescription": "The format version: always 1.",
+      "maximum": 1,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "layers"
+  ],
+  "title": "Level Style v1",
+  "type": "object"
+}

@@ -9,28 +9,40 @@ publish.workspace = true
 [features]
 default = []
 # GPU backends, passed through to wgpu. Platform builds pick theirs (see docs/PLAN.md §4.9).
-vulkan = ["wgpu/vulkan"]
-gles = ["wgpu/gles"]
-metal = ["wgpu/metal"]
-dx12 = ["wgpu/dx12"]
+vulkan = ["wgpu/vulkan", "level-render/vulkan"]
+gles = ["wgpu/gles", "level-render/gles"]
+metal = ["wgpu/metal", "level-render/metal"]
+dx12 = ["wgpu/dx12", "level-render/dx12"]
 # Desktop embedding helpers.
 winit = ["dep:winit"]
 # A built-in HTTP fetcher (desktop tools; mobile hosts fetch through the platform).
 http = ["dep:ureq"]
 
 [dependencies]
-level-style.workspace = true
+level-render = { workspace = true, features = [] }
 level-core.workspace = true
-level-render.workspace = true
+level-geo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 wgpu.workspace = true
 raw-window-handle.workspace = true
 crossbeam-channel.workspace = true
+flate2.workspace = true
 parking_lot.workspace = true
 log.workspace = true
 pollster.workspace = true
 thiserror.workspace = true
 winit = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+# End-to-end tests run on WARP, Windows' built-in software GPU (docs/PLAN.md §7).
+wgpu = { workspace = true, features = ["dx12", "vulkan", "metal"] }
+# Failing tests save what they drew.
+png.workspace = true
 
 [lints]
 workspace = true

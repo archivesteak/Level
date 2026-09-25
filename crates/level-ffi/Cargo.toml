@@ -9,20 +9,31 @@ publish.workspace = true
 [lib]
 name = "level"
 crate-type = ["cdylib", "staticlib", "rlib"]
+# The library is named `level` (liblevel.so / liblevel.a) and depends on the `level` crate, which confuses rustdoc's
+# doctest runner; this crate has no doctests anyway.
+doctest = false
 
 [dependencies]
 level.workspace = true
 log.workspace = true
+parking_lot.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 level = { workspace = true, features = ["vulkan", "gles"] }
 jni.workspace = true
 ndk.workspace = true
+ndk-sys.workspace = true
+libc.workspace = true
 android_logger.workspace = true
+raw-window-handle.workspace = true
 
-[target.'cfg(target_os = "ios")'.dependencies]
+[target.'cfg(target_vendor = "apple")'.dependencies]
 level = { workspace = true, features = ["metal"] }
 oslog.workspace = true
+
+[dev-dependencies]
+# The smoke test draws on the host's GPU (a snapshot), so give host builds backends.
+level = { workspace = true, features = ["dx12", "vulkan", "metal"] }
 
 [lints]
 workspace = true

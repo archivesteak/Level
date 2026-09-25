@@ -1,0 +1,36 @@
+# The Level demo app. Generate the Xcode project with `xcodegen generate` in this folder (CI does this).
+name: LevelDemo
+options:
+  bundleIdPrefix: com.monogon.level
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  Level:
+    path: ..
+targets:
+  LevelDemo:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    dependencies:
+      - package: Level
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: Level
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        # Lets the display link run at 120 Hz on ProMotion iPhones.
+        CADisableMinimumFrameDurationOnPhone: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.monogon.level.demo
+        SWIFT_VERSION: "6.0"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO

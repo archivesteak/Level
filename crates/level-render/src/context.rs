@@ -1,0 +1,190 @@
+//! Creating the GPU instance, adapter and device, and describing what the device can do.
+
+use std::fmt;
+
+/// Which graphics API the engine asks wgpu for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendChoice {
+    /// The platform default: Metal on Apple, DX12 then Vulkan on Windows, Vulkan then GLES elsewhere.
+    Auto,
+    /// Vulkan only. Android uses this when the device passes the Vulkan policy (docs/PLAN.md §4.9).
+    Vulkan,
+    /// OpenGL ES 3.0 only. Android's fallback for old or blocklisted drivers.
+    Gles,
+    /// Metal only (Apple platforms).
+    Metal,
+    /// DirectX 12 only (Windows).
+    Dx12,
+}
+
+impl BackendChoice {
+    fn backends(self) -> wgpu::Backends {
+        match self {
+            BackendChoice::Auto => wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            BackendChoice::Vulkan => wgpu::Backends::VULKAN,
+            BackendChoice::Gles => wgpu::Backends::GL,
+            BackendChoice::Metal => wgpu::Backends::METAL,
+            BackendChoice::Dx12 => wgpu::Backends::DX12,
+        }
+    }
+}
+
+/// Options for [`GpuContext::new`].
+#[derive(Clone, Debug)]
+pub struct GpuOptions {
+    /// Which graphics API to use.
+    pub backend: BackendChoice,
+    /// Use a software adapter (WARP on Windows). Render tests use this so results don't depend on the GPU.
+    pub force_software: bool,
+    /// Allow 4× MSAA where it's cheap (Vulkan and Metal). GLES never uses MSAA: its resolve costs a full-screen blit.
+    pub allow_msaa: bool,
+}
+
+impl Default for GpuOptions {
+    fn default() -> Self {
+        Self { backend: BackendChoice::Auto, force_software: false, allow_msaa: true }
+    }
+}
+
+/// Why the GPU couldn't be set up.
+#[derive(Debug)]
+pub enum GpuError {
+    /// No adapter matched the requested backend.
+    NoAdapter(String),
+    /// The adapter refused to create a device.
+    Device(String),
+    /// A surface couldn't be created or configured.
+    Surface(String),
+}
+
+impl fmt::Display for GpuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GpuError::NoAdapter(e) => write!(f, "no GPU adapter: {e}"),
+            GpuError::Device(e) => write!(f, "GPU device creation failed: {e}"),
+            GpuError::Surface(e) => write!(f, "surface error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuError {}
+
+/// What the device can do, decided once when it's created.
+#[derive(Clone, Debug)]
+pub struct GpuCaps {
+    /// The backend in use.
+    pub backend: wgpu::Backend,
+    /// MSAA sample count for map rendering: 4 on Vulkan and Metal, 1 on GLES or when unsupported.
+    pub sample_count: u32,
+    /// Whether transient (on-chip, memoryless) attachments are available for MSAA colour and depth.
+    pub transient_attachments: bool,
+    /// The largest 2D texture side the device supports.
+    pub max_texture_side: u32,
+    /// Required alignment for dynamic uniform buffer offsets.
+    pub uniform_offset_alignment: u32,
+}
+
+/// The process-wide GPU: one instance, adapter, device and queue shared by every map and snapshot.
+pub struct GpuContext {
+    /// The wgpu instance (needed to create surfaces).
+    pub instance: wgpu::Instance,
+    /// The chosen adapter.
+    pub adapter: wgpu::Adapter,
+    /// The device.
+    pub device: wgpu::Device,
+    /// The queue.
+    pub queue: wgpu::Queue,
+    /// Adapter details, for logs and the debug overlay.
+    pub info: wgpu::AdapterInfo,
+    /// What the device can do.
+    pub caps: GpuCaps,
+}
+
+impl fmt::Debug for GpuContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuContext").field("info", &self.info).field("caps", &self.caps).finish()
+    }
+}
+
+/// The colour format used for offscreen targets and as the preferred surface view format.
+/// Non-sRGB, so blending happens in gamma space and colours match design tools (docs/PLAN.md §2).
+pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// The depth format for per-tile clipping (see [`map`](crate::map)). Fixed-point, so a clip value placed inside a
+/// quantisation step compares exactly after the perspective divide; 16 bits is plenty and supported everywhere.
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
+
+impl GpuContext {
+    /// Creates the instance, adapter, device and queue. Blocks while the driver initialises (tens to hundreds of ms),
+    /// so call it off the UI thread.
+    pub fn new(options: &GpuOptions) -> Result<Self, GpuError> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = options.backend.backends();
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: options.force_software,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
+        Self::from_adapter(instance, adapter, options)
+    }
+
+    fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter, options: &GpuOptions) -> Result<Self, GpuError> {
+        let info = adapter.get_info();
+        let adapter_limits = adapter.limits();
+        let base = if info.backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::downlevel_defaults()
+        };
+        let limits = base.using_resolution(adapter_limits.clone()).using_alignment(adapter_limits.clone());
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("level"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits.clone(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| GpuError::Device(e.to_string()))?;
+
+        let msaa_ok = options.allow_msaa
+            && info.backend != wgpu::Backend::Gl
+            && adapter
+                .get_texture_format_features(COLOR_FORMAT)
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+            && adapter
+                .get_texture_format_features(DEPTH_FORMAT)
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+        let caps = GpuCaps {
+            backend: info.backend,
+            sample_count: if msaa_ok { 4 } else { 1 },
+            transient_attachments: matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Metal),
+            max_texture_side: limits.max_texture_dimension_2d,
+            uniform_offset_alignment: limits.min_uniform_buffer_offset_alignment,
+        };
+        log::info!(
+            "GPU: {} ({:?}, {:?}), MSAA {}x, transient attachments: {}",
+            info.name,
+            info.backend,
+            info.device_type,
+            caps.sample_count,
+            caps.transient_attachments
+        );
+        Ok(Self { instance, adapter, device, queue, info, caps })
+    }
+
+    /// Usage flags for attachments that are never read back (MSAA colour, depth):
+    /// transient where the backend supports it, so tile-based GPUs keep them on-chip.
+    pub fn scratch_attachment_usage(&self) -> wgpu::TextureUsages {
+        if self.caps.transient_attachments {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        }
+    }
+}

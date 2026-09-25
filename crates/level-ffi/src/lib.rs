@@ -5,6 +5,7 @@ use std::ffi::c_char;
 
 #[cfg(target_os = "android")]
 mod android;
+pub mod capi;
 
 /// Returns the Level version as a static, NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]

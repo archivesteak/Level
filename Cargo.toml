@@ -2,6 +2,10 @@
 resolver = "3"
 members = [
     "crates/level-style",
+    "crates/level-geo",
+    "crates/level-mvt",
+    "crates/level-geometry",
+    "crates/level-text",
     "crates/level-core",
     "crates/level-render",
     "crates/level",
@@ -19,6 +23,10 @@ repository = "https://github.com/archivesteak/Level"
 [workspace.dependencies]
 # Our crates
 level-style = { path = "crates/level-style" }
+level-geo = { path = "crates/level-geo" }
+level-mvt = { path = "crates/level-mvt" }
+level-geometry = { path = "crates/level-geometry" }
+level-text = { path = "crates/level-text" }
 level-core = { path = "crates/level-core" }
 level-render = { path = "crates/level-render" }
 level = { path = "crates/level" }
@@ -68,8 +76,9 @@ pollster = "1.0.1"
 
 # Platforms
 jni = "0.22.4"
-ndk = { version = "0.9.0", default-features = false, features = ["api-level-24", "nativewindow", "bitmap"] }
+ndk = { version = "0.9.0", default-features = false, features = ["api-level-24"] }
 ndk-sys = "0.6.0"
+libc = "0.2.189"
 android_logger = { version = "0.15.1", default-features = false }
 oslog = "0.2.0"
 
@@ -78,7 +87,8 @@ winit = "0.30.13"
 egui = "0.36.2"
 egui-wgpu = { version = "0.36.2", default-features = false }
 egui-winit = { version = "0.36.2", default-features = false, features = ["links", "clipboard"] }
-ureq = "3.4.2"
+# No gzip feature: tile bodies stay compressed (they are cached that way); the engine inflates them itself.
+ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 env_logger = { version = "0.11.11", default-features = false, features = ["auto-color", "humantime"] }
 tracing-tracy = "0.12.0"
 
@@ -118,6 +128,18 @@ debug = "line-tables-only"
 opt-level = 3
 
 [profile.release.package.harfrust]
+opt-level = 3
+
+[profile.release.package.level-mvt]
+opt-level = 3
+
+[profile.release.package.level-geometry]
+opt-level = 3
+
+[profile.release.package.level-text]
+opt-level = 3
+
+[profile.release.package.earcut]
 opt-level = 3
 
 # Faster to build, for local benchmarking and the viewer.

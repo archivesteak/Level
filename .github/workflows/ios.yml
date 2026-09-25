@@ -37,6 +37,24 @@ jobs:
       - name: Build the Swift package for the simulator
         working-directory: platform/ios
         run: xcodebuild -scheme Level -destination "generic/platform=iOS Simulator" -skipPackagePluginValidation -quiet build
+      - name: Build the demo app
+        working-directory: platform/ios/Demo
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project LevelDemo.xcodeproj -scheme LevelDemo -configuration Debug \
+            -destination "generic/platform=iOS Simulator" -derivedDataPath build \
+            -skipPackagePluginValidation -quiet build CODE_SIGNING_ALLOWED=NO
+      - name: Run the demo in the simulator
+        run: ./scripts/ios-sim-smoke.sh platform/ios/Demo/build/Build/Products/Debug-iphonesimulator/LevelDemo.app
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ios-demo
+          path: |
+            ios-demo.png
+            ios-demo.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v7
         with:
           name: LevelCore.xcframework

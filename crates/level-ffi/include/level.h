@@ -9,12 +9,345 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+// Which graphics API to use.
+typedef enum LvlBackend {
+  // The platform's best: Metal on Apple platforms, Vulkan (else OpenGL ES) on Android.
+  LVL_BACKEND_AUTO = 0,
+  LVL_BACKEND_VULKAN = 1,
+  LVL_BACKEND_GLES = 2,
+  LVL_BACKEND_METAL = 3,
+} LvlBackend;
+
+// A style that ships with Level.
+typedef enum LvlStyle {
+  // Level Light: a quiet, neutral base map (OpenFreeMap's OpenMapTiles).
+  LVL_STYLE_LIGHT = 0,
+} LvlStyle;
+
+// What a touch event reports (Android's `MotionEvent` actions).
+typedef enum LvlTouchKind {
+  // The first pointer went down.
+  LVL_TOUCH_KIND_DOWN = 0,
+  // Another pointer went down.
+  LVL_TOUCH_KIND_POINTER_DOWN = 1,
+  // Pointers moved.
+  LVL_TOUCH_KIND_MOVE = 2,
+  // A pointer went up while others stay.
+  LVL_TOUCH_KIND_POINTER_UP = 3,
+  // The last pointer went up.
+  LVL_TOUCH_KIND_UP = 4,
+  // The gesture was taken away.
+  LVL_TOUCH_KIND_CANCEL = 5,
+} LvlTouchKind;
+
+// Which platform recogniser a gesture callback comes from (UIKit's).
+typedef enum LvlGestureKind {
+  // A finger touched the map (`touchesBegan`): stops animations and momentum. Uses `x`, `y`.
+  LVL_GESTURE_KIND_TOUCH_DOWN = 0,
+  // `UIPanGestureRecognizer`: `x`, `y` (location), `tx`, `ty` (translation), `vx`, `vy` (velocity, points/s).
+  LVL_GESTURE_KIND_PAN = 1,
+  // `UIPinchGestureRecognizer`: `x`, `y`, `value` (scale), `vx` (velocity, scale/s).
+  LVL_GESTURE_KIND_PINCH = 2,
+  // `UIRotationGestureRecognizer`: `x`, `y`, `value` (rotation, radians, clockwise), `vx` (velocity).
+  LVL_GESTURE_KIND_ROTATE = 3,
+  // Two-finger vertical pan: `ty` (translation, down positive).
+  LVL_GESTURE_KIND_PITCH = 4,
+  // Double-tap-and-drag zoom: `x`, `y` (the finger).
+  LVL_GESTURE_KIND_ONE_FINGER_ZOOM = 5,
+  // `UITapGestureRecognizer` fired: `x`, `y`, `taps`, `touches`.
+  LVL_GESTURE_KIND_TAP = 6,
+  // `UILongPressGestureRecognizer`: `x`, `y`.
+  LVL_GESTURE_KIND_LONG_PRESS = 7,
+} LvlGestureKind;
+
+// A recogniser's state.
+typedef enum LvlGesturePhase {
+  LVL_GESTURE_PHASE_BEGAN = 0,
+  LVL_GESTURE_PHASE_CHANGED = 1,
+  // Finished normally; momentum may follow.
+  LVL_GESTURE_PHASE_ENDED = 2,
+  // Cancelled or failed; no momentum.
+  LVL_GESTURE_PHASE_CANCELLED = 3,
+} LvlGesturePhase;
+
+// A map engine. One per process; see `lvl_engine_new`.
+typedef struct LvlEngine LvlEngine;
+
+// One map view; see `lvl_map_new`.
+typedef struct LvlMap LvlMap;
+
+// Callbacks from the engine to the host. They're called from engine threads (never the host's main thread), so they
+// must be thread-safe. `ctx` is passed back to each of them.
+typedef struct LvlHost {
+  // Passed to every callback.
+  void *ctx;
+  // Start fetching `url` (send `Accept-Encoding: gzip`, don't inflate), then call `lvl_fetch_complete` with `id`
+  // from any thread. Higher `priority` is more urgent. Must not block.
+  void (*fetch)(void *ctx, uint64_t id, const char *url, int32_t priority);
+  // The fetch `id` is no longer needed. Completing it afterwards is allowed.
+  void (*cancel)(void *ctx, uint64_t id);
+  // Events are waiting: schedule `lvl_engine_poll_event` on the main thread. Called once per batch.
+  void (*wake)(void *ctx);
+  // Optional. Asks for one `lvl_engine_vsync` call at the next display refresh (a display link). When null, the
+  // engine paces frames itself.
+  void (*request_vsync)(void *ctx);
+  // Optional. Called once when the engine is freed, after which no callback runs again. Release `ctx` here.
+  void (*release)(void *ctx);
+} LvlHost;
+
+// Engine settings for `lvl_engine_new`.
+typedef struct LvlEngineConfig {
+  // UTF-8 path of a folder for the tile cache (the OS cache folder), or null for no disk cache.
+  const char *cache_dir;
+  // Disk cache size cap in bytes; 0 means the default (250 MB).
+  uint64_t cache_max_bytes;
+  enum LvlBackend backend;
+  struct LvlHost host;
+} LvlEngineConfig;
+
+// Where a map looks.
+typedef struct LvlCamera {
+  // The centre's longitude, degrees east.
+  double lng;
+  // The centre's latitude, degrees north.
+  double lat;
+  // Zoom level: the world is 512 · 2^zoom points wide.
+  double zoom;
+  // Compass direction of the top of the view, degrees clockwise from north.
+  double bearing;
+  // Tilt, degrees from looking straight down.
+  double pitch;
+  // Content insets in points (e.g. under a sheet); the centre is the centre of what's left.
+  double padding_top;
+  double padding_right;
+  double padding_bottom;
+  double padding_left;
+} LvlCamera;
+
+// One pointer: a stable id while it's down, and its position in points from the map's top-left.
+typedef struct LvlPointer {
+  uint32_t id;
+  double x;
+  double y;
+} LvlPointer;
+
+// A platform gesture callback. Which fields matter depends on `kind` (see `LvlGestureKind`); the rest are ignored.
+typedef struct LvlGesture {
+  enum LvlGestureKind kind;
+  enum LvlGesturePhase phase;
+  double x;
+  double y;
+  double tx;
+  double ty;
+  double vx;
+  double vy;
+  double value;
+  uint8_t taps;
+  uint8_t touches;
+} LvlGesture;
+
+// Pixels from `lvl_map_snapshot`. Free with `lvl_image_free`.
+typedef struct LvlImage {
+  uint32_t width;
+  uint32_t height;
+  // `width · height · 4` bytes, RGBA, top row first.
+  uint8_t *rgba;
+  size_t len;
+  // Everything in view had loaded (false: the timeout came first).
+  bool complete;
+} LvlImage;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
 
 // Returns the Level version as a static, NUL-terminated UTF-8 string.
 const char *lvl_version(void);
+
+// Starts an engine. Returns null only if `config` is null. The GPU starts in the background; an event reports
+// `gpu_ready` or `failed`.
+//
+// # Safety
+// `config` must be null or point to a valid config whose strings are valid for this call.
+struct LvlEngine *lvl_engine_new(const struct LvlEngineConfig *config);
+
+// Stops the engine and frees it. Free its maps first. Blocks until the GPU thread has exited; the host's `release`
+// callback runs before this returns.
+//
+// # Safety
+// `engine` must be null or a live engine, not used again afterwards.
+void lvl_engine_free(struct LvlEngine *engine);
+
+// Stops all GPU work until `lvl_engine_resume`; returns once in-flight GPU work has finished. Call it before the app
+// enters the background (iOS forbids GPU work there).
+//
+// # Safety
+// `engine` must be a live engine.
+void lvl_engine_pause(const struct LvlEngine *engine);
+
+// Resumes after `lvl_engine_pause`.
+//
+// # Safety
+// `engine` must be a live engine.
+void lvl_engine_resume(const struct LvlEngine *engine);
+
+// Delivers a vsync requested through `LvlHost.request_vsync`. `frame_time_ns` is the display's timestamp for the
+// frame being produced (CADisplayLink's `targetTimestamp`), in nanoseconds of a monotonic clock. Any thread.
+//
+// # Safety
+// `engine` must be a live engine.
+void lvl_engine_vsync(const struct LvlEngine *engine,
+                      uint64_t frame_time_ns);
+
+// Finishes the fetch `id`. `status` is the HTTP status code, `-1` for a network failure (`body` then holds a UTF-8
+// message) or `-2` if it was cancelled. `body` may be null when `len` is 0. Any thread; the bytes are copied.
+//
+// # Safety
+// `engine` must be a live engine; `body` must be null or point to `len` readable bytes.
+void lvl_fetch_complete(const struct LvlEngine *engine,
+                        uint64_t id,
+                        int32_t status,
+                        const uint8_t *body,
+                        size_t len);
+
+// Takes the next pending event as a string `kind\tdetail…` (`gpu_ready\t<backend>\t<adapter>`, `failed\t<message>`,
+// `first_frame\t<map id>`), or null when there are none. Free it with `lvl_string_free`. Call from the main thread
+// after the `wake` callback, until it returns null.
+//
+// # Safety
+// `engine` must be a live engine.
+char *lvl_engine_poll_event(const struct LvlEngine *engine);
+
+// Frees a string returned by Level.
+//
+// # Safety
+// `s` must be null or a string returned by Level, freed once.
+void lvl_string_free(char *s);
+
+// Creates a map looking at `camera` (null: the whole world). It draws nothing until a surface is attached, and only
+// its background until a style is set.
+//
+// # Safety
+// `engine` must be a live engine that outlives the map; `camera` must be null or valid.
+struct LvlMap *lvl_map_new(const struct LvlEngine *engine,
+                           const struct LvlCamera *camera);
+
+// The map's id, as used in events.
+//
+// # Safety
+// `map` must be a live map.
+uint64_t lvl_map_id(const struct LvlMap *map);
+
+// Frees a map, releasing its surface first. Blocks until the GPU thread has let go of it.
+//
+// # Safety
+// `map` must be null or a live map, not used again afterwards.
+void lvl_map_free(struct LvlMap *map);
+
+// Starts drawing into `native`: a `CAMetalLayer*` on Apple platforms (it's retained), an `ANativeWindow*` on
+// Android (the caller keeps it alive until `lvl_map_surface_detach` returns). `width` × `height` are physical pixels
+// and `scale` is physical pixels per point.
+//
+// # Safety
+// `map` must be a live map and `native` a valid object of the platform's type.
+void lvl_map_surface_attach(const struct LvlMap *map,
+                            void *native,
+                            uint32_t width,
+                            uint32_t height,
+                            float scale);
+
+// The surface changed size or scale (rotation, split view).
+//
+// # Safety
+// `map` must be a live map.
+void lvl_map_surface_resize(const struct LvlMap *map, uint32_t width, uint32_t height, float scale);
+
+// Stops drawing and releases the surface. Blocks until the GPU thread has let go of it.
+//
+// # Safety
+// `map` must be a live map.
+void lvl_map_surface_detach(const struct LvlMap *map);
+
+// Sets the colour drawn behind everything (sRGB components, 0–1).
+//
+// # Safety
+// `map` must be a live map.
+void lvl_map_set_background(const struct LvlMap *map, float r, float g, float b, float a);
+
+// Shows a built-in style. Tiles of the previous style stop loading at once.
+//
+// # Safety
+// `map` must be a live map.
+void lvl_map_set_style_builtin(const struct LvlMap *map, enum LvlStyle style);
+
+// Writes the camera as of the last frame to `out`. Returns false (and leaves `out` alone) if `out` is null.
+//
+// # Safety
+// `map` must be a live map; `out` must be null or writable.
+bool lvl_map_camera(const struct LvlMap *map,
+                    struct LvlCamera *out);
+
+// Moves the camera at once, stopping any animation or momentum. Out-of-range values are clamped.
+//
+// # Safety
+// `map` must be a live map; `camera` must be null (ignored) or valid.
+void lvl_map_jump_to(const struct LvlMap *map, const struct LvlCamera *camera);
+
+// Zooms by `delta` levels around (`x`, `y`) in points, for a mouse wheel or trackpad. `animated` suits wheel notches
+// (quick notches add up); trackpads pass false with small deltas.
+//
+// # Safety
+// `map` must be a live map.
+void lvl_map_scroll_zoom(const struct LvlMap *map,
+                         double delta,
+                         double x,
+                         double y,
+                         bool animated);
+
+// Feeds a raw touch event to the map's gesture recogniser (hosts without platform recognisers). `pointers` lists
+// every pointer that's down, including one going up. `history_count` older samples (moves only) have their times in
+// `history_times_ns` and `count` positions each in `history_pointers`, oldest first. Times are `lvl_clock_now_ns`.
+//
+// # Safety
+// `map` must be a live map; `pointers` must hold `count` entries, `history_times_ns` `history_count` and
+// `history_pointers` `history_count · count` (each may be null when its count is 0).
+void lvl_map_touch(const struct LvlMap *map,
+                   enum LvlTouchKind kind,
+                   uint64_t time_ns,
+                   uint32_t action_pointer_id,
+                   const struct LvlPointer *pointers,
+                   size_t count,
+                   const uint64_t *history_times_ns,
+                   size_t history_count,
+                   const struct LvlPointer *history_pointers);
+
+// Feeds a platform gesture recogniser's callback to the map (iOS). `time_ns` is `lvl_clock_now_ns` at the callback.
+//
+// # Safety
+// `map` must be a live map; `gesture` must be null (ignored) or valid.
+void lvl_map_gesture(const struct LvlMap *map,
+                     const struct LvlGesture *gesture,
+                     uint64_t time_ns);
+
+// Now, in nanoseconds of the clock every Level timestamp uses (`CLOCK_UPTIME_RAW` on Apple platforms,
+// `CLOCK_MONOTONIC` on Android, the same clock as `MotionEvent` times).
+uint64_t lvl_clock_now_ns(void);
+
+// Renders the map offscreen once everything in view has loaded, or after `timeout_ms`, and writes the pixels to
+// `out`. **Blocks**; don't call it on the main thread of an app. Works without a surface once the map has a size
+// (`lvl_map_surface_resize`). Returns false on failure (the reason is logged) and leaves `out` alone.
+//
+// # Safety
+// `map` must be a live map; `out` must be writable.
+bool lvl_map_snapshot(const struct LvlMap *map,
+                      uint32_t timeout_ms,
+                      struct LvlImage *out);
+
+// Frees the pixels of an image from `lvl_map_snapshot` and clears it.
+//
+// # Safety
+// `image` must be null or an image filled by `lvl_map_snapshot`, freed once.
+void lvl_image_free(struct LvlImage *image);
 
 #ifdef __cplusplus
 }  // extern "C"

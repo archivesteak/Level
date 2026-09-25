@@ -1,0 +1,22 @@
+[package]
+name = "level-mvt"
+description = "Level's zero-copy Mapbox Vector Tile (MVT) decoder."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+flate2.workspace = true
+
+[[bench]]
+name = "decode"
+harness = false
+
+[lints]
+workspace = true

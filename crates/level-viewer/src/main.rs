@@ -1,27 +1,252 @@
 //! Level Viewer: a desktop window for developing the engine.
 //!
-//! Groundwork version: a window cleared by wgpu, with an egui panel on top.
+//! The map window is drawn by the engine: live OpenFreeMap tiles in Level Light, through the same runtime, tile
+//! loader and renderer the phones use. A second window, the inspector, shows what the engine reports and moves the
+//! camera.
+//!
+//! Input: drag to pan, the wheel or a trackpad to zoom (around the cursor), right-drag to rotate, `[` and `]` to
+//! rotate by 15°, Page Up and Page Down to tilt, `N` to face north. Touch screens pan, pinch and rotate as on a phone.
+//!
+//! `level-viewer [lng lat zoom]` starts somewhere else than Portland.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use level::fetch::HttpFetcher;
+use level::{
+    BackendChoice, Camera, DVec2, Engine, EngineConfig, Event, GesturePhase, LngLat, Map, MapStyle, PlatformGesture,
+    Pointer, SurfaceSource, TouchEvent, TouchKind,
+};
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
+
+/// The mouse's pointer id; touch ids are folded below it.
+const MOUSE_POINTER: u32 = u32::MAX;
+/// Zoom levels per wheel notch.
+const WHEEL_NOTCH_ZOOM: f64 = 0.5;
+/// Logical px of trackpad scrolling per zoom level.
+const TRACKPAD_PX_PER_ZOOM: f64 = 200.0;
+/// Degrees of rotation per logical px of right-drag.
+const RIGHT_DRAG_DEG_PER_PX: f64 = 0.5;
+/// How often the inspector checks for a moved camera.
+const INSPECTOR_REFRESH: Duration = Duration::from_millis(100);
+
+const PLACES: [(&str, f64, f64, f64); 5] = [
+    ("Portland", -122.68, 45.52, 13.0),
+    ("Paris", 2.3470, 48.8589, 13.0),
+    ("Tokyo", 139.7671, 35.6812, 12.0),
+    ("New York", -73.9855, 40.7580, 13.0),
+    ("World", 0.0, 20.0, 1.0),
+];
+
+/// Pointers down on the map (mouse and touch), fed to the engine as Android-style touch events.
+#[derive(Default)]
+struct Pointers {
+    down: BTreeMap<u32, Pointer>,
+}
+
+impl Pointers {
+    fn down(&mut self, map: &Map, id: u32, at: DVec2) {
+        let kind = if self.down.is_empty() { TouchKind::Down } else { TouchKind::PointerDown };
+        self.down.insert(id, Pointer::new(id, at.x, at.y));
+        self.send(map, kind, id);
+    }
+
+    fn moved(&mut self, map: &Map, id: u32, at: DVec2) {
+        if let Some(pointer) = self.down.get_mut(&id) {
+            *pointer = Pointer::new(id, at.x, at.y);
+            self.send(map, TouchKind::Move, id);
+        }
+    }
+
+    /// A pointer lifted (or, with `cancel`, the whole gesture was taken away). The lifted pointer is still in the
+    /// event, as on Android.
+    fn up(&mut self, map: &Map, id: u32, at: DVec2, cancel: bool) {
+        let Some(pointer) = self.down.get_mut(&id) else { return };
+        *pointer = Pointer::new(id, at.x, at.y);
+        let kind = if cancel {
+            TouchKind::Cancel
+        } else if self.down.len() == 1 {
+            TouchKind::Up
+        } else {
+            TouchKind::PointerUp
+        };
+        self.send(map, kind, id);
+        if cancel {
+            self.down.clear();
+        } else {
+            self.down.remove(&id);
+        }
+    }
+
+    fn send(&self, map: &Map, kind: TouchKind, id: u32) {
+        let pointers: Vec<Pointer> = self.down.values().copied().collect();
+        map.touch(&TouchEvent::new(kind, level::clock::now_ns(), id, &pointers));
+    }
+}
+
+/// The map window: its surface belongs to the engine.
+struct MapView {
+    // Declared before the window: dropping the map releases the surface first.
+    map: Map,
+    window: Arc<Window>,
+    pointers: Pointers,
+    /// The cursor in logical px.
+    cursor: DVec2,
+    /// A right-drag rotation: where it started, horizontally.
+    rotating_from: Option<f64>,
+}
+
+impl MapView {
+    fn new(event_loop: &ActiveEventLoop, engine: &Engine, camera: Camera) -> Self {
+        let attributes = Window::default_attributes()
+            .with_title(format!("Level {}", level::VERSION))
+            .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 760.0));
+        let window = Arc::new(event_loop.create_window(attributes).expect("create the map window"));
+        let map = engine.create_map(camera);
+        map.set_style(MapStyle::light());
+        let size = window.inner_size();
+        let source = SurfaceSource::window(window.clone()).expect("the map window's handles");
+        map.attach_surface(source, size.width, size.height, window.scale_factor() as f32);
+        Self { map, window, pointers: Pointers::default(), cursor: DVec2::ZERO, rotating_from: None }
+    }
+
+    fn logical(&self, position: winit::dpi::PhysicalPosition<f64>) -> DVec2 {
+        let scale = self.window.scale_factor();
+        DVec2::new(position.x / scale, position.y / scale)
+    }
+
+    fn center(&self) -> DVec2 {
+        let size = self.window.inner_size();
+        DVec2::new(f64::from(size.width), f64::from(size.height)) / (2.0 * self.window.scale_factor())
+    }
+
+    fn handle(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::Resized(size) => {
+                self.map.resize(size.width, size.height, self.window.scale_factor() as f32);
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let size = self.window.inner_size();
+                self.map.resize(size.width, size.height, *scale_factor as f32);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = self.logical(*position);
+                self.pointers.moved(&self.map, MOUSE_POINTER, self.cursor);
+                if let Some(from) = self.rotating_from {
+                    self.rotate(GesturePhase::Changed, from);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.pointers.up(&self.map, MOUSE_POINTER, self.cursor, false);
+                if let Some(from) = self.rotating_from.take() {
+                    self.rotate(GesturePhase::Ended, from);
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
+                ElementState::Pressed => self.pointers.down(&self.map, MOUSE_POINTER, self.cursor),
+                ElementState::Released => self.pointers.up(&self.map, MOUSE_POINTER, self.cursor, false),
+            },
+            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => match state {
+                ElementState::Pressed => {
+                    self.rotating_from = Some(self.cursor.x);
+                    self.rotate(GesturePhase::Began, self.cursor.x);
+                }
+                ElementState::Released => {
+                    if let Some(from) = self.rotating_from.take() {
+                        self.rotate(GesturePhase::Ended, from);
+                    }
+                }
+            },
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (levels, animated) = match *delta {
+                    MouseScrollDelta::LineDelta(_, lines) => (f64::from(lines) * WHEEL_NOTCH_ZOOM, true),
+                    MouseScrollDelta::PixelDelta(px) => {
+                        (px.y / self.window.scale_factor() / TRACKPAD_PX_PER_ZOOM, false)
+                    }
+                };
+                self.map.scroll_zoom(levels, self.cursor.x, self.cursor.y, animated);
+            }
+            WindowEvent::Touch(touch) => {
+                // winit touch ids are u64; fold them below the mouse's id.
+                let id = (touch.id % u64::from(MOUSE_POINTER)) as u32;
+                let at = self.logical(touch.location);
+                match touch.phase {
+                    TouchPhase::Started => self.pointers.down(&self.map, id, at),
+                    TouchPhase::Moved => self.pointers.moved(&self.map, id, at),
+                    TouchPhase::Ended => self.pointers.up(&self.map, id, at, false),
+                    TouchPhase::Cancelled => self.pointers.up(&self.map, id, at, true),
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, ..
+            } => {
+                self.key(logical_key);
+            }
+            _ => {}
+        }
+    }
+
+    /// Right-drag rotation, as a platform rotation gesture around the centre.
+    fn rotate(&self, phase: GesturePhase, from: f64) {
+        let rotation = ((self.cursor.x - from) * RIGHT_DRAG_DEG_PER_PX).to_radians();
+        let gesture = PlatformGesture::Rotate { phase, location: self.center(), rotation, velocity: 0.0 };
+        self.map.platform_gesture(gesture, level::clock::now_ns());
+    }
+
+    fn key(&self, key: &Key) {
+        let camera = self.map.camera();
+        let camera = match key {
+            Key::Character(c) if c.as_str() == "[" => camera.with_bearing(camera.bearing - 15.0),
+            Key::Character(c) if c.as_str() == "]" => camera.with_bearing(camera.bearing + 15.0),
+            Key::Character(c) if c.eq_ignore_ascii_case("n") => camera.with_bearing(0.0).with_pitch(0.0),
+            Key::Named(NamedKey::PageUp) => camera.with_pitch(camera.pitch + 10.0),
+            Key::Named(NamedKey::PageDown) => camera.with_pitch(camera.pitch - 10.0),
+            _ => return,
+        };
+        self.map.jump_to(camera);
+    }
+}
+
+/// What the engine has reported.
+struct Status {
+    started: Instant,
+    gpu: Option<String>,
+    failure: Option<String>,
+    first_frame: Option<Duration>,
+}
+
+/// The inspector window: egui on its own wgpu device.
+struct Inspector {
+    window: Arc<Window>,
+    gpu: Gpu,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    shown: Option<Camera>,
+}
 
 struct Gpu {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    adapter_info: wgpu::AdapterInfo,
 }
 
 impl Gpu {
     fn new(window: Arc<Window>) -> Self {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL;
+        let instance = wgpu::Instance::new(descriptor);
         let surface = instance.create_surface(window.clone()).expect("create surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            // The engine's GPU. (Low power picks the iGPU, and Intel's Vulkan driver crashes creating it on hybrid
+            // laptops.)
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: Some(&surface),
@@ -29,16 +254,15 @@ impl Gpu {
         }))
         .expect("no GPU adapter");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("level-viewer"),
+            label: Some("level-viewer inspector"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
         .expect("request device");
         let caps = surface.get_capabilities(&adapter);
-        // Blend in gamma space like the engine does: prefer a non-sRGB swapchain format.
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
@@ -53,7 +277,7 @@ impl Gpu {
             view_formats: vec![],
         };
         surface.configure(&device, &config);
-        Self { surface, device, queue, config, adapter_info: adapter.get_info() }
+        Self { surface, device, queue, config }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -63,21 +287,12 @@ impl Gpu {
     }
 }
 
-struct Viewer {
-    window: Arc<Window>,
-    gpu: Gpu,
-    egui_ctx: egui::Context,
-    egui_state: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
-    clear: [f32; 3],
-}
-
-impl Viewer {
+impl Inspector {
     fn new(event_loop: &ActiveEventLoop) -> Self {
         let attributes = Window::default_attributes()
-            .with_title(format!("Level Viewer {}", level::VERSION))
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0));
-        let window = Arc::new(event_loop.create_window(attributes).expect("create window"));
+            .with_title("Level Inspector")
+            .with_inner_size(winit::dpi::LogicalSize::new(300.0, 460.0));
+        let window = Arc::new(event_loop.create_window(attributes).expect("create the inspector window"));
         let gpu = Gpu::new(window.clone());
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -89,10 +304,10 @@ impl Viewer {
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, gpu.config.format, Default::default());
-        Self { window, gpu, egui_ctx, egui_state, egui_renderer, clear: [0.953, 0.953, 0.953] }
+        Self { window, gpu, egui_ctx, egui_state, egui_renderer, shown: None }
     }
 
-    fn redraw(&mut self) {
+    fn redraw(&mut self, status: &Status, map: &Map) {
         let frame = match self.gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -103,20 +318,39 @@ impl Viewer {
             _ => return,
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let camera = map.camera();
+        self.shown = Some(camera);
 
         let input = self.egui_state.take_egui_input(&self.window);
-        let info = &self.gpu.adapter_info;
-        let clear = &mut self.clear;
         let mut output = self.egui_ctx.run_ui(input, |root| {
-            egui::Panel::left("inspector").default_size(260.0).show(root, |ui| {
-                ui.heading("Level");
-                ui.label(format!("Version {}", level::VERSION));
-                ui.label(format!("GPU: {} ({:?})", info.name, info.backend));
+            egui::CentralPanel::default().show(root, |ui| {
+                ui.heading(format!("Level {}", level::VERSION));
+                match (&status.failure, &status.gpu) {
+                    (Some(failure), _) => ui.colored_label(egui::Color32::RED, failure),
+                    (None, Some(gpu)) => ui.label(gpu),
+                    (None, None) => ui.label("Starting the GPU…"),
+                };
+                match status.first_frame {
+                    Some(t) => ui.label(format!("First complete frame after {} ms", t.as_millis())),
+                    None => ui.label("Loading…"),
+                };
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Background");
-                    ui.color_edit_button_rgb(clear);
+                ui.monospace(format!("lng     {:>11.5}", camera.center.lng));
+                ui.monospace(format!("lat     {:>11.5}", camera.center.lat));
+                ui.monospace(format!("zoom    {:>11.3}", camera.zoom));
+                ui.monospace(format!("bearing {:>11.1}", camera.bearing));
+                ui.monospace(format!("pitch   {:>11.1}", camera.pitch));
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    for (name, lng, lat, zoom) in PLACES {
+                        if ui.button(name).clicked() {
+                            map.jump_to(Camera::new(LngLat::new(lng, lat), zoom));
+                        }
+                    }
                 });
+                ui.separator();
+                ui.label("Drag: pan · wheel: zoom · right-drag: rotate");
+                ui.label("[ ]: rotate 15° · PgUp/PgDn: tilt · N: north");
             });
         });
         self.egui_state.handle_platform_output(&self.window, output.platform_output);
@@ -137,15 +371,14 @@ impl Viewer {
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let extra = self.egui_renderer.update_buffers(&self.gpu.device, &self.gpu.queue, &mut encoder, &jobs, &screen);
         {
-            let [r, g, b] = self.clear;
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("viewer"),
+                label: Some("inspector"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1.0 }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -165,36 +398,132 @@ impl Viewer {
     }
 }
 
-#[derive(Default)]
+/// Engine events are waiting.
+#[derive(Debug)]
+struct EngineWake;
+
 struct App {
-    viewer: Option<Viewer>,
+    proxy: EventLoopProxy<EngineWake>,
+    start: Camera,
+    // Declared before the engine: maps are dropped first.
+    map: Option<MapView>,
+    inspector: Option<Inspector>,
+    engine: Option<Engine>,
+    status: Status,
 }
 
-impl ApplicationHandler for App {
+impl App {
+    fn engine(&mut self) -> &Engine {
+        self.engine.get_or_insert_with(|| {
+            let mut config = EngineConfig::new(Arc::new(HttpFetcher::new(8)));
+            config.cache_dir = Some(cache_dir());
+            // Vulkan, like Android, so the viewer shows what the phone path draws (Metal on macOS).
+            config.gpu.backend =
+                if cfg!(target_vendor = "apple") { BackendChoice::Metal } else { BackendChoice::Vulkan };
+            let proxy = self.proxy.clone();
+            config.waker = Some(Arc::new(move || {
+                let _ = proxy.send_event(EngineWake);
+            }));
+            Engine::new(config)
+        })
+    }
+}
+
+impl ApplicationHandler<EngineWake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.viewer.is_none() {
-            self.viewer = Some(Viewer::new(event_loop));
+        if self.map.is_none() {
+            self.inspector = Some(Inspector::new(event_loop));
+            let start = self.start;
+            let map = MapView::new(event_loop, self.engine(), start);
+            self.map = Some(map);
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(viewer) = self.viewer.as_mut() else { return };
-        let response = viewer.egui_state.on_window_event(&viewer.window, &event);
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _wake: EngineWake) {
+        let Some(engine) = &self.engine else { return };
+        for event in engine.poll_events() {
+            log::info!("{event:?}");
+            match event {
+                Event::GpuReady { backend, adapter } => self.status.gpu = Some(format!("{adapter} ({backend})")),
+                Event::Failed { message } => self.status.failure = Some(message),
+                Event::FirstFrame(_) => {
+                    let t = self.status.started.elapsed();
+                    log::info!("first complete frame after {} ms", t.as_millis());
+                    self.status.first_frame.get_or_insert(t);
+                }
+            }
+        }
+        if let Some(inspector) = &self.inspector {
+            inspector.window.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::CloseRequested) {
+            event_loop.exit();
+            return;
+        }
+        if let Some(map) = self.map.as_mut().filter(|m| m.window.id() == id) {
+            map.handle(&event);
+            return;
+        }
+        let (Some(inspector), Some(map)) = (self.inspector.as_mut(), self.map.as_ref()) else { return };
+        let response = inspector.egui_state.on_window_event(&inspector.window, &event);
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => viewer.gpu.resize(size.width, size.height),
-            WindowEvent::RedrawRequested => viewer.redraw(),
+            WindowEvent::Resized(size) => inspector.gpu.resize(size.width, size.height),
+            WindowEvent::RedrawRequested => inspector.redraw(&self.status, &map.map),
             _ => {}
         }
         if response.repaint {
-            viewer.window.request_redraw();
+            inspector.window.request_redraw();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let (Some(inspector), Some(map)) = (&self.inspector, &self.map)
+            && inspector.shown != Some(map.map.camera())
+        {
+            inspector.window.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + INSPECTOR_REFRESH));
+    }
+}
+
+/// The per-user cache folder for the viewer's tiles.
+fn cache_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("Level").join("viewer-cache")
+}
+
+/// `[lng lat zoom]` from the command line, or Portland.
+fn start_camera() -> Camera {
+    let args: Vec<f64> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
+    match args[..] {
+        [lng, lat, zoom] => Camera::new(LngLat::new(lng, lat), zoom),
+        _ => {
+            let (_, lng, lat, zoom) = PLACES[0];
+            Camera::new(LngLat::new(lng, lat), zoom)
         }
     }
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
-        .init();
-    let event_loop = EventLoop::new().expect("event loop");
-    event_loop.run_app(&mut App::default()).expect("run");
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
+    )
+    .init();
+    let event_loop = EventLoop::<EngineWake>::with_user_event().build().expect("event loop");
+    let mut app = App {
+        proxy: event_loop.create_proxy(),
+        start: start_camera(),
+        map: None,
+        inspector: None,
+        engine: None,
+        status: Status { started: Instant::now(), gpu: None, failure: None, first_frame: None },
+    };
+    event_loop.run_app(&mut app).expect("run");
 }

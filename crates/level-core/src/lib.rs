@@ -1,3 +1,6 @@
-//! Level's pure logic: geo and camera maths, tile decoding, geometry, text layout, label placement and gestures.
+//! Level's pure logic glue: style-driven tile buckets, GeoJSON tiling and clustering, label placement and feature
+//! queries.
 //!
 //! Nothing here touches the GPU, the network, the file system or threads, so all of it is testable on any machine.
+
+pub mod bucket;

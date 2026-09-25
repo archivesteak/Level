@@ -1,0 +1,68 @@
+import Foundation
+import LevelCore
+import os
+import UIKit
+
+/// The process-wide map engine: the GPU, worker threads and tile cache every map shares.
+///
+/// It starts on first use (`LevelEngine.shared`); touch it early (for example in `App.init`) so the GPU is warm by the
+/// time a map appears. It pauses GPU work while the app is in the background, as iOS requires.
+@MainActor
+public final class LevelEngine {
+    public static let shared = LevelEngine()
+
+    /// The graphics API in use once the GPU is ready ("Metal"), for diagnostics.
+    public private(set) var backend: String?
+
+    let handle: OpaquePointer
+    private let host: EngineHost
+    private let logger = Logger(subsystem: "com.monogon.level", category: "engine")
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let host = EngineHost()
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("level", isDirectory: true)
+        var config = LvlEngineConfig(
+            cache_dir: nil,
+            cache_max_bytes: 250 * 1024 * 1024,
+            backend: LVL_BACKEND_METAL,
+            host: host.callbacks()
+        )
+        let engine = cacheDir.path.withCString { path in
+            config.cache_dir = path
+            return lvl_engine_new(&config)
+        }
+        guard let engine else { fatalError("lvl_engine_new failed") }
+        handle = engine
+        self.host = host
+        host.connect(engine: engine) { [weak self] in self?.drainEvents() }
+
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { _ in host.pause() })
+        observers.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { _ in host.resume() })
+    }
+
+    private func drainEvents() {
+        while let event = lvl_engine_poll_event(handle) {
+            let text = String(cString: event)
+            lvl_string_free(event)
+            let parts = text.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            switch parts.first {
+            case "gpu_ready":
+                backend = parts.count > 1 ? parts[1] : nil
+                logger.info("GPU ready: \(parts.dropFirst().joined(separator: " on "), privacy: .public)")
+            case "failed":
+                logger.error("Level failed: \(parts.dropFirst().joined(separator: " "), privacy: .public)")
+            case "first_frame":
+                logger.info("First complete frame of map \(parts.count > 1 ? parts[1] : "?", privacy: .public)")
+            default:
+                logger.debug("\(text, privacy: .public)")
+            }
+        }
+    }
+}

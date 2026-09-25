@@ -23,7 +23,10 @@ module LevelCore {
     link "level"
     link framework "Metal"
     link framework "QuartzCore"
+    link framework "CoreGraphics"
+    link framework "CoreFoundation"
     link framework "Foundation"
+    link framework "UIKit"
     export *
 }
 MAP

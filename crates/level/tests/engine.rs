@@ -1,0 +1,270 @@
+//! The engine end to end, headless on the software adapter (WARP): real OpenMapTiles fixtures (downtown Portland) go
+//! through the fetcher, loader, workers, tile set and renderer, come back with `Map::snapshot`, and input goes through
+//! the same calls hosts make. Each test saves what it drew under Cargo's test temp folder.
+
+use std::f64::consts::FRAC_PI_2;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use level::{
+    Camera, Engine, EngineConfig, FetchCompletion, FetchRequest, FetchResult, Fetcher, GesturePhase, GpuOptions, Image,
+    LayerKind, LayerSpec, LngLat, Map, MapStyle, PlatformGesture, Pointer, RequestId, SourceSpec, TileSource,
+    TouchEvent, TouchKind,
+};
+use parking_lot::Mutex;
+
+/// Physical px, at a pixel ratio of 1.
+const SIZE: u32 = 256;
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+const BACKGROUND: [u8; 3] = [255, 255, 255];
+const WATER: [u8; 3] = [0, 0, 255];
+const PARK: [u8; 3] = [0, 255, 0];
+const BUILDING: [u8; 3] = [255, 0, 0];
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/openmaptiles")
+}
+
+/// Serves `fixture://z/x/y` from the fixture folder, gzipped as a server would send it; missing tiles are 404s.
+struct Fixtures;
+
+impl Fetcher for Fixtures {
+    fn fetch(&self, request: FetchRequest, completion: FetchCompletion) {
+        // Answer on another thread, as a real fetcher would.
+        std::thread::spawn(move || {
+            let result = match request.url.strip_prefix("fixture://") {
+                Some(path) => match std::fs::read(fixtures_dir().join(format!("{path}.pbf.gz"))) {
+                    Ok(bytes) => FetchResult::Ok(bytes),
+                    Err(_) => FetchResult::NoContent,
+                },
+                None => FetchResult::Failed(format!("not a fixture URL: {}", request.url)),
+            };
+            completion.complete(result);
+        });
+    }
+
+    fn cancel(&self, _id: RequestId) {}
+}
+
+/// Never answers (a network that hangs).
+#[derive(Default)]
+struct Silent(Mutex<Vec<FetchCompletion>>);
+
+impl Fetcher for Silent {
+    fn fetch(&self, _request: FetchRequest, completion: FetchCompletion) {
+        self.0.lock().push(completion);
+    }
+
+    fn cancel(&self, _id: RequestId) {}
+}
+
+fn rgba([r, g, b]: [u8; 3]) -> [f32; 4] {
+    [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0]
+}
+
+/// Water, parks and buildings in pure colours, so every pixel says what it shows.
+fn style() -> MapStyle {
+    let fill = |id: &str, color: [u8; 3]| LayerSpec {
+        id: id.into(),
+        min_zoom: 0.0,
+        max_zoom: 24.0,
+        kind: LayerKind::Fill { source: "fixtures".into(), source_layer: id.into(), color: rgba(color), filter: None },
+    };
+    MapStyle {
+        background: rgba(BACKGROUND),
+        sources: vec![SourceSpec {
+            id: "fixtures".into(),
+            tiles: TileSource::Template { url: "fixture://{z}/{x}/{y}".into(), min_zoom: 10, max_zoom: 14 },
+        }],
+        layers: vec![fill("water", WATER), fill("park", PARK), fill("building", BUILDING)],
+    }
+}
+
+/// The north-west corner of tile `z/x/y`.
+fn tile_corner(z: u8, x: u32, y: u32) -> LngLat {
+    let n = f64::from(1u32 << z);
+    let lng = f64::from(x) / n * 360.0 - 180.0;
+    let lat = (std::f64::consts::PI * (1.0 - 2.0 * f64::from(y) / n)).sinh().atan().to_degrees();
+    LngLat::new(lng, lat)
+}
+
+/// Where four fixture tiles meet, on the Willamette, zoomed so a z14 tile is ~724 px: the view needs all four.
+fn downtown() -> Camera {
+    Camera::new(tile_corner(14, 2609, 5860), 14.5)
+}
+
+fn engine(fetcher: Arc<dyn Fetcher>) -> Engine {
+    let mut config = EngineConfig::new(fetcher);
+    config.gpu = GpuOptions { force_software: true, ..GpuOptions::default() };
+    config.worker_threads = 2;
+    Engine::new(config)
+}
+
+fn headless_map(engine: &Engine, camera: Camera) -> Map {
+    let map = engine.create_map(camera);
+    map.resize(SIZE, SIZE, 1.0);
+    map.set_style(style());
+    map
+}
+
+fn snapshot(map: &Map, name: &str) -> Image {
+    let snapshot = map.snapshot(TIMEOUT).expect("snapshot");
+    save(name, &snapshot.image);
+    assert!(snapshot.complete, "{name}: tiles still missing after {TIMEOUT:?}");
+    snapshot.image
+}
+
+fn save(name: &str, image: &Image) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("level-engine");
+    std::fs::create_dir_all(&dir).expect("output folder");
+    let file = std::fs::File::create(dir.join(format!("{name}.png"))).expect("output file");
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().and_then(|mut w| w.write_image_data(&image.rgba)).expect("write PNG");
+}
+
+fn pixel(image: &Image, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * image.width + x) * 4) as usize;
+    [image.rgba[i], image.rgba[i + 1], image.rgba[i + 2]]
+}
+
+fn count(image: &Image, color: [u8; 3]) -> usize {
+    image.rgba.chunks_exact(4).filter(|p| p[..3] == color).count()
+}
+
+fn close(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
+    a.iter().zip(b).all(|(&a, b)| a.abs_diff(b) <= tolerance)
+}
+
+/// A touch drag from `from` to `to` (logical px) that stops before lifting, so nothing flings.
+fn drag(map: &Map, from: (f64, f64), to: (f64, f64)) {
+    let event = |kind, (x, y): (f64, f64)| {
+        map.touch(&TouchEvent::new(kind, level::clock::now_ns(), 0, &[Pointer::new(0, x, y)]));
+    };
+    event(TouchKind::Down, from);
+    for i in 1..=10 {
+        let f = f64::from(i) / 10.0;
+        event(TouchKind::Move, (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f));
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    // Longer than the velocity tracker's stop gap: the finger rested, so the release has no velocity.
+    std::thread::sleep(Duration::from_millis(120));
+    event(TouchKind::Up, to);
+}
+
+/// The share of pixels where `actual(x, y)` matches `expected(x, y)` within `tolerance`, over the pixels `expected`
+/// defines.
+fn agreement(actual: &Image, tolerance: u8, expected: impl Fn(u32, u32) -> Option<[u8; 3]>) -> f64 {
+    let (mut compared, mut matched) = (0u32, 0u32);
+    for y in 0..actual.height {
+        for x in 0..actual.width {
+            if let Some(want) = expected(x, y) {
+                compared += 1;
+                matched += u32::from(close(pixel(actual, x, y), want, tolerance));
+            }
+        }
+    }
+    assert!(compared > 1000, "too few pixels compared: {compared}");
+    f64::from(matched) / f64::from(compared)
+}
+
+#[test]
+fn draws_the_fixture_tiles() {
+    let engine = engine(Arc::new(Fixtures));
+    let map = headless_map(&engine, downtown());
+    let image = snapshot(&map, "downtown");
+    assert_eq!((image.width, image.height), (SIZE, SIZE));
+
+    let total = (SIZE * SIZE) as usize;
+    let [water, park, building, background] = [WATER, PARK, BUILDING, BACKGROUND].map(|c| count(&image, c));
+    // Old Town: city blocks, a park along the riverside, and the Willamette in the south-east corner.
+    assert!(water * 50 > total, "water: {water} of {total} px");
+    assert!(park * 10 > total, "park: {park} of {total} px");
+    assert!(building * 10 > total, "buildings: {building} of {total} px");
+    assert!(background * 10 > total, "streets and open ground: {background} of {total} px");
+    // South-east is river, north-west is streets and buildings, never water.
+    assert_eq!(pixel(&image, SIZE - 2, SIZE - 2), WATER);
+    assert_ne!(pixel(&image, 1, 1), WATER);
+    // Nearly every pixel is one of the style's colours; the rest are antialiased edges.
+    let pure = water + park + building + background;
+    assert!(pure * 100 > total * 90, "only {pure} of {total} px are style colours");
+
+    // Drawing is deterministic: the same view again gives the same pixels.
+    assert_eq!(snapshot(&map, "downtown-again").rgba, image.rgba);
+}
+
+#[test]
+fn touch_drags_move_the_map_with_the_finger() {
+    let engine = engine(Arc::new(Fixtures));
+    let map = headless_map(&engine, downtown());
+    let before = snapshot(&map, "pan-before");
+
+    drag(&map, (80.0, 90.0), (140.0, 130.0));
+    let after = snapshot(&map, "pan-after");
+    assert_ne!(map.camera().center, downtown().center);
+
+    // Everything moved 60 px right and 40 px down.
+    let share = agreement(&after, 2, |x, y| (x >= 60 && y >= 40).then(|| pixel(&before, x - 60, y - 40)));
+    assert!(share > 0.99, "only {:.2}% of pixels moved with the finger", share * 100.0);
+}
+
+#[test]
+fn rotation_and_wheel_zoom_turn_around_their_anchor() {
+    let engine = engine(Arc::new(Fixtures));
+    let map = headless_map(&engine, downtown());
+    let before = snapshot(&map, "turn-before");
+
+    // A quarter turn clockwise around the centre.
+    let center = level::DVec2::splat(f64::from(SIZE) / 2.0);
+    let rotate = |phase, rotation| {
+        let gesture = PlatformGesture::Rotate { phase, location: center, rotation, velocity: 0.0 };
+        map.platform_gesture(gesture, level::clock::now_ns());
+    };
+    rotate(GesturePhase::Began, 0.0);
+    rotate(GesturePhase::Changed, FRAC_PI_2);
+    rotate(GesturePhase::Ended, FRAC_PI_2);
+    let turned = snapshot(&map, "turn-rotated");
+    assert!((map.camera().bearing.abs() - 90.0).abs() < 1e-9, "bearing {}", map.camera().bearing);
+    // Clockwise on screen: what was at offset (dx, dy) from the centre is now at (-dy, dx).
+    let share = agreement(&turned, 3, |x, y| Some(pixel(&before, y, SIZE - 1 - x)));
+    assert!(share > 0.97, "only {:.2}% of pixels turned with the fingers", share * 100.0);
+
+    // One wheel level in, at the centre: the centre stays, everything else doubles its distance from it.
+    map.scroll_zoom(1.0, center.x, center.y, false);
+    let zoomed = snapshot(&map, "turn-zoomed");
+    let camera = map.camera();
+    assert!((camera.zoom - 15.5).abs() < 1e-9, "zoom {}", camera.zoom);
+    assert!((camera.center.lng - downtown().center.lng).abs() < 1e-9);
+    assert!((camera.center.lat - downtown().center.lat).abs() < 1e-9);
+    let c = f64::from(SIZE) / 2.0;
+    let share = agreement(&zoomed, 3, |x, y| {
+        // Where this pixel's centre was before, if the 3×3 pixels around it there are all one colour.
+        let old = |v: u32| (c + (f64::from(v) + 0.5 - c) / 2.0).floor() as u32;
+        let (ox, oy) = (old(x), old(y));
+        let want = pixel(&turned, ox, oy);
+        let uniform = (ox.saturating_sub(1)..=(ox + 1).min(SIZE - 1))
+            .all(|nx| (oy.saturating_sub(1)..=(oy + 1).min(SIZE - 1)).all(|ny| pixel(&turned, nx, ny) == want));
+        uniform.then_some(want)
+    });
+    assert!(share > 0.99, "only {:.2}% of pixels scaled around the cursor", share * 100.0);
+}
+
+#[test]
+fn snapshots_time_out_to_what_has_arrived() {
+    let engine = engine(Arc::new(Silent::default()));
+    let map = headless_map(&engine, downtown());
+    let snapshot = map.snapshot(Duration::from_millis(300)).expect("snapshot");
+    assert!(!snapshot.complete);
+    assert_eq!(count(&snapshot.image, BACKGROUND), (SIZE * SIZE) as usize, "nothing arrived: only the background");
+}
+
+#[test]
+fn snapshots_need_a_size() {
+    let engine = engine(Arc::new(Fixtures));
+    let map = engine.create_map(downtown());
+    let error = map.snapshot(TIMEOUT).expect_err("a map without a size can't be pictured");
+    assert!(error.contains("size"), "{error}");
+}

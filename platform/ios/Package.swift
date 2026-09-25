@@ -16,6 +16,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreLocation"),
                 .linkedFramework("Foundation"),
                 .linkedFramework("UIKit"),
             ]
