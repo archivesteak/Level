@@ -42,9 +42,10 @@ jobs:
         run: |
           brew install xcodegen
           xcodegen generate
+          # The XCFramework's simulator slice is arm64 (Apple silicon); a generic simulator build would also link x86_64.
           xcodebuild -project LevelDemo.xcodeproj -scheme LevelDemo -configuration Debug \
             -destination "generic/platform=iOS Simulator" -derivedDataPath build \
-            -skipPackagePluginValidation -quiet build CODE_SIGNING_ALLOWED=NO
+            -skipPackagePluginValidation -quiet build CODE_SIGNING_ALLOWED=NO ARCHS=arm64
       - name: Run the demo in the simulator
         run: ./scripts/ios-sim-smoke.sh platform/ios/Demo/build/Build/Products/Debug-iphonesimulator/LevelDemo.app
       - uses: actions/upload-artifact@v7
