@@ -74,7 +74,8 @@ fn index_count(b: &TileBuckets, kind: MeshKind) -> usize {
     }
 }
 
-/// Every index in range, whole triangles, and ranges sorted, non-empty and disjoint within each mesh.
+/// Every index in range, whole triangles, and ranges sorted, non-empty, and equal (shared) or disjoint within each
+/// mesh.
 fn assert_valid(b: &TileBuckets, what: &str) {
     let check = |indices: &[u32], vertices: usize, name: &str| {
         assert!(indices.len().is_multiple_of(3), "{what}: {name} has a partial triangle");
@@ -88,7 +89,8 @@ fn assert_valid(b: &TileBuckets, what: &str) {
     for kind in [MeshKind::Fill, MeshKind::FillPaint, MeshKind::Line, MeshKind::LinePaint] {
         let mut ranges: Vec<Range<u32>> =
             b.layers.iter().filter(|r| r.kind == kind).map(|r| r.indices.clone()).collect();
-        ranges.sort_by_key(|r| r.start);
+        ranges.sort_by_key(|r| (r.start, r.end));
+        ranges.dedup();
         for (i, r) in ranges.iter().enumerate() {
             assert!(!r.is_empty() && r.len().is_multiple_of(3), "{what}: {kind:?} range {r:?}");
             assert!(r.end as usize <= index_count(b, kind), "{what}: {kind:?} range past the end");
@@ -217,6 +219,70 @@ fn line_layers_draw_lines_and_polygon_outlines() {
     assert_valid(&rings, "building outlines");
     assert!(!rings.is_empty());
     assert!(rings.line.vertices.iter().all(|v| v.flags & level_geometry::LineVertex::FLAG_CAP == 0));
+}
+
+#[test]
+fn layers_drawing_the_same_triangles_share_them() {
+    let bytes = fixture(14, 2608, 5859);
+    let mut builder = Builder::new();
+    let roads = |index, filter: &str, join| {
+        let mut layer = line(index, "transportation");
+        layer.filter = Some(expr(filter, Type::Bool));
+        layer.kind =
+            LayerBuildKind::Line { style: LineStyle::new(join, LineCap::Round), paint: LineFeaturePaint::default() };
+        layer
+    };
+    let minor = "class == 'minor'";
+    let mut late_fill = roads(3, minor, LineJoin::Round);
+    late_fill.min_zoom = 16.0;
+    let mut outlined = fill(5, "building");
+    outlined.kind =
+        LayerBuildKind::Fill { paint: FillFeaturePaint::default(), outline: Some(LineFeaturePaint::default()) };
+    let mut colored = fill(6, "building");
+    colored.kind = LayerBuildKind::Fill {
+        paint: FillFeaturePaint {
+            color: Some(property("render_height > 10 ? #ff0000 : #00ff00", Type::Color, Color::BLACK)),
+            opacity: None,
+        },
+        outline: Some(LineFeaturePaint::default()),
+    };
+    let spec = spec(vec![
+        roads(0, minor, LineJoin::Round),              // a casing
+        roads(1, "class == 'minor'", LineJoin::Round), // its fill: the same filter, compiled separately
+        roads(2, minor, LineJoin::Miter),              // other joins: other triangles
+        late_fill,                                     // not shown at z14–15: builds nothing
+        roads(4, "class == 'primary'", LineJoin::Round),
+        outlined,
+        colored,
+    ]);
+    let b = builder.build(&spec, &bytes, 14.0).unwrap();
+    assert_valid(&b, "shared");
+    let range = |layer, part| b.layers.iter().find(|r| r.layer == layer && r.part == part).map(|r| r.indices.clone());
+    let casing = range(0, Part::Line).expect("minor roads here");
+    assert_eq!(range(1, Part::Line), Some(casing.clone()), "the fill reuses the casing's triangles");
+    let mitred = range(2, Part::Line).expect("mitred");
+    assert!(mitred.start >= casing.end || mitred.end <= casing.start);
+    assert_eq!(range(3, Part::Line), None);
+    assert_ne!(range(4, Part::Line), Some(casing.clone()));
+    // Fill parts share by filter too, and so do outlines; per-feature paint builds its own vertices.
+    assert_eq!(range(6, Part::Outline), range(5, Part::Outline));
+    assert!(range(5, Part::Fill).is_some());
+    assert_eq!(
+        b.layers.iter().find(|r| r.layer == 6 && r.part == Part::Fill).map(|r| r.kind),
+        Some(MeshKind::FillPaint)
+    );
+
+    // Shared triangles are exactly what building the layer alone gives.
+    let alone = builder.build(&spec_of(roads(1, minor, LineJoin::Round)), &bytes, 14.0).unwrap();
+    let alone_range = alone.layers[0].indices.clone();
+    let triangles = |b: &TileBuckets, r: Range<u32>| -> Vec<[i16; 2]> {
+        b.line.indices[r.start as usize..r.end as usize].iter().map(|&i| b.line.vertices[i as usize].pos).collect()
+    };
+    assert_eq!(triangles(&b, casing), triangles(&alone, alone_range));
+}
+
+fn spec_of(layer: LayerBuild) -> BuildSpec {
+    spec(vec![layer])
 }
 
 #[test]

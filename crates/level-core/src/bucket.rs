@@ -8,7 +8,8 @@
 //! that depends only on zoom is a per-frame uniform and isn't built at all.
 //!
 //! Output is one buffer pair per vertex format ([`MeshKind`]); each style layer gets index ranges into the formats it
-//! uses ([`LayerRange`]).
+//! uses ([`LayerRange`]). Layers of a source layer whose parts with per-frame paint would come out the same (same
+//! filter, same geometry, same joins and caps; road casings and fills, typically) share one range.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -167,6 +168,18 @@ impl LayerBuild {
         })
     }
 
+    /// What the triangles of the layer's parts with per-frame paint depend on: [the fill, the line or outline].
+    fn part_keys(&self) -> [Option<PartKey>; 2] {
+        let key = |part, style| PartKey { part, filter: self.filter.clone(), style };
+        match &self.kind {
+            LayerBuildKind::Fill { paint, outline } => [
+                paint.is_empty().then(|| key(Part::Fill, None)),
+                outline.as_ref().filter(|o| o.is_empty()).map(|_| key(Part::Outline, Some(LineStyle::default()))),
+            ],
+            LayerBuildKind::Line { style, paint } => [None, paint.is_empty().then(|| key(Part::Line, Some(*style)))],
+        }
+    }
+
     /// Whether the layer is shown anywhere in `[zoom, zoom + 1)`.
     fn shown_near(&self, zoom: f64) -> bool {
         self.min_zoom < zoom + 1.0 && self.max_zoom > zoom
@@ -236,6 +249,17 @@ impl LayerBuild {
     }
 }
 
+/// What the triangles of a layer part with per-frame paint depend on, besides the source layer: which geometry it
+/// takes (the part), which features (the filter), and how lines are stroked. Paint doesn't matter: widths, colours
+/// and zoom ranges are applied when drawing. Two layers of a source layer with equal keys draw the same triangles, so
+/// a tile builds them once (as MapLibre groups layers by layout).
+#[derive(Clone, Debug, PartialEq)]
+struct PartKey {
+    part: Part,
+    filter: Option<Expression>,
+    style: Option<LineStyle>,
+}
+
 /// What to build for the tiles of one source.
 #[derive(Clone, Debug, Default)]
 pub struct BuildSpec {
@@ -300,7 +324,8 @@ pub enum Part {
     Line,
 }
 
-/// One part of one style layer in a tile's buffers.
+/// One part of one style layer in a tile's buffers. Layers that draw the same triangles share a range (see the
+/// module docs): ranges in a mesh are either equal or disjoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerRange {
     /// The style layer's index.
@@ -567,14 +592,29 @@ impl Builder {
             };
             let keys = key_indices(&mvt, group);
             let scale = f64::from(EXTENT) / f64::from(mvt.extent());
+            // Parts built so far, for layers that draw the same triangles (road casings and fills, typically).
+            let mut built: Vec<(PartKey, Option<Range<u32>>)> = Vec::new();
             for layer in group {
-                self.build_layer(layer, &mvt, &keys, scale, zoom, &spec.palette, &mut out);
+                let shapes = layer.part_keys();
+                let reuse = shapes.each_ref().map(|shape| {
+                    let shape = shape.as_ref()?;
+                    built.iter().find(|(key, _)| key == shape).map(|(_, range)| range.clone())
+                });
+                self.build_layer(layer, &mvt, &keys, scale, zoom, &spec.palette, &reuse, &mut out);
+                for (shape, reused) in shapes.into_iter().zip(&reuse) {
+                    if let (Some(shape), None) = (shape, reused) {
+                        let range = out.layers.iter().rev().find(|r| r.layer == layer.layer && r.part == shape.part);
+                        built.push((shape, range.map(|r| r.indices.clone())));
+                    }
+                }
             }
         }
         out.layers.sort_by_key(|range| (range.layer, range.part));
         Ok(out)
     }
 
+    /// Builds one layer into `out`. `reuse`, for the fill part and the line (or outline) part: the range of an
+    /// identical part built before (`None` inside when it came out empty), drawn again instead of rebuilt.
     #[allow(clippy::too_many_arguments)]
     fn build_layer(
         &mut self,
@@ -584,6 +624,7 @@ impl Builder {
         scale: f64,
         zoom: f64,
         palette: &Palette,
+        reuse: &[Option<Option<Range<u32>>>; 2],
         out: &mut TileBuckets,
     ) {
         // What this layer writes, and where each part starts.
@@ -609,10 +650,15 @@ impl Builder {
             LayerBuildKind::Fill { .. } => LineStyle::default(),
             LayerBuildKind::Line { style, .. } => *style,
         };
+        let [reuse_fill, reuse_line] = reuse;
+        let (all_fill, all_line) = (fill_kind, line_kind);
+        let fill_kind = fill_kind.filter(|_| reuse_fill.is_none());
+        let line_kind = line_kind.filter(|_| reuse_line.is_none());
         let fill_start = fill_kind.map(|k| out.index_len(k));
         let line_start = line_kind.map(|k| out.index_len(k));
 
-        for feature in mvt.features() {
+        let features = if fill_kind.is_some() || line_kind.is_some() { Some(mvt.features()) } else { None };
+        for feature in features.into_iter().flatten() {
             let Ok(feature) = feature else {
                 out.skipped_features += 1;
                 continue;
@@ -662,20 +708,23 @@ impl Builder {
             }
         }
 
-        let mut push = |part, kind: Option<MeshKind>, start: Option<u32>| {
-            if let (Some(kind), Some(start)) = (kind, start) {
-                let end = out.index_len(kind);
-                if end > start {
-                    out.layers.push(LayerRange { layer: layer.layer, part, kind, indices: start..end });
-                }
+        let mut push = |part, kind: Option<MeshKind>, start: Option<u32>, reused: &Option<Option<Range<u32>>>| {
+            let Some(kind) = kind else { return };
+            let indices = match (reused, start) {
+                (Some(range), _) => range.clone(),
+                (None, Some(start)) => Some(start..out.index_len(kind)),
+                (None, None) => None,
+            };
+            if let Some(indices) = indices.filter(|r| !r.is_empty()) {
+                out.layers.push(LayerRange { layer: layer.layer, part, kind, indices });
             }
         };
         match layer.kind {
             LayerBuildKind::Fill { .. } => {
-                push(Part::Fill, fill_kind, fill_start);
-                push(Part::Outline, line_kind, line_start);
+                push(Part::Fill, all_fill, fill_start, reuse_fill);
+                push(Part::Outline, all_line, line_start, reuse_line);
             }
-            LayerBuildKind::Line { .. } => push(Part::Line, line_kind, line_start),
+            LayerBuildKind::Line { .. } => push(Part::Line, all_line, line_start, reuse_line),
         }
     }
 

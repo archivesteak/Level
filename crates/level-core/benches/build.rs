@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use level_core::bucket::{BuildSpec, Builder};
+use level_core::bucket::{BuildSpec, Builder, LayerBuildKind};
 use level_style::Style;
 
 fn fixtures() -> PathBuf {
@@ -75,6 +75,14 @@ fn build(c: &mut Criterion) {
     c.bench_function("level light dark: densest z14 tile", |b| {
         b.iter(|| black_box(builder.build(&dark, black_box(&densest), 14.0).unwrap()));
     });
+    // Where the time goes: the fill layers (with their outlines) and the line layers on their own.
+    for (name, fills) in [("fill layers", true), ("line layers", false)] {
+        let mut part = spec.clone();
+        part.layers.retain(|layer| matches!(layer.kind, LayerBuildKind::Fill { .. }) == fills);
+        c.bench_function(&format!("level light: densest z14 tile, {name} only"), |b| {
+            b.iter(|| black_box(builder.build(&part, black_box(&densest), 14.0).unwrap()));
+        });
+    }
 }
 
 criterion_group! {
