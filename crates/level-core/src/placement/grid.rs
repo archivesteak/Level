@@ -13,9 +13,11 @@
 //!
 //! The cell size, [`DEFAULT_CELL_SIZE`] (24 px, about 1.5 label heights), was picked by measurement: full passes over
 //! the 4,500 downtown candidates of `benches/placement.rs`, the fastest of 1,500 per size with the sizes interleaved
-//! (the machine was loaded, so single runs were too noisy to compare). Against 32 px cells, 24 px ones were 0–5 %
-//! faster and 16 px ones 2–6 % (with 2.25 times as many cells, and copies of each shape, for no clear gain), while
-//! 48 px cells were 6–8 % slower, 64 px 14 % and 96 px a third: bigger cells hold more shapes a query must reject.
+//! (the machine was loaded, so single runs were too noisy to compare). 16, 24 and 32 px cells came out within 2 % of
+//! each other, while 48 px cells were 2 % slower than 24 px ones, 64 px 3 % and 96 px 9–10 %: bigger cells hold more
+//! shapes a query must reject. 24 px sits in the flat part with 2.25 times fewer cells (and fewer copies of each shape)
+//! than 16 px. Before placement rechecked a hidden label's last blocker first, when every hidden label cost queries, the
+//! spread was wider: against 32 px, 48 px cells were 6–8 % slower, 64 px 14 % and 96 px a third.
 //!
 //! Shapes collide when their **interiors** intersect: touching edges don't collide, and shapes without area (a box
 //! with no width or height, a circle with no radius) or with a non-finite coordinate collide with nothing and are
@@ -156,18 +158,58 @@ fn discs_overlap(a: &Disc, b: &Disc) -> bool {
 /// Marks an [`Entry`] that is a box, not a circle.
 const NOT_A_CIRCLE: u32 = u32::MAX;
 
-/// A stored shape in a cell: its bounding box, and for a circle, where its centre and radius are.
+/// The owner of shapes inserted through the public API.
+pub(super) const NO_OWNER: u32 = u32::MAX;
+
+/// A stored shape in a cell: its bounding box, for a circle where its centre and radius are, and who inserted it.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     rect: Rect,
     /// Index into [`CollisionGrid::discs`], or [`NOT_A_CIRCLE`].
     disc: u32,
+    /// Placement's name for the shape (its candidate and which part), or [`NO_OWNER`]: a query that hits reports it,
+    /// so placement can remember what blocked a label and tell shown shapes from ones waiting to be shown.
+    owner: u32,
 }
 
 /// Whether the two boxes' interiors overlap, without branches: queries test many entries, most of them misses.
 #[inline(always)]
 fn rects_overlap_flat(a: &Rect, b: &Rect) -> bool {
     (a[0] < b[2]) & (b[0] < a[2]) & (a[1] < b[3]) & (b[1] < a[3])
+}
+
+/// Whether [`CollisionGrid::finite_box_hit`] for the (finite) box `q` would hit the box `stored` if the grid held it:
+/// the very tests a query makes, so placement can recheck a known obstacle without a query and agree with the grid to
+/// the last bit.
+pub(super) fn box_finds_box(q: &CollisionBox, stored: &CollisionBox) -> bool {
+    q.min[0] < q.max[0] && q.min[1] < q.max[1] && stored.is_solid() && rects_overlap_flat(&q.rect(), &stored.rect())
+}
+
+/// [`box_finds_box`] for a stored circle.
+pub(super) fn box_finds_circle(q: &CollisionBox, stored: &CollisionCircle) -> bool {
+    let rect = q.rect();
+    q.min[0] < q.max[0]
+        && q.min[1] < q.max[1]
+        && stored.is_solid()
+        && rects_overlap_flat(&rect, &stored.bounds().rect())
+        && rect_hits_disc(&rect, &stored.disc())
+}
+
+/// Whether [`CollisionGrid::finite_circle_hit`] for the (finite) circle `q` would hit the box `stored` if the grid
+/// held it (see [`box_finds_box`]).
+pub(super) fn circle_finds_box(q: &CollisionCircle, stored: &CollisionBox) -> bool {
+    q.radius > 0.0
+        && stored.is_solid()
+        && rects_overlap_flat(&q.bounds().rect(), &stored.rect())
+        && rect_hits_disc(&stored.rect(), &q.disc())
+}
+
+/// [`circle_finds_box`] for a stored circle.
+pub(super) fn circle_finds_circle(q: &CollisionCircle, stored: &CollisionCircle) -> bool {
+    q.radius > 0.0
+        && stored.is_solid()
+        && rects_overlap_flat(&q.bounds().rect(), &stored.bounds().rect())
+        && discs_overlap(&q.disc(), &stored.disc())
 }
 
 /// A uniform grid of placed shapes over an area (see the module docs). Reset it at the start of every pass.
@@ -181,6 +223,8 @@ pub struct CollisionGrid {
     area: CollisionBox,
     cols: usize,
     rows: usize,
+    /// The last column's and row's index, as floats.
+    last: [f32; 2],
     /// Row-major, `cols × rows`: every shape overlapping the cell, boxes and circles alike (by their bounding box).
     cells: Vec<Vec<Entry>>,
     /// The circles' centres and radii, for the exact test once bounding boxes overlap.
@@ -206,6 +250,7 @@ impl CollisionGrid {
             area: CollisionBox::default(),
             cols: 1,
             rows: 1,
+            last: [0.0; 2],
             cells: vec![Vec::new()],
             discs: Vec::new(),
             len: 0,
@@ -223,6 +268,7 @@ impl CollisionGrid {
         // `as` saturates; the index clamp in `span` covers any rounding at the far edges.
         let count = |extent: f32| ((extent / cell).ceil() as usize).clamp(1, MAX_CELLS_PER_AXIS);
         (self.cols, self.rows) = (count(width), count(height));
+        self.last = [(self.cols - 1) as f32, (self.rows - 1) as f32];
         (self.cell, self.inv_cell, self.area) = (cell, 1.0 / cell, area);
         let n = self.cols * self.rows;
         for cell in self.cells.iter_mut().take(n) {
@@ -260,17 +306,27 @@ impl CollisionGrid {
 
     /// Stores a box (nothing happens if it [can't collide](CollisionBox::is_solid)).
     pub fn insert_box(&mut self, b: &CollisionBox) {
-        if b.is_solid() {
-            self.insert(Entry { rect: b.rect(), disc: NOT_A_CIRCLE });
-        }
+        self.insert_owned_box(b, NO_OWNER);
     }
 
     /// Stores a circle (nothing happens if it [can't collide](CollisionCircle::is_solid)).
     pub fn insert_circle(&mut self, c: &CollisionCircle) {
+        self.insert_owned_circle(c, NO_OWNER);
+    }
+
+    /// [`insert_box`](Self::insert_box), recording who inserted it.
+    pub(super) fn insert_owned_box(&mut self, b: &CollisionBox, owner: u32) {
+        if b.is_solid() {
+            self.insert(Entry { rect: b.rect(), disc: NOT_A_CIRCLE, owner });
+        }
+    }
+
+    /// [`insert_circle`](Self::insert_circle), recording who inserted it.
+    pub(super) fn insert_owned_circle(&mut self, c: &CollisionCircle, owner: u32) {
         if c.is_solid() {
             let disc = self.discs.len() as u32;
             self.discs.push(c.disc());
-            self.insert(Entry { rect: c.bounds().rect(), disc });
+            self.insert(Entry { rect: c.bounds().rect(), disc, owner });
         }
     }
 
@@ -309,50 +365,91 @@ impl CollisionGrid {
 
     /// Whether the box's interior intersects any stored shape's.
     pub fn hits_box(&self, b: &CollisionBox) -> bool {
-        b.is_finite() && self.hits_finite_box(b)
+        b.is_finite() && self.finite_box_hit(b).is_some()
     }
 
-    /// [`hits_box`](Self::hits_box) for a box already known to be finite (placement checks that once per candidate).
-    pub(super) fn hits_finite_box(&self, b: &CollisionBox) -> bool {
+    /// For a box already known to be finite (placement checks that once per candidate): the owner of a stored shape
+    /// its interior intersects, if any.
+    pub(super) fn finite_box_hit(&self, b: &CollisionBox) -> Option<u32> {
         if self.len == 0 || !(b.min[0] < b.max[0] && b.min[1] < b.max[1]) {
-            return false;
+            return None;
         }
         let q = b.rect();
-        self.any_near(&q, |e| e.disc == NOT_A_CIRCLE || rect_hits_disc(&q, &self.discs[e.disc as usize]))
+        self.first_near(&q, |e| e.disc == NOT_A_CIRCLE || rect_hits_disc(&q, &self.discs[e.disc as usize]))
     }
 
     /// Whether the circle's interior intersects any stored shape's.
     pub fn hits_circle(&self, c: &CollisionCircle) -> bool {
-        c.is_finite() && self.hits_finite_circle(c)
+        c.is_finite() && self.finite_circle_hit(c).is_some()
     }
 
-    /// [`hits_circle`](Self::hits_circle) for a circle already known to be finite.
-    pub(super) fn hits_finite_circle(&self, c: &CollisionCircle) -> bool {
+    /// For a circle already known to be finite: the owner of a stored shape its interior intersects, if any.
+    pub(super) fn finite_circle_hit(&self, c: &CollisionCircle) -> Option<u32> {
         if self.len == 0 || c.radius <= 0.0 {
-            return false;
+            return None;
         }
         let q = c.disc();
-        self.any_near(&c.bounds().rect(), |e| match e.disc {
+        self.first_near(&c.bounds().rect(), |e| match e.disc {
             NOT_A_CIRCLE => rect_hits_disc(&e.rect, &q),
             disc => discs_overlap(&q, &self.discs[disc as usize]),
         })
     }
 
-    /// Whether any stored shape whose bounding box overlaps `bounds` passes the exact test `hits`.
+    /// For a finite box: calls `visit` with the owner of every stored shape its interior intersects (a shape spanning
+    /// several cells may come more than once) until `visit` returns false. Returns false if it did.
+    pub(super) fn visit_box_hits(&self, b: &CollisionBox, visit: impl FnMut(u32) -> bool) -> bool {
+        if self.len == 0 || !(b.min[0] < b.max[0] && b.min[1] < b.max[1]) {
+            return true;
+        }
+        let q = b.rect();
+        self.visit_near(&q, |e| e.disc == NOT_A_CIRCLE || rect_hits_disc(&q, &self.discs[e.disc as usize]), visit)
+    }
+
+    /// [`visit_box_hits`](Self::visit_box_hits) for a finite circle.
+    pub(super) fn visit_circle_hits(&self, c: &CollisionCircle, visit: impl FnMut(u32) -> bool) -> bool {
+        if self.len == 0 || c.radius <= 0.0 {
+            return true;
+        }
+        let q = c.disc();
+        let hits = |e: &Entry| match e.disc {
+            NOT_A_CIRCLE => rect_hits_disc(&e.rect, &q),
+            disc => discs_overlap(&q, &self.discs[disc as usize]),
+        };
+        self.visit_near(&c.bounds().rect(), hits, visit)
+    }
+
+    /// Calls `visit` with the owner of each stored shape whose bounding box overlaps `bounds` and that passes the
+    /// exact test `hits`, until it returns false. Returns false if it did.
+    fn visit_near(&self, bounds: &Rect, hits: impl Fn(&Entry) -> bool, mut visit: impl FnMut(u32) -> bool) -> bool {
+        let (cols, rows) = self.span([bounds[0], bounds[1]], [bounds[2], bounds[3]]);
+        for row in rows {
+            let start = row * self.cols;
+            for cell in &self.cells[start + cols.start..start + cols.end] {
+                for e in cell {
+                    if rects_overlap_flat(bounds, &e.rect) && hits(e) && !visit(e.owner) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// The owner of the first stored shape whose bounding box overlaps `bounds` and that passes the exact test `hits`.
     #[inline(always)]
-    fn any_near(&self, bounds: &Rect, hits: impl Fn(&Entry) -> bool) -> bool {
+    fn first_near(&self, bounds: &Rect, hits: impl Fn(&Entry) -> bool) -> Option<u32> {
         let (cols, rows) = self.span([bounds[0], bounds[1]], [bounds[2], bounds[3]]);
         for row in rows {
             let start = row * self.cols;
             for cell in &self.cells[start + cols.start..start + cols.end] {
                 for e in cell {
                     if rects_overlap_flat(bounds, &e.rect) && hits(e) {
-                        return true;
+                        return Some(e.owner);
                     }
                 }
             }
         }
-        false
+        None
     }
 
     /// The columns and rows of the cells a finite box touches, clamped to the grid: anything beyond an edge lands in
@@ -360,12 +457,11 @@ impl CollisionGrid {
     /// cell in both spans), which is all a query needs; the exact test does the rest.
     #[inline]
     fn span(&self, min: [f32; 2], max: [f32; 2]) -> (Range<usize>, Range<usize>) {
-        let index = |v: f32, origin: f32, count: usize| {
-            // `as` truncates toward zero and saturates; anything below zero clamps to the first cell anyway.
-            (((v - origin) * self.inv_cell) as isize).clamp(0, count as isize - 1) as usize
-        };
-        let (x0, x1) = (index(min[0], self.area.min[0], self.cols), index(max[0], self.area.min[0], self.cols));
-        let (y0, y1) = (index(min[1], self.area.min[1], self.rows), index(max[1], self.area.min[1], self.rows));
+        // Clamped as floats first (`max` also turns NaN into 0), so the conversion needs no saturation checks.
+        let index =
+            |v: f32, axis: usize| ((v - self.area.min[axis]) * self.inv_cell).max(0.0).min(self.last[axis]) as usize;
+        let (x0, x1) = (index(min[0], 0), index(max[0], 0));
+        let (y0, y1) = (index(min[1], 1), index(max[1], 1));
         (x0..x1 + 1, y0..y1 + 1)
     }
 

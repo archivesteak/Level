@@ -171,9 +171,9 @@ fn placement(c: &mut Criterion) {
     warm.place(&sorted(&syms, &warm), VIEW, 0);
     let list = sorted(&syms, &warm);
     warm.place(&list, VIEW, PASS_NS);
-    let shown = warm.results().iter().filter(|r| r.text || r.icon).count();
+    let placed = warm.results().iter().filter(|r| r.text || r.icon).count();
     let texts = warm.results().iter().filter(|r| r.text).count();
-    eprintln!("downtown: {shown} of {CANDIDATES} symbols shown ({texts} with text)");
+    eprintln!("downtown: {placed} of {CANDIDATES} symbols placed ({texts} with text)");
 
     c.bench_function("placement: 4,500 downtown candidates, first pass", |b| {
         b.iter_batched(
@@ -185,7 +185,9 @@ fn placement(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
-    for cell in [16.0, 24.0, DEFAULT_CELL_SIZE, 48.0, 64.0, 128.0] {
+    // The default cell size, then others for comparison (see the grid's docs).
+    let others = [16.0, 32.0, 48.0, 64.0, 96.0].into_iter().filter(|&cell| cell != DEFAULT_CELL_SIZE);
+    for cell in std::iter::once(DEFAULT_CELL_SIZE).chain(others) {
         let mut p = warm.clone();
         p.set_cell_size(cell);
         let mut now = 2 * PASS_NS;
