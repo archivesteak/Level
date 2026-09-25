@@ -7,7 +7,8 @@
 //! - `line` placement: points along each line (and polygon ring) every `spacing` dp, where the label fits on the line
 //!   and bends no more than `max_angle` within any 1 em of it. The first sits half a label plus 2 em from the start of a
 //!   line that starts in the tile, or half the spacing into a line that comes from outside it. A line too short for
-//!   that gets one label in its middle, if the label fits there;
+//!   that gets one label in its middle, if the label fits there. An over-zoomed tile keeps the anchors it had one zoom
+//!   level down and adds more between them (see `Lattice`), so line labels don't jump as the map zooms in;
 //! - `line_center` placement: the middle of each line, if the label fits there.
 //!
 //! Only anchors inside the tile are kept, so a label near an edge that both neighbouring tiles see (in their buffers)
@@ -392,6 +393,8 @@ pub(crate) struct SymbolScratch {
     line_shape: LineLabelShape,
     pending: Vec<PendingGlyph>,
     anchors: Vec<LineAnchor>,
+    /// A line's anchors at the tile's own zoom, when it is laid out for a higher one.
+    tile_anchors: Vec<LineAnchor>,
     line: Vec<[f64; 2]>,
     /// Icon names looked up while building a layer: their id and size, if registered. Saves locking the icon atlas
     /// for every feature.
@@ -407,6 +410,7 @@ impl Default for SymbolScratch {
             line_shape: LineLabelShape::new(),
             pending: Vec::new(),
             anchors: Vec::new(),
+            tile_anchors: Vec::new(),
             line: Vec::new(),
             icons: FxHashMap::default(),
         }
@@ -681,12 +685,11 @@ impl Builder {
                     }
                 }
                 SymbolPlacement::Line | SymbolPlacement::LineCenter => {
-                    let em = layout.text_size.eval(&cx) * units_per_px;
                     let pending_start = scratch.pending.len();
                     let glyphs_start = symbols.glyphs.len() as u32;
-                    // The text, shaped along a straight baseline, and the length it needs on the line.
+                    // The text, shaped along a straight baseline, and its width.
                     let mut line_text = None;
-                    let mut label_length = 0.0;
+                    let mut width_em = 0.0;
                     if let Some(text) = &text {
                         let options = ShapeOptions { transform, letter_spacing_em };
                         scratch.shaper.shape_line_label_into(fonts, text, &stack, &options, &mut scratch.line_shape);
@@ -704,22 +707,40 @@ impl Builder {
                                 });
                                 symbols.glyphs.push(SymbolGlyph::default());
                             }
-                            label_length = f64::from(shape.width_em) * em;
+                            width_em = f64::from(shape.width_em);
                             line_text = Some(SymbolText::Line {
                                 glyphs: glyphs_start..symbols.glyphs.len() as u32,
                                 width_em: shape.width_em,
                             });
                         }
                     }
-                    if let Some(icon) = &icon {
-                        let icon_length = f64::from(icon.size_dp[0]) * layout.icon_size.eval(&cx) * units_per_px;
-                        label_length = label_length.max(icon_length);
-                    }
                     if line_text.is_none() && icon.is_none() {
                         continue;
                     }
-                    let spacing = layout.spacing.eval(&cx) * units_per_px;
+                    // The label's length on the line and its em, in tile units, at a zoom with `upp` tile units per px.
+                    let measure = |cx: &EvalContext<'_>, upp: f64| {
+                        let em = layout.text_size.eval(cx) * upp;
+                        let icon_length = icon
+                            .as_ref()
+                            .map_or(0.0, |icon| f64::from(icon.size_dp[0]) * layout.icon_size.eval(cx) * upp);
+                        ((width_em * em).max(icon_length), em)
+                    };
+                    let (label_length, em) = measure(&cx, units_per_px);
                     let max_angle = layout.max_angle.eval(&cx).to_radians();
+                    // The anchors' lattice here and at the tile's own zoom (the same when the tile isn't over-zoomed).
+                    let tile_cx = cx.with_zoom(f64::from(tile_zoom));
+                    let tile_upp = f64::from(EXTENT) / TILE_PX;
+                    let (tile_length, tile_em) = measure(&tile_cx, tile_upp);
+                    let base = layout.spacing.eval(&tile_cx) * tile_upp;
+                    let start = tile_length / 2.0 + LINE_START_EM * tile_em;
+                    let over_zoomed = units_per_px < tile_upp;
+                    let lattice = Lattice::new(
+                        base,
+                        base * units_per_px / tile_upp,
+                        widened(layout.spacing.eval(&cx) * units_per_px, label_length),
+                        start,
+                    );
+                    let tile_lattice = Lattice::new(base, base, widened(base, tile_length), start);
                     let closed = geom_type == GeomType::Polygon;
                     let mut any = false;
                     for ring in &self.rings {
@@ -739,7 +760,29 @@ impl Builder {
                                 center_anchor(&scratch.line, label_length, em, max_angle, &mut scratch.anchors)
                             }
                             _ => {
-                                line_anchors(&scratch.line, spacing, label_length, em, max_angle, &mut scratch.anchors)
+                                let (Some(lattice), Some(tile_lattice)) = (lattice, tile_lattice) else { continue };
+                                let line = &scratch.line;
+                                let continued = line_anchors(line, &lattice, label_length, em, max_angle, &mut scratch.anchors);
+                                // A line with no room on the lattice at the tile's own zoom gets one label in its
+                                // middle, if it fits there: at every zoom the tile is laid out for, so that label keeps
+                                // its place while the lattice fills in around it.
+                                let crowded = if over_zoomed {
+                                    scratch.tile_anchors.clear();
+                                    line_anchors(line, &tile_lattice, tile_length, tile_em, max_angle, &mut scratch.tile_anchors);
+                                    scratch.tile_anchors.is_empty()
+                                } else {
+                                    scratch.anchors.is_empty()
+                                };
+                                if crowded && !continued {
+                                    let before = scratch.anchors.len();
+                                    center_anchor(line, label_length, em, max_angle, &mut scratch.anchors);
+                                    if let Some(&middle) = scratch.anchors.get(before) {
+                                        let clear = lattice.step / 2.0;
+                                        scratch.anchors.truncate(before);
+                                        scratch.anchors.retain(|a| distance(a.point, middle.point) >= clear);
+                                        scratch.anchors.insert(0, middle);
+                                    }
+                                }
                             }
                         }
                         if scratch.anchors.is_empty() {
@@ -953,31 +996,56 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
-/// Anchors every `spacing` along `line` (MapLibre's `getAnchors`), for a label `label_length` long with `em` tile
-/// units per em that may bend at most `max_angle` radians within any 1 em.
+/// Where a feature's line labels may go along its lines: every `step` tile units, counting from `start` into a line
+/// that starts in the tile and from `continued` into one that comes from outside it (each taken modulo the step, so
+/// the lattice runs back towards the line's start too).
+///
+/// At the tile's own zoom this is MapLibre's placement (`getAnchors`): labels `spacing` apart, the first half a label
+/// plus 2 em from the start of a line that starts in the tile, or half the spacing into a line that continues a
+/// neighbour's (as the neighbour's anchors would go on). An over-zoomed tile is laid out again for each zoom level it
+/// is shown at, and there the step is the spacing at the tile's zoom, halved for each level above it, times the power
+/// of two that brings it to the spacing wanted at that level, with the same starts. Every anchor of one level is then
+/// an anchor of the next: street names stay where they are (keeping their cross-tile ids, so they don't fade out and
+/// in) while the map zooms in, and new ones join them in between as room grows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lattice {
+    step: f64,
+    start: f64,
+    continued: f64,
+}
+
+impl Lattice {
+    /// `base`: the spacing at the tile's zoom; `unit`: those px at the zoom laid out for; `spacing`: the spacing wanted
+    /// there (see [`widened`]); `start`: the first label's distance into a line at the tile's zoom. All in tile units.
+    /// `None` if the spacing isn't a positive number.
+    fn new(base: f64, unit: f64, spacing: f64, start: f64) -> Option<Self> {
+        // The power of two that makes the step at least the spacing (with some slack for rounding).
+        let doublings = ((spacing / unit).log2() - 1e-6).ceil();
+        let step = unit * doublings.exp2();
+        (step > 0.0 && step.is_finite() && base.is_finite()).then_some(Self { step, start, continued: base / 2.0 })
+    }
+}
+
+/// The spacing between labels `label_length` long: those longer than three quarters of `spacing` still get a quarter
+/// of it between them.
+fn widened(spacing: f64, label_length: f64) -> f64 {
+    if spacing - label_length < spacing / 4.0 { label_length + spacing / 4.0 } else { spacing }
+}
+
+/// Anchors on `lattice` along `line`, for a label `label_length` long with `em` tile units per em that may bend at
+/// most `max_angle` radians within any 1 em. Returns whether the line comes from outside the tile.
 fn line_anchors(
     line: &[[f64; 2]],
-    spacing: f64,
+    lattice: &Lattice,
     label_length: f64,
     em: f64,
     max_angle: f64,
     out: &mut Vec<LineAnchor>,
-) {
-    // Labels longer than the spacing still get a quarter of it between them.
-    let spacing = if spacing - label_length < spacing / 4.0 { label_length + spacing / 4.0 } else { spacing };
-    if !(spacing > 0.0 && spacing.is_finite()) {
-        return;
-    }
-    // A line coming from outside the tile continues a neighbour's: start half a spacing in, as the neighbour's
-    // anchors would continue. A line starting here gets its first label clear of its start.
+) -> bool {
     let continued = !in_tile(line[0]) || line[0][0] == 0.0 || line[0][1] == 0.0;
-    let offset = if continued { spacing / 2.0 } else { (label_length / 2.0 + LINE_START_EM * em) % spacing };
-    resample(line, offset, spacing, label_length, em, max_angle, false, out);
-    if out.is_empty() && !continued {
-        // Too short for the spacing: one label in the middle, if it fits.
-        let length: f64 = line.windows(2).map(|s| distance(s[0], s[1])).sum();
-        resample(line, length / 2.0, spacing, label_length, em, max_angle, true, out);
-    }
+    let offset = if continued { lattice.continued } else { lattice.start }.rem_euclid(lattice.step);
+    resample(line, offset, lattice.step, label_length, em, max_angle, false, out);
+    continued
 }
 
 /// Places anchors `spacing` apart starting at distance `offset` along the line, keeping those inside the tile where
@@ -1228,12 +1296,18 @@ mod tests {
         assert_eq!(pole_of_inaccessibility(&[&[[5, 5], [5, 5], [5, 5]]], 1.0), Some([5.0, 5.0]));
     }
 
+    /// The lattice at the tile's own zoom for a label `length` long with `em` tile units per em.
+    fn tile_lattice(spacing: f64, length: f64, em: f64) -> Lattice {
+        Lattice::new(spacing, spacing, widened(spacing, length), length / 2.0 + LINE_START_EM * em).unwrap()
+    }
+
     #[test]
     fn line_anchors_are_spaced_and_fit() {
         // A straight line across the tile, 4000 units, starting inside it.
         let line = [[48.0, 2000.0], [4048.0, 2000.0]];
+        let lattice = tile_lattice(1000.0, 200.0, 20.0);
         let mut anchors = Vec::new();
-        line_anchors(&line, 1000.0, 200.0, 20.0, 0.8, &mut anchors);
+        assert!(!line_anchors(&line, &lattice, 200.0, 20.0, 0.8, &mut anchors));
         let xs: Vec<f64> = anchors.iter().map(|a| a.point[0]).collect();
         // The first is half a label plus 2 em from the start; then every 1000 units while inside the tile.
         assert!((xs[0] - (48.0 + 100.0 + 40.0)).abs() < 1e-9, "{xs:?}");
@@ -1243,22 +1317,52 @@ mod tests {
 
         // A line coming from outside starts half a spacing in.
         anchors.clear();
-        line_anchors(&[[-500.0, 100.0], [3000.0, 100.0]], 1000.0, 200.0, 20.0, 0.8, &mut anchors);
+        assert!(line_anchors(&[[-500.0, 100.0], [3000.0, 100.0]], &lattice, 200.0, 20.0, 0.8, &mut anchors));
         assert!((anchors[0].point[0] - 0.0).abs() < 1e-9, "{:?}", anchors[0]);
 
         // Shorter than the spacing: still the first label, 2 em plus half its length from the start.
         anchors.clear();
-        line_anchors(&[[100.0, 100.0], [500.0, 100.0]], 1000.0, 200.0, 20.0, 0.8, &mut anchors);
+        line_anchors(&[[100.0, 100.0], [500.0, 100.0]], &lattice, 200.0, 20.0, 0.8, &mut anchors);
         assert_eq!(anchors.len(), 1);
         assert!((anchors[0].point[0] - 240.0).abs() < 1e-9, "{anchors:?}");
-        // Too short for that but long enough for the label: one in the middle. Too short for the label: none.
+        // Too short for that: none (the builder then tries the middle).
         anchors.clear();
-        line_anchors(&[[100.0, 100.0], [330.0, 100.0]], 1000.0, 200.0, 20.0, 0.8, &mut anchors);
-        assert_eq!(anchors.len(), 1);
-        assert!((anchors[0].point[0] - 215.0).abs() < 1e-9, "{anchors:?}");
-        anchors.clear();
-        line_anchors(&[[100.0, 100.0], [250.0, 100.0]], 1000.0, 200.0, 20.0, 0.8, &mut anchors);
+        line_anchors(&[[100.0, 100.0], [330.0, 100.0]], &lattice, 200.0, 20.0, 0.8, &mut anchors);
         assert!(anchors.is_empty());
+
+        // Labels longer than three quarters of the spacing get a quarter of it between them, at least.
+        assert!(tile_lattice(1000.0, 900.0, 20.0).step >= 1150.0);
+    }
+
+    #[test]
+    fn line_anchors_stay_as_the_tile_is_laid_out_for_higher_zooms() {
+        // A winding street, in and out of the tile, and a label 100 px long with 12 px text, 200 px apart: at the
+        // tile's zoom (8 tile units per px), then one and two levels up.
+        let street: Vec<[f64; 2]> = (0..60)
+            .map(|i| {
+                let t = f64::from(i) / 59.0;
+                [-200.0 + 4400.0 * t, 2000.0 + 500.0 * (t * 5.0).sin()]
+            })
+            .collect();
+        let starting: Vec<[f64; 2]> = street.iter().map(|&[x, y]| [x.max(30.0), y]).collect();
+        for line in [&street, &starting] {
+            let at = |level: i32| {
+                let upp = 8.0 / f64::from(level).exp2();
+                let lattice = Lattice::new(1600.0, 200.0 * upp, 200.0 * upp, 400.0 + 2.0 * 96.0).unwrap();
+                let mut anchors = Vec::new();
+                line_anchors(line, &lattice, 100.0 * upp, 12.0 * upp, 45f64.to_radians(), &mut anchors);
+                anchors.into_iter().map(|a| a.point).collect::<Vec<_>>()
+            };
+            let (z0, z1, z2) = (at(0), at(1), at(2));
+            assert!(z0.len() >= 3, "{z0:?}");
+            for (lower, upper) in [(&z0, &z1), (&z1, &z2)] {
+                // Every anchor is still there one level up, and more have joined them.
+                for p in lower {
+                    assert!(upper.iter().any(|q| distance(*p, *q) < 1e-6), "{p:?} is gone from {upper:?}");
+                }
+                assert!(upper.len() > lower.len() + 1, "{} then {}", lower.len(), upper.len());
+            }
+        }
     }
 
     #[test]

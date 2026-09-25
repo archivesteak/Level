@@ -744,7 +744,7 @@ fn place_symbols(state: &mut MapState, resources: &SymbolResources, frame_time_n
         .iter()
         .enumerate()
         .flat_map(|(source, s)| {
-            s.tiles.draw_list().map(move |(tile, ready)| DrawnTile { source: source as u32, tile, ready })
+            s.tiles.draw_list().filter_map(move |(tile, ready)| DrawnTile::new(source as u32, tile, ready))
         })
         .collect();
     let icons = lock_atlas(&resources.icons);
@@ -777,7 +777,7 @@ fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, tile_zoom: u8,
         let buckets = BUILDER
             .with(|builder| builder.borrow_mut().build_at(&spec, bytes, tile_zoom, f64::from(eval_zoom)))
             .map_err(|e| e.to_string())?;
-        let symbols = (!buckets.symbols.is_empty()).then(|| Box::new(buckets.symbols));
+        let symbols = (!buckets.symbols.is_empty()).then(|| Arc::new(buckets.symbols));
         // In `mesh_index` order.
         let meshes = Box::new([
             allocator.prepare(RenderMesh::Fill, buckets.fill.vertices, buckets.fill.indices),

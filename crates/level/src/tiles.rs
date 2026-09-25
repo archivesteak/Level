@@ -17,6 +17,7 @@
 //! drawing until the new one is uploaded.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use level_core::bucket::{LayerRange, MeshKind, Part};
 use level_core::symbol::TileSymbols;
@@ -57,7 +58,7 @@ pub(crate) struct BuiltTile {
     pub meshes: Box<Meshes<PreparedMesh>>,
     pub layers: Vec<LayerRange>,
     /// Its labels and icons, if it has any.
-    pub symbols: Option<Box<TileSymbols>>,
+    pub symbols: Option<Arc<TileSymbols>>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
     /// Unique for every build, so a rebuilt tile's labels are told from the old ones.
@@ -76,8 +77,9 @@ pub(crate) struct ReadyTile {
     pub meshes: Meshes<TileMesh>,
     /// Sorted by layer, then part.
     pub layers: Vec<LayerRange>,
-    /// Its labels and icons, placed and drawn each frame on the CPU side; they keep their glyphs in the atlas.
-    pub symbols: Option<Box<TileSymbols>>,
+    /// Its labels and icons, placed and drawn each frame on the CPU side; they keep their glyphs in the atlas. Shared,
+    /// so labels can still fade out once the tile is gone.
+    pub symbols: Option<Arc<TileSymbols>>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
     /// Which build this is ([`BuiltTile::build`]).

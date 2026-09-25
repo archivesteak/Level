@@ -1,6 +1,6 @@
 {
   "description": "Icons: an SDF pin tinted by class (red for food, blue otherwise) with the name below it, and a colour icon (a red and white target) for bus stops. Icon and text collide together; the name is optional, so an icon may show alone.",
-  "tile_corner": [16, 10437, 23441],
+  "tile_corner": [17, 20871, 46880],
   "zoom": 16.3,
   "size": [384, 384],
   "pixel_ratio": 1,

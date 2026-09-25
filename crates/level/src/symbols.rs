@@ -25,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::sync::Arc;
 
 use level_core::bucket::EXTENT;
 use level_core::placement::{
@@ -38,7 +39,7 @@ use level_style::{
     SymbolPlacement,
 };
 use level_text::{Anchor, IconAtlas, IconEntry, IconKind, SDF_PX_PER_EM};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::style::{CompiledStyle, DrawKind};
 use crate::tiles::ReadyTile;
@@ -53,21 +54,38 @@ const UPRIGHT_HYSTERESIS: f64 = 10.0 * PI / 180.0;
 /// Line labels collide as circles this far apart, in radii.
 const CIRCLE_SPACING: f64 = 1.0;
 
-/// A tile drawn this frame that has symbols.
+/// A tile drawn this frame that has symbols (or, inside [`MapSymbols`], one gone whose labels are fading out).
 #[derive(Clone, Copy)]
 pub(crate) struct DrawnTile<'a> {
     /// Its source's index in the style.
     pub source: u32,
     pub tile: WrappedTileId,
-    pub ready: &'a ReadyTile,
+    symbols: &'a Arc<TileSymbols>,
+    /// The zoom its symbols were laid out at.
+    eval_zoom: u8,
+    /// Which build of the tile this is.
+    build: u64,
 }
 
-impl DrawnTile<'_> {
-    fn symbols(&self) -> &TileSymbols {
-        // Only tiles with symbols are drawn tiles (see `MapSymbols::update`).
-        self.ready.symbols.as_deref().expect("a drawn tile has symbols")
+impl<'a> DrawnTile<'a> {
+    /// A drawn tile's symbols; `None` if it has none.
+    pub fn new(source: u32, tile: WrappedTileId, ready: &'a ReadyTile) -> Option<Self> {
+        let symbols = ready.symbols.as_ref().filter(|s| !s.is_empty())?;
+        Some(Self { source, tile, symbols, eval_zoom: ready.eval_zoom, build: ready.build })
+    }
+
+    fn symbols(&self) -> &'a TileSymbols {
+        self.symbols
+    }
+
+    /// What tells this build of the tile from every other.
+    fn key(&self) -> TileKey {
+        (self.source, self.tile, self.build)
     }
 }
+
+/// A tile build: its source, the tile, and the build ([`ReadyTile::build`]).
+type TileKey = (u32, WrappedTileId, u64);
 
 /// What a frame's symbols depend on.
 pub(crate) struct FrameInput<'a> {
@@ -75,7 +93,7 @@ pub(crate) struct FrameInput<'a> {
     pub style: &'a CompiledStyle,
     /// The frame's palette (a blend during a theme switch).
     pub palette: &'a Palette,
-    /// Every drawn tile, of every source; those without symbols are skipped.
+    /// Every drawn tile with symbols, of every source.
     pub tiles: Vec<DrawnTile<'a>>,
     pub icons: &'a IconAtlas,
     /// The frame's time.
@@ -84,10 +102,33 @@ pub(crate) struct FrameInput<'a> {
     pub moving: bool,
 }
 
-/// An indexed tile: its build and its symbols' cross-tile ids.
+/// An indexed tile: its build, its symbols and their cross-tile ids.
 struct Indexed {
     build: u64,
+    eval_zoom: u8,
+    symbols: Arc<TileSymbols>,
     ids: Vec<u32>,
+}
+
+/// A tile build no longer drawn (gone, or replaced by a rebuild), kept while labels drawn from it fade out.
+struct Leaving {
+    source: u32,
+    tile: WrappedTileId,
+    eval_zoom: u8,
+    build: u64,
+    symbols: Arc<TileSymbols>,
+}
+
+impl Leaving {
+    fn tile(&self) -> DrawnTile<'_> {
+        DrawnTile {
+            source: self.source,
+            tile: self.tile,
+            symbols: &self.symbols,
+            eval_zoom: self.eval_zoom,
+            build: self.build,
+        }
+    }
 }
 
 /// A symbol placed by the last pass (or fading out from it), drawn every frame until the next pass.
@@ -98,6 +139,12 @@ struct Drawn {
     build: u64,
     symbol: u32,
     id: u32,
+}
+
+impl Drawn {
+    fn key(&self) -> TileKey {
+        (self.source, self.tile, self.build)
+    }
 }
 
 /// When the last pass ran, and what it saw.
@@ -114,6 +161,8 @@ pub(crate) struct MapSymbols {
     index: CrossTileIndex,
     placement: Placement,
     indexed: HashMap<(u32, WrappedTileId), Indexed>,
+    /// Tile builds no longer drawn whose labels are fading out.
+    leaving: Vec<Leaving>,
     last_pass: Option<Pass>,
     /// Tiles changed since the last pass.
     stale: bool,
@@ -124,9 +173,16 @@ pub(crate) struct MapSymbols {
     pub quads: Vec<QuadInstance>,
     pub boxes: Vec<BoxInstance>,
     pub batches: Vec<QuadBatch>,
-    /// Scratch.
+    /// The last pass's symbols in placement order (its candidates, the same order).
     entries: Vec<Entry>,
+    /// Scratch.
+    unsorted: Vec<Entry>,
+    order: Vec<(u128, u32)>,
     shapes: Shapes,
+    /// Shapes of labels fading out without a candidate, to see whether they can still be seen.
+    leftover: Shapes,
+    /// A line label's stretch of line (see [`stretch`]).
+    stretch: Vec<([f64; 2], f64)>,
     paths: PathCache,
     sorted: Vec<(u64, AtlasPage, QuadInstance)>,
 }
@@ -146,9 +202,12 @@ impl MapSymbols {
     /// [`boxes`](Self::boxes) and [`batches`](Self::batches). Returns whether labels are still fading, so frames
     /// must keep coming.
     pub fn update(&mut self, input: &FrameInput<'_>) -> bool {
-        let tiles: Vec<DrawnTile<'_>> =
-            input.tiles.iter().copied().filter(|t| t.ready.symbols.as_ref().is_some_and(|s| !s.is_empty())).collect();
-        self.sync_index(&tiles);
+        self.sync_index(&input.tiles);
+        // The drawn tiles, then those gone whose labels are fading out.
+        let leaving = std::mem::take(&mut self.leaving);
+        let mut tiles = input.tiles.clone();
+        let live = tiles.len();
+        tiles.extend(leaving.iter().map(Leaving::tile));
         let layers = Layers::new(input);
         let viewport = input.transform.viewport();
         let size = [viewport.width, viewport.height];
@@ -173,30 +232,43 @@ impl MapSymbols {
             }
         };
         if due {
-            self.place(input, &tiles, &layers);
+            self.place(input, &tiles[..live], &tiles[live..], &layers);
             self.last_pass = Some(Pass { time_ns: input.now_ns, camera, size });
             self.stale = false;
         }
         self.draw(input, &tiles, &layers);
-        self.placement.is_fading(input.now_ns)
+        drop(tiles);
+        let fading = self.placement.is_fading(input.now_ns);
+        if fading {
+            self.leaving = leaving;
+            let drawn = &self.drawn;
+            self.leaving.retain(|l| drawn.iter().any(|d| d.key() == (l.source, l.tile, l.build)));
+        } else if !leaving.is_empty() {
+            // Everything has faded: labels of tiles gone are gone.
+            self.drawn.retain(|d| !leaving.iter().any(|l| d.key() == (l.source, l.tile, l.build)));
+        }
+        fading
     }
 
-    /// Brings the cross-tile index in line with the drawn tiles.
+    /// Brings the cross-tile index in line with the drawn tiles. New and rebuilt tiles are indexed before the tiles no
+    /// longer drawn are dropped, so labels carry their ids over from the tiles they replace (a parent's to its
+    /// children when zooming in, and the other way round). Builds no longer drawn are kept as [`Leaving`] tiles.
     fn sync_index(&mut self, tiles: &[DrawnTile<'_>]) {
-        let drawn: HashMap<(u32, WrappedTileId), u64> = tiles.iter().map(|t| ((t.source, t.tile), t.ready.build)).collect();
-        let gone: Vec<(u32, WrappedTileId)> =
-            self.indexed.iter().filter(|(key, indexed)| drawn.get(key) != Some(&indexed.build)).map(|(k, _)| *k).collect();
-        for key in gone {
-            if !drawn.contains_key(&key) {
-                self.index.remove_tile(key.0, key.1);
-            }
-            self.indexed.remove(&key);
-            self.stale = true;
-        }
+        let drawn: HashMap<(u32, WrappedTileId), u64> = tiles.iter().map(|t| ((t.source, t.tile), t.build)).collect();
+        let gone: Vec<(u32, WrappedTileId)> = self.indexed.keys().filter(|key| !drawn.contains_key(key)).copied().collect();
         for tile in tiles {
             let key = (tile.source, tile.tile);
-            if self.indexed.contains_key(&key) {
-                continue;
+            if let Some(old) = self.indexed.get(&key) {
+                if old.build == tile.build {
+                    continue;
+                }
+                self.leaving.push(Leaving {
+                    source: tile.source,
+                    tile: tile.tile,
+                    eval_zoom: old.eval_zoom,
+                    build: old.build,
+                    symbols: old.symbols.clone(),
+                });
             }
             let symbols = tile.symbols();
             let size = tile.tile.id.mercator_size();
@@ -212,96 +284,126 @@ impl MapSymbols {
                 })
                 .collect();
             let ids = self.index.add_tile(tile.source, tile.tile, &entries).to_vec();
-            self.indexed.insert(key, Indexed { build: tile.ready.build, ids });
+            let (build, eval_zoom, symbols) = (tile.build, tile.eval_zoom, tile.symbols.clone());
+            self.indexed.insert(key, Indexed { build, eval_zoom, symbols, ids });
+            self.stale = true;
+        }
+        for key in gone {
+            self.index.remove_tile(key.0, key.1);
+            if let Some(old) = self.indexed.remove(&key) {
+                let (eval_zoom, build, symbols) = (old.eval_zoom, old.build, old.symbols);
+                self.leaving.push(Leaving { source: key.0, tile: key.1, eval_zoom, build, symbols });
+            }
             self.stale = true;
         }
     }
 
-    /// A placement pass over every symbol of every drawn tile.
-    fn place(&mut self, input: &FrameInput<'_>, tiles: &[DrawnTile<'_>], layers: &Layers<'_>) {
+    /// A placement pass over every symbol of every drawn tile (`tiles`). What the last pass drew that has no candidate
+    /// now, because its tile is gone (`leaving` holds it) or its layer left its zoom range, is drawn on where it was
+    /// while it fades out.
+    fn place(&mut self, input: &FrameInput<'_>, tiles: &[DrawnTile<'_>], leaving: &[DrawnTile<'_>], layers: &Layers<'_>) {
         let transform = input.transform;
         let ideal_zoom = transform.camera().zoom.floor();
-        self.entries.clear();
+        let viewport = transform.viewport();
+        let margin = f64::from(self.placement.margin());
+        let area = [-margin, -margin, viewport.width + margin, viewport.height + margin];
+        // Every symbol that could be placed, with its shapes at this camera (in tile order: the order doesn't matter
+        // yet, and shapes left out needn't be sorted).
+        self.unsorted.clear();
+        self.shapes.clear();
+        self.paths.clear();
+        let mut blends = Blends::default();
         for (tile_index, tile) in tiles.iter().enumerate() {
             let Some(indexed) = self.indexed.get(&(tile.source, tile.tile)) else { continue };
             let distance = (f64::from(tile.tile.id.z) - ideal_zoom).abs() as u8;
-            for (symbol_index, symbol) in tile.symbols().symbols.iter().enumerate() {
-                if layers.get(symbol.layer).is_none() {
-                    continue;
-                }
+            let symbols = tile.symbols();
+            for (symbol_index, symbol) in symbols.symbols.iter().enumerate() {
+                let Some(layer) = layers.placeable(symbol.layer) else { continue };
+                let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
+                let tile_index = tile_index as u32;
+                let place = Place { input, area, tile, tile_index, symbol, layer, values: &values };
+                let Some(shapes) = collision_shapes(&mut self.shapes, &mut self.paths, &place) else { continue };
                 let id = indexed.ids[symbol_index];
-                self.entries.push(Entry {
+                self.unsorted.push(Entry {
                     layer: symbol.layer,
                     sort_key: symbol.sort_key,
                     placed_since: self.placement.placed_since(id).unwrap_or(u64::MAX),
                     id,
                     zoom_distance: distance,
-                    tile: tile_index as u32,
+                    tile: tile_index,
                     symbol: symbol_index as u32,
-                    shapes: None,
+                    shapes,
                 });
             }
         }
         // Topmost layer first, then sort key, labels shown longest, id; the same label from the tile nearest the view's
-        // zoom first.
-        self.entries.sort_by(|a, b| {
-            b.layer
-                .cmp(&a.layer)
-                .then(a.sort_key.total_cmp(&b.sort_key))
-                .then(a.placed_since.cmp(&b.placed_since))
-                .then(a.id.cmp(&b.id))
-                .then(a.zoom_distance.cmp(&b.zoom_distance))
-        });
+        // zoom first; ties (none but the same label twice in tiles equally far from the view's zoom) in tile order.
+        self.order.clear();
+        self.order.extend(self.unsorted.iter().enumerate().map(|(i, e)| (e.priority(), i as u32)));
+        self.order.sort_unstable();
+        self.entries.clear();
+        self.entries.extend(self.order.iter().map(|&(_, i)| self.unsorted[i as usize].clone()));
 
-        self.shapes.clear();
-        self.paths.clear();
-        let mut blends = Blends::default();
-        for entry in &mut self.entries {
-            let tile = &tiles[entry.tile as usize];
-            let symbols = tile.symbols();
-            let symbol = &symbols.symbols[entry.symbol as usize];
-            let Some(layer) = layers.get(symbol.layer) else { continue };
-            let values = layer.values(symbols, symbol.values, tile.ready.eval_zoom, &mut blends, input);
-            entry.shapes =
-                collision_shapes(&mut self.shapes, &mut self.paths, input, tile, entry.tile, symbol, layer, &values);
-        }
         let candidates: Vec<Candidate<'_>> = self
             .entries
             .iter()
-            .filter_map(|entry| {
-                let shapes = entry.shapes.as_ref()?;
-                let layer = layers.get(tiles[entry.tile as usize].symbols().symbols[entry.symbol as usize].layer)?;
-                let text = shapes.text.as_ref().map(|text| match text {
+            .map(|entry| {
+                let layer = layers.placeable(tiles[entry.tile as usize].symbols().symbols[entry.symbol as usize].layer);
+                let layer = layer.expect("only placeable layers have entries");
+                let text = entry.shapes.text.as_ref().map(|text| match text {
                     TextShape::Boxes(range) => Shape::Boxes(&self.shapes.boxes[range.clone()]),
                     TextShape::Circles(range) => Shape::Circles(&self.shapes.circles[range.clone()]),
                 });
-                Some(Candidate {
+                Candidate {
                     id: entry.id,
                     text,
-                    icon: shapes.icon,
+                    icon: entry.shapes.icon,
                     allow_overlap: layer.allow_overlap,
                     ignore_placement: layer.ignore_placement,
                     optional: layer.optional,
-                })
+                }
             })
             .collect();
-        let viewport = transform.viewport();
         self.placement.place(&candidates, [viewport.width as f32, viewport.height as f32], input.now_ns);
         let results = self.placement.results();
-        self.drawn.clear();
-        let placed = self.entries.iter().filter(|e| e.shapes.is_some());
-        for (entry, result) in placed.zip(results) {
-            if result.duplicate {
+        let previous = std::mem::take(&mut self.drawn);
+        // The candidates placed or still visible (the others stay hidden until the next pass).
+        let mut ids = FxHashSet::default();
+        for (entry, result) in self.entries.iter().zip(results) {
+            if result.duplicate || !ids.insert(entry.id) {
+                continue;
+            }
+            if !(result.text || result.icon) && self.placement.opacity(entry.id, input.now_ns).is_hidden() {
                 continue;
             }
             let tile = &tiles[entry.tile as usize];
             self.drawn.push(Drawn {
                 source: tile.source,
                 tile: tile.tile,
-                build: tile.ready.build,
+                build: tile.build,
                 symbol: entry.symbol,
                 id: entry.id,
             });
+        }
+        // What was drawn and has no candidate now fades out where it is, if it can still be seen there. (Without a
+        // candidate, a label of a drawn tile and placeable layer is beyond the placement area or can't be shown.)
+        let available: FxHashMap<TileKey, (u32, &DrawnTile<'_>)> =
+            tiles.iter().chain(leaving).enumerate().map(|(i, t)| (t.key(), (i as u32, t))).collect();
+        for drawn in previous {
+            let Some(&(tile_index, tile)) = available.get(&drawn.key()) else { continue };
+            if ids.contains(&drawn.id) || self.placement.opacity(drawn.id, input.now_ns).is_hidden() {
+                continue;
+            }
+            let symbols = tile.symbols();
+            let symbol = &symbols.symbols[drawn.symbol as usize];
+            let Some(layer) = layers.get(symbol.layer) else { continue };
+            let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
+            let place = Place { input, area, tile, tile_index, symbol, layer, values: &values };
+            self.leftover.clear();
+            if collision_shapes(&mut self.leftover, &mut self.paths, &place).is_some() {
+                ids.insert(drawn.id);
+                self.drawn.push(drawn);
+            }
         }
     }
 
@@ -312,16 +414,12 @@ impl MapSymbols {
         self.batches.clear();
         self.sorted.clear();
         self.paths.clear();
-        let by_key: HashMap<(u32, WrappedTileId), usize> =
-            tiles.iter().enumerate().map(|(i, t)| ((t.source, t.tile), i)).collect();
+        let by_key: FxHashMap<TileKey, usize> = tiles.iter().enumerate().map(|(i, t)| (t.key(), i)).collect();
         let mut blends = Blends::default();
         let mut seen_flips: FxHashMap<u32, bool> = FxHashMap::default();
         for drawn in &self.drawn {
-            let Some(&tile_index) = by_key.get(&(drawn.source, drawn.tile)) else { continue };
+            let Some(&tile_index) = by_key.get(&drawn.key()) else { continue };
             let tile = &tiles[tile_index];
-            if tile.ready.build != drawn.build {
-                continue;
-            }
             let opacity = self.placement.opacity(drawn.id, input.now_ns);
             if opacity.is_hidden() {
                 continue;
@@ -329,7 +427,7 @@ impl MapSymbols {
             let symbols = tile.symbols();
             let Some(symbol) = symbols.symbols.get(drawn.symbol as usize) else { continue };
             let Some(layer) = layers.get(symbol.layer) else { continue };
-            let values = layer.values(symbols, symbol.values, tile.ready.eval_zoom, &mut blends, input);
+            let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
             let Some(anchor) = project(input.transform, tile.tile, symbol.anchor) else { continue };
             let order = u64::from(symbol.layer) << 1;
             let mut out = Output { sorted: &mut self.sorted, boxes: &mut self.boxes };
@@ -388,6 +486,7 @@ impl MapSymbols {
                                 &symbols.glyphs[glyphs.start as usize..glyphs.end as usize],
                                 &values,
                                 opacity,
+                                &mut self.stretch,
                             ) {
                                 seen_flips.insert(drawn.id, now);
                             }
@@ -421,6 +520,7 @@ fn page_rank(page: AtlasPage) -> (u8, u16) {
 }
 
 /// A symbol in a placement pass.
+#[derive(Clone)]
 struct Entry {
     layer: u32,
     sort_key: f32,
@@ -429,15 +529,35 @@ struct Entry {
     zoom_distance: u8,
     tile: u32,
     symbol: u32,
-    /// Its collision shapes, once projected; `None` when it can't be shown (behind the camera, off its line).
-    shapes: Option<EntryShapes>,
+    /// Its collision shapes at the pass's camera.
+    shapes: EntryShapes,
 }
 
+impl Entry {
+    /// The placement order as one number, smallest first: topmost layer, sort key, placed longest (the pass it was
+    /// placed since; one placed since pass 2³² or later ranks as never placed, which takes over two years of passes
+    /// at 60 Hz), id, and the tile's distance from the view's zoom.
+    fn priority(&self) -> u128 {
+        let layer = u16::MAX - u16::try_from(self.layer).unwrap_or(u16::MAX);
+        // `f32::total_cmp`'s order as unsigned bits.
+        let bits = self.sort_key.to_bits();
+        let sort_key = if bits >> 31 == 1 { !bits } else { bits | 1 << 31 };
+        let since = u32::try_from(self.placed_since).unwrap_or(u32::MAX);
+        (u128::from(layer) << 104)
+            | (u128::from(sort_key) << 72)
+            | (u128::from(since) << 40)
+            | (u128::from(self.id) << 8)
+            | u128::from(self.zoom_distance)
+    }
+}
+
+#[derive(Clone)]
 struct EntryShapes {
     text: Option<TextShape>,
     icon: Option<CollisionBox>,
 }
 
+#[derive(Clone)]
 enum TextShape {
     Boxes(std::ops::Range<usize>),
     Circles(std::ops::Range<usize>),
@@ -556,60 +676,82 @@ fn segment_angle(path: &[[f64; 2]], segment: usize) -> f64 {
     (b[1] - a[1]).atan2(b[0] - a[0])
 }
 
-/// The point `distance` px along `path` from `anchor` (on segment `segment`), forward or (negative) backward, and the
-/// path's forward direction there (a unit vector). `None` past either end.
-fn along(path: &[[f64; 2]], segment: usize, anchor: [f64; 2], distance: f64) -> Option<([f64; 2], [f64; 2])> {
-    let unit = |a: [f64; 2], b: [f64; 2]| {
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let length = dx.hypot(dy);
-        (length > 0.0).then(|| ([dx / length, dy / length], length))
-    };
-    let mut remaining = distance.abs();
-    if distance >= 0.0 {
-        let mut from = anchor;
-        for i in segment..path.len() - 1 {
-            let to = path[i + 1];
-            if let Some((dir, length)) = unit(from, to) {
-                if remaining <= length {
-                    return Some(([from[0] + dir[0] * remaining, from[1] + dir[1] * remaining], dir));
-                }
-                remaining -= length;
+/// Walks `path` from `anchor` (on segment `segment`), forward or backward, calling `at` with the point each of
+/// `distances` px (ascending) along it. False if the path ends before the last one.
+fn walk(
+    path: &[[f64; 2]],
+    segment: usize,
+    anchor: [f64; 2],
+    forward: bool,
+    distances: impl Iterator<Item = f64>,
+    mut at: impl FnMut([f64; 2]),
+) -> bool {
+    // The vertex the walk heads for.
+    let mut next = if forward { segment + 1 } else { segment.min(path.len().saturating_sub(2)) };
+    let mut from = anchor;
+    let mut travelled = 0.0;
+    for distance in distances {
+        loop {
+            let Some(&to) = path.get(next) else { return false };
+            let length = (to[0] - from[0]).hypot(to[1] - from[1]);
+            if length > 0.0 && travelled + length >= distance {
+                let t = (distance - travelled) / length;
+                at([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t]);
+                break;
             }
+            travelled += length;
             from = to;
-        }
-    } else {
-        let mut from = anchor;
-        for i in (0..=segment.min(path.len() - 2)).rev() {
-            let to = path[i];
-            if let Some((dir, length)) = unit(from, to) {
-                if remaining <= length {
-                    return Some(([from[0] + dir[0] * remaining, from[1] + dir[1] * remaining], [-dir[0], -dir[1]]));
-                }
-                remaining -= length;
+            if forward {
+                next += 1;
+            } else if let Some(previous) = next.checked_sub(1) {
+                next = previous;
+            } else {
+                return false;
             }
-            from = to;
         }
     }
-    None
+    true
 }
 
-/// Collision shapes of one symbol at the current camera, in logical px, or `None` if it can't be shown.
-#[allow(clippy::too_many_arguments)]
-fn collision_shapes(
-    shapes: &mut Shapes,
-    paths: &mut PathCache,
-    input: &FrameInput<'_>,
-    tile: &DrawnTile<'_>,
+/// One symbol to find collision shapes for.
+struct Place<'p, 'a> {
+    input: &'p FrameInput<'a>,
+    /// Where shapes can be placed: the viewport grown by placement's margin, `[min_x, min_y, max_x, max_y]`.
+    area: [f64; 4],
+    tile: &'p DrawnTile<'a>,
     tile_index: u32,
-    symbol: &level_core::symbol::Symbol,
-    layer: &LayerFrame<'_>,
-    values: &Values,
-) -> Option<EntryShapes> {
+    symbol: &'p level_core::symbol::Symbol,
+    layer: &'p LayerFrame<'a>,
+    values: &'p Values,
+}
+
+/// Collision shapes of one symbol at the current camera, in logical px, or `None` if it can't be shown (or is so far
+/// beyond the placement area that none of it could be placed).
+fn collision_shapes(shapes: &mut Shapes, paths: &mut PathCache, place: &Place<'_, '_>) -> Option<EntryShapes> {
+    let Place { input, area, tile, tile_index, symbol, layer, values } = *place;
     let transform = input.transform;
     let anchor = project(transform, tile.tile, symbol.anchor)?;
     let symbols = tile.symbols();
+    let padding = f64::from(values.padding);
+    let size = f64::from(values.text_size);
+    let icon_entry = symbol.icon.as_ref().and_then(|icon| Some((icon, input.icons.get(icon.id)?)));
+    let icon_bounds = icon_entry.map(|(icon, entry)| icon_bounds(icon, &entry, f64::from(values.icon_size)));
     let line = match &symbol.line {
-        Some(line) => Some((paths.project(transform, tile_index, tile, line.path.clone())?, line.segment as usize)),
+        Some(line) => {
+            // A line label reaches no further from its anchor than half its length (it runs along the line), nor
+            // its icon further than its box's far corner: past that beyond the area, its line needn't be projected.
+            let text_reach = match &symbol.text {
+                Some(SymbolText::Line { width_em, .. }) => f64::from(*width_em) * size / 2.0 + size,
+                _ => 0.0,
+            };
+            let icon_reach = icon_bounds.map_or(0.0, |b| b[0].abs().max(b[2].abs()).hypot(b[1].abs().max(b[3].abs())));
+            let reach = text_reach.max(icon_reach) + padding;
+            let [x, y] = anchor;
+            if x < area[0] - reach || y < area[1] - reach || x > area[2] + reach || y > area[3] + reach {
+                return None;
+            }
+            Some((paths.project(transform, tile_index, tile, line.path.clone())?, line.segment as usize))
+        }
         None => None,
     };
     let base_angle = match (&line, layer.map_aligned) {
@@ -617,14 +759,10 @@ fn collision_shapes(
         (None, true) => -transform.camera().bearing.to_radians(),
         _ => 0.0,
     };
-    let padding = f64::from(values.padding);
-    let icon = symbol.icon.as_ref().and_then(|icon| {
-        let entry = input.icons.get(icon.id)?;
-        let bounds = icon_bounds(icon, &entry, f64::from(values.icon_size));
+    let icon = icon_entry.zip(icon_bounds).map(|((icon, _), bounds)| {
         let angle = base_angle + f64::from(icon.rotate).to_radians();
-        Some(turned_box(bounds, angle, padding, anchor))
+        turned_box(bounds, angle, padding, anchor)
     });
-    let size = f64::from(values.text_size);
     let text = match &symbol.text {
         Some(SymbolText::Point { variants }) => {
             let start = shapes.boxes.len();
@@ -651,17 +789,43 @@ fn collision_shapes(
             let radius = size / 2.0 + padding;
             let start = shapes.circles.len();
             let steps = ((2.0 * half) / (radius * CIRCLE_SPACING)).ceil().max(1.0) as usize;
-            for step in 0..=steps {
-                let at = -half + 2.0 * half * step as f64 / steps as f64;
-                // A label running off its projected line can't be shown.
-                let (point, _) = along(path, segment, anchor, at)?;
-                shapes.circles.push(CollisionCircle::new([point[0] as f32, point[1] as f32], radius as f32));
+            let at = |step: usize| -half + 2.0 * half * step as f64 / steps as f64;
+            // Circles from the anchor out: backwards to the label's start (then put in order), then forwards to its
+            // end, each way in one walk along the line. A label running off its projected line can't be shown.
+            let circle = |p: [f64; 2]| CollisionCircle::new([p[0] as f32, p[1] as f32], radius as f32);
+            let first_ahead = (0..=steps).find(|&step| at(step) >= 0.0).unwrap_or(steps + 1);
+            let behind = (0..first_ahead).rev().map(|step| -at(step));
+            if !walk(path, segment, anchor, false, behind, |p| shapes.circles.push(circle(p))) {
+                shapes.circles.truncate(start);
+                return None;
+            }
+            shapes.circles[start..].reverse();
+            if !walk(path, segment, anchor, true, (first_ahead..=steps).map(at), |p| shapes.circles.push(circle(p))) {
+                shapes.circles.truncate(start);
+                return None;
             }
             Some(TextShape::Circles(start..shapes.circles.len()))
         }
         None => None,
     };
-    if text.is_none() && icon.is_none() {
+    // Nothing to place, or all of it beyond the area (placement would find the same, after sorting it).
+    let beyond = |b: &CollisionBox| {
+        f64::from(b.max[0]) < area[0]
+            || f64::from(b.max[1]) < area[1]
+            || f64::from(b.min[0]) > area[2]
+            || f64::from(b.min[1]) > area[3]
+    };
+    let text_beyond = match &text {
+        Some(TextShape::Boxes(range)) => shapes.boxes[range.clone()].iter().all(beyond),
+        Some(TextShape::Circles(range)) => shapes.circles[range.clone()].iter().all(|c| beyond(&c.bounds())),
+        None => true,
+    };
+    if text_beyond && icon.as_ref().is_none_or(beyond) {
+        match text {
+            Some(TextShape::Boxes(range)) => shapes.boxes.truncate(range.start),
+            Some(TextShape::Circles(range)) => shapes.circles.truncate(range.start),
+            None => {}
+        }
         return None;
     }
     Some(EntryShapes { text, icon })
@@ -805,9 +969,63 @@ struct LineText<'a> {
     width_em: f32,
 }
 
+/// The stretch of a projected line around an anchor, for finding points by their distance from it: the vertices from
+/// `reach` before the anchor (or further) to `reach` past it, with the anchor, each with its signed distance along the
+/// line (ascending), and at least one segment each way. Zero-length segments are left out. False if the line ends
+/// sooner either way.
+fn stretch(
+    path: &[[f64; 2]],
+    segment: usize,
+    anchor: [f64; 2],
+    reach: f64,
+    out: &mut Vec<([f64; 2], f64)>,
+) -> bool {
+    out.clear();
+    // Backwards from the anchor (reversed below), then forwards.
+    let mut from = anchor;
+    let mut travelled = 0.0;
+    let mut next = Some(segment.min(path.len().saturating_sub(2)));
+    while travelled < reach || travelled == 0.0 {
+        let Some(&to) = next.and_then(|i| path.get(i)) else { return false };
+        let length = (to[0] - from[0]).hypot(to[1] - from[1]);
+        if length > 0.0 {
+            travelled += length;
+            out.push((to, -travelled));
+            from = to;
+        }
+        next = next.and_then(|i| i.checked_sub(1));
+    }
+    out.reverse();
+    out.push((anchor, 0.0));
+    (from, travelled) = (anchor, 0.0);
+    let mut next = segment + 1;
+    while travelled < reach || travelled == 0.0 {
+        let Some(&to) = path.get(next) else { return false };
+        let length = (to[0] - from[0]).hypot(to[1] - from[1]);
+        if length > 0.0 {
+            travelled += length;
+            out.push((to, travelled));
+            from = to;
+        }
+        next += 1;
+    }
+    true
+}
+
+/// The point `distance` along a [`stretch`] from its anchor, and the line's forward direction there (a unit vector).
+fn stretch_at(stretch: &[([f64; 2], f64)], distance: f64) -> ([f64; 2], [f64; 2]) {
+    // The segment holding the distance (clamped to the stretch, which covers every distance asked for).
+    let i = stretch.partition_point(|&(_, d)| d <= distance).clamp(1, stretch.len() - 1);
+    let ((a, da), (b, db)) = (stretch[i - 1], stretch[i]);
+    let length = db - da;
+    let dir = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+    let t = distance - da;
+    ([a[0] + dir[0] * t, a[1] + dir[1] * t], dir)
+}
+
 /// Draws a line label's glyphs along its projected line, turned over if it would read upside down (with
 /// hysteresis: `flipped` is how it was drawn last frame). Returns how it was drawn, or `None` if it doesn't fit on the
-/// line on screen.
+/// line on screen. `scratch` holds the line's stretch.
 #[allow(clippy::too_many_arguments)]
 fn draw_line_text(
     out: &mut Output<'_>,
@@ -818,27 +1036,32 @@ fn draw_line_text(
     glyphs: &[level_core::symbol::SymbolGlyph],
     values: &Values,
     opacity: SymbolOpacity,
+    scratch: &mut Vec<([f64; 2], f64)>,
 ) -> Option<bool> {
     let size = f64::from(values.text_size);
     let half = f64::from(text.width_em) * size / 2.0;
+    // Glyph centres: across the line (y), and along it from the anchor (x).
+    let center = |glyph: &level_core::symbol::SymbolGlyph| {
+        let r = glyph.rect_em.map(|v| f64::from(v) * size);
+        ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0)
+    };
+    let reach = glyphs.iter().filter(|g| !g.atlas.is_empty()).fold(half, |reach, g| reach.max(center(g).0.abs()));
+    if !stretch(text.path, text.segment, text.anchor, reach, scratch) {
+        return None;
+    }
     // Which way the label reads on screen: from its start to its end.
-    let (start, _) = along(text.path, text.segment, text.anchor, -half)?;
-    let (end, _) = along(text.path, text.segment, text.anchor, half)?;
+    let (start, _) = stretch_at(scratch, -half);
+    let (end, _) = stretch_at(scratch, half);
     let direction = (end[1] - start[1]).atan2(end[0] - start[0]).abs();
     let limit = if flipped { FRAC_PI_2 - UPRIGHT_HYSTERESIS } else { FRAC_PI_2 + UPRIGHT_HYSTERESIS };
     let flip = direction > limit;
-    let first = out.sorted.len();
     for glyph in glyphs {
         if glyph.atlas.is_empty() {
             continue;
         }
-        let r = glyph.rect_em.map(|v| f64::from(v) * size);
-        let (x, y) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+        let (x, y) = center(glyph);
         // Turned over, the label runs backwards along the line and its glyphs are upside down relative to it.
-        let Some((point, dir)) = along(text.path, text.segment, text.anchor, if flip { -x } else { x }) else {
-            out.sorted.truncate(first);
-            return None;
-        };
+        let (point, dir) = stretch_at(scratch, if flip { -x } else { x });
         let dir = if flip { [-dir[0], -dir[1]] } else { dir };
         // Across the line: y down is to the right of the reading direction.
         let normal = [-dir[1], dir[0]];
@@ -851,7 +1074,7 @@ fn draw_line_text(
     Some(flip)
 }
 
-/// The symbol layers shown this frame, by style layer index.
+/// The style's symbol layers this frame, by style layer index.
 struct Layers<'s> {
     layers: FxHashMap<u32, LayerFrame<'s>>,
 }
@@ -863,24 +1086,34 @@ impl<'s> Layers<'s> {
         let document = input.style.style.document();
         let mut layers = FxHashMap::default();
         for compiled in &input.style.layers {
-            if !matches!(compiled.draw, DrawKind::Symbol { .. }) || zoom < compiled.min_zoom || zoom >= compiled.max_zoom {
+            if !matches!(compiled.draw, DrawKind::Symbol { .. }) {
                 continue;
             }
             let Some(style_layer) = document.layers().get(compiled.index as usize) else { continue };
             let LayerKind::Symbol(symbol) = &style_layer.kind else { continue };
-            layers.insert(compiled.index, LayerFrame::new(symbol, &cx, zoom));
+            let mut frame = LayerFrame::new(symbol, &cx, zoom);
+            frame.in_range = zoom >= compiled.min_zoom && zoom < compiled.max_zoom;
+            layers.insert(compiled.index, frame);
         }
         Self { layers }
     }
 
+    /// A layer, to draw what it has placed or is fading out.
     fn get(&self, layer: u32) -> Option<&LayerFrame<'s>> {
         self.layers.get(&layer)
+    }
+
+    /// A layer shown at this zoom, whose symbols are placed.
+    fn placeable(&self, layer: u32) -> Option<&LayerFrame<'s>> {
+        self.layers.get(&layer).filter(|l| l.in_range)
     }
 }
 
 /// A symbol layer's values this frame, where they're the same for every feature.
 struct LayerFrame<'s> {
     symbol: &'s SymbolLayer,
+    /// The zoom is in the layer's range: its symbols are placed. Outside it, those drawn fade out.
+    in_range: bool,
     zoom: f64,
     map_aligned: bool,
     allow_overlap: bool,
@@ -963,6 +1196,7 @@ impl<'s> LayerFrame<'s> {
         };
         Self {
             symbol,
+            in_range: true,
             zoom,
             map_aligned,
             allow_overlap: layout.allow_overlap,
