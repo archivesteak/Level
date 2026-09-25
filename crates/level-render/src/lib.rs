@@ -6,7 +6,12 @@ pub mod context;
 pub mod map;
 pub mod target;
 
-pub use arena::{GeometryAllocator, GeometryArena, PreparedMesh, TileMesh};
-pub use context::{BackendChoice, COLOR_FORMAT, DEPTH_FORMAT, GpuCaps, GpuContext, GpuError, GpuOptions};
-pub use map::{Frame, FrameTile, LayerDraw, MAX_FRAME_TILES, MapRenderer, Pipelines, TILE_EXTENT, TileDraw};
+pub use arena::{GeometryAllocator, GeometryArena, MeshKind, PreparedMesh, TileMesh};
+pub use context::{
+    BackendChoice, COLOR_FORMAT, DEPTH_FORMAT, FirstInstance, GpuCaps, GpuContext, GpuError, GpuOptions, TileIndex,
+};
+pub use map::{
+    Dash, FillPaint, Frame, FrameTile, LayerDraw, LinePaint, MAX_FRAME_TILES, MAX_PALETTE_COLORS, MapRenderer,
+    Pipelines, TILE_EXTENT, TileDraw,
+};
 pub use target::{Acquired, FrameViews, Image, OffscreenTarget, SurfaceFrame, SurfaceTarget};

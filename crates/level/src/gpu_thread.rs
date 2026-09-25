@@ -17,14 +17,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use level_core::bucket::{BuildSpec, Builder, MeshKind, Part};
+use level_core::bucket::{BuildSpec, Builder, Part};
 use level_geo::{
     Camera, CameraController, CubicBezier, DVec2, Easing, PlatformGesture, Pointer, TileCoverOptions, TileId,
     TouchEvent, TouchKind, Transform, Viewport,
 };
 use level_render::{
     Acquired, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image, LayerDraw,
-    MapRenderer, OffscreenTarget, Pipelines, SurfaceTarget, TILE_EXTENT, TileDraw,
+    MapRenderer, MeshKind as RenderMesh, OffscreenTarget, Pipelines, SurfaceTarget, TILE_EXTENT, TileDraw,
 };
 use level_style::Palette;
 use parking_lot::Mutex;
@@ -35,7 +35,7 @@ use crate::loader::{Build, Done, LoadHandle, LoadRequest, Loaded};
 use crate::source::{self, Resolved};
 use crate::style::{CompiledStyle, DrawKind, LayerUniforms, MapStyle, SourceTiles};
 use crate::surface::SurfaceSource;
-use crate::tiles::{BuiltTile, GpuUploader, TileSet, UploadBudget, View};
+use crate::tiles::{BuiltTile, GpuUploader, ReadyTile, TileSet, UploadBudget, View};
 
 /// The background before a style says otherwise: Level Light's land colour.
 const DEFAULT_BACKGROUND: [f32; 4] = [0.953, 0.953, 0.953, 1.0];
@@ -585,9 +585,14 @@ fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, eval_zoom: u8)
         let buckets = BUILDER
             .with(|builder| builder.borrow_mut().build(&spec, bytes, f64::from(eval_zoom)))
             .map_err(|e| e.to_string())?;
-        let layers = buckets.layers.into_iter().filter(|r| r.part == Part::Fill && r.kind == MeshKind::Fill).collect();
-        let mesh = allocator.prepare_fill(buckets.fill.vertices, buckets.fill.indices);
-        Ok(BuiltTile { mesh, layers, eval_zoom })
+        // In `mesh_index` order.
+        let meshes = Box::new([
+            allocator.prepare(RenderMesh::Fill, buckets.fill.vertices, buckets.fill.indices),
+            allocator.prepare(RenderMesh::FillPaint, buckets.fill_paint.vertices, buckets.fill_paint.indices),
+            allocator.prepare(RenderMesh::Line, buckets.line.vertices, buckets.line.indices),
+            allocator.prepare(RenderMesh::LinePaint, buckets.line_paint.vertices, buckets.line_paint.indices),
+        ]);
+        Ok(BuiltTile { meshes, layers: buckets.layers, eval_zoom })
     })
 }
 
@@ -888,58 +893,108 @@ fn encode(
 ) {
     let Scene { controller, style, palette, sources, background, pixel_ratio } = *scene;
     let transform = controller.transform();
-    let zoom = transform.camera().zoom as f32;
+    let zoom = transform.camera().zoom;
     // Frame tiles, one clip group per source.
     let mut tiles: Vec<FrameTile> = Vec::new();
+    let mut ready: Vec<&ReadyTile> = Vec::new();
     let mut groups: Vec<Range<u32>> = Vec::with_capacity(sources.len());
     for source in sources {
         let start = tiles.len() as u32;
-        for (tile, ready) in source.tiles.draw_list() {
+        for (tile, built) in source.tiles.draw_list() {
             let offset = transform.tile_offset(tile);
             tiles.push(FrameTile {
                 offset: [offset.x as f32, offset.y as f32],
                 px_per_unit: transform.pixels_per_tile_unit(tile, TILE_EXTENT) as f32,
-                mesh: ready.mesh.as_ref(),
             });
+            ready.push(built);
         }
         groups.push(start..tiles.len() as u32);
     }
+    let colors: Vec<[f32; 4]> = palette.iter().map(|(_, color)| color.to_array()).collect();
     let mut layers: Vec<LayerDraw> = Vec::new();
     let mut style_clear = None;
     if let Some(style) = style {
-        let zoom = f64::from(zoom);
         for (i, layer) in style.layers.iter().enumerate() {
             if zoom < layer.min_zoom || zoom >= layer.max_zoom {
                 continue;
             }
-            let uniforms = style.uniforms(layer, zoom, zoom.floor(), palette);
-            match (layer.draw, uniforms) {
-                // The bottom background is the clear colour when it's opaque.
-                (DrawKind::Background, LayerUniforms::Background(color)) if i == 0 && color[3] >= 1.0 => {
-                    style_clear = Some(color);
+            let uniforms =
+                |eval_zoom: Option<u8>| style.uniforms(layer, zoom, eval_zoom.map_or(zoom.floor(), f64::from), palette);
+            let split = layer.samples_zoom;
+            match layer.draw {
+                DrawKind::Background => {
+                    // The map's own background overrides the style's bottom one.
+                    if i == 0 && background.is_some() {
+                        continue;
+                    }
+                    let LayerUniforms::Background(color) = uniforms(None) else { continue };
+                    // The bottom background is the clear colour when it's opaque.
+                    if i == 0 && color[3] >= 1.0 {
+                        style_clear = Some(color);
+                    } else if color[3] > 0.0 {
+                        layers.push(LayerDraw::Background { color });
+                    }
                 }
-                (DrawKind::Fill { source, per_feature: false, .. }, LayerUniforms::Fill { fill, .. }) => {
+                DrawKind::Fill { source, outline, .. } => {
                     let Some(group) = groups.get(source) else { continue };
-                    let [r, g, b, a] = fill.color;
-                    let color = [r, g, b, a * fill.opacity];
-                    let draws = sources[source]
-                        .tiles
-                        .draw_list()
-                        .enumerate()
-                        .filter_map(|(i, (_, ready))| {
-                            let range = ready.layer(layer.index)?;
-                            Some(TileDraw { tile: group.start + i as u32, indices: range.indices.clone() })
-                        })
-                        .collect();
-                    layers.push(LayerDraw::Fill { group: source as u32, color, draws });
+                    for (eval_zoom, draws) in part_draws(&ready, group, layer.index, Part::Fill, split) {
+                        if let LayerUniforms::Fill { fill, .. } = uniforms(eval_zoom) {
+                            layers.push(LayerDraw::Fill { group: source as u32, paint: fill, draws });
+                        }
+                    }
+                    if outline.is_some() {
+                        for (eval_zoom, draws) in part_draws(&ready, group, layer.index, Part::Outline, split) {
+                            if let LayerUniforms::Fill { outline: Some(paint), .. } = uniforms(eval_zoom) {
+                                layers.push(LayerDraw::Line { group: source as u32, paint, draws });
+                            }
+                        }
+                    }
                 }
-                // Lines, outlines, per-feature paint and translucent backgrounds need the L2 renderer.
-                _ => {}
+                DrawKind::Line { source, .. } => {
+                    let Some(group) = groups.get(source) else { continue };
+                    for (eval_zoom, draws) in part_draws(&ready, group, layer.index, Part::Line, split) {
+                        if let LayerUniforms::Line(paint) = uniforms(eval_zoom) {
+                            layers.push(LayerDraw::Line { group: source as u32, paint, draws });
+                        }
+                    }
+                }
             }
         }
     }
     let clear = background.or(style_clear).unwrap_or(DEFAULT_BACKGROUND);
-    let frame =
-        Frame { clear, pixel_ratio, world: transform.world_matrix(), tiles: &tiles, groups: &groups, layers: &layers };
+    let frame = Frame {
+        clear,
+        pixel_ratio,
+        world: transform.world_matrix(),
+        palette: &colors,
+        tiles: &tiles,
+        groups: &groups,
+        layers: &layers,
+    };
     renderer.render(ctx, arena, encoder, views, &frame);
+}
+
+/// The draws of `part` of style layer `layer` in the frame tiles `group` (whose builds are `ready`, by frame tile).
+///
+/// When the layer's per-feature paint samples zoom (`split`), its blend factors depend on the zoom each tile was
+/// built at, so the draws come in one list per evaluation zoom; otherwise in one list, keyed `None`.
+fn part_draws<'a>(
+    ready: &[&'a ReadyTile],
+    group: &Range<u32>,
+    layer: u32,
+    part: Part,
+    split: bool,
+) -> Vec<(Option<u8>, Vec<TileDraw<'a>>)> {
+    let mut lists: Vec<(Option<u8>, Vec<TileDraw<'a>>)> = Vec::new();
+    for tile in group.clone() {
+        let built = ready[tile as usize];
+        let Some((mesh, range)) = built.part(layer, part) else { continue };
+        let key = split.then_some(built.eval_zoom);
+        let draw = TileDraw { tile, mesh, indices: range.indices.clone() };
+        match lists.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, draws)) => draws.push(draw),
+            None => lists.push((key, vec![draw])),
+        }
+    }
+    lists
 }

@@ -2,6 +2,7 @@
 //! through the fetcher, loader, workers, tile set and renderer, come back with `Map::snapshot`, and input goes through
 //! the same calls hosts make. Each test saves what it drew under Cargo's test temp folder.
 
+use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -342,6 +343,257 @@ fn snapshot_of(engine: &Engine, style: MapStyle, name: &str) -> Image {
     map.resize(SIZE, SIZE, 1.0);
     map.set_style(style);
     snapshot(&map, name)
+}
+
+/// `layers` over the fixture source, above a background of `@land`. Colours are palette tokens with a `dark` theme.
+fn fixture_style(layers: &str) -> MapStyle {
+    let head = r##"{
+      "version": 1,
+      "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+      "colors": { "land": "#ffffff", "road": "#000000", "water": "#0000ff", "building": "#ff0000", "edge": "#00ff00" },
+      "themes": {
+        "dark": { "land": "#000000", "road": "#ffffff", "water": "#000080", "building": "#800000", "edge": "#008000" }
+      },
+      "layers": [
+        { "id": "land", "type": "background", "color": "@land" },
+    "##;
+    MapStyle::from_jsonc(&[head, layers, "]}"].concat()).expect("valid style")
+}
+
+/// A fresh headless map of `style` at `camera`, pictured.
+fn snapshot_at(engine: &Engine, style: MapStyle, camera: Camera, name: &str) -> Image {
+    let map = engine.create_map(camera);
+    map.resize(SIZE, SIZE, 1.0);
+    map.set_style(style);
+    snapshot(&map, name)
+}
+
+/// The most common value of the red channel among pixels that aren't white.
+fn common_red(image: &Image) -> u8 {
+    let mut histogram = [0u32; 256];
+    for p in image.rgba.chunks_exact(4).filter(|p| p[..3] != [255, 255, 255]) {
+        histogram[usize::from(p[0])] += 1;
+    }
+    (0..=255u8).max_by_key(|&v| histogram[usize::from(v)]).expect("256 values")
+}
+
+#[test]
+fn translucent_lines_blend_once_per_pixel() {
+    let engine = engine(Arc::new(Fixtures));
+    // Every street at half opacity. Streets cross and turn, and line geometry overlaps itself inside turns: blended
+    // twice, those pixels would be darker than the rest of the street.
+    let line = r#"{ "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
+                    "color": "@road", "opacity": OPACITY, "width": 8, "join": "JOIN", "cap": "round" }"#;
+    for (name, opacity, join) in [
+        ("lines-translucent", "0.5", "round"),
+        ("lines-translucent-miter", "0.5", "miter"),
+        // Opacity built per feature: the renderer can't tell it's translucent, so it always blends once.
+        ("lines-translucent-per-feature", r#""class == 'no such class' ? 1 : 0.5""#, "round"),
+    ] {
+        let image = snapshot_of(&engine, fixture_style(&line.replace("OPACITY", opacity).replace("JOIN", join)), name);
+        let street = common_red(&image);
+        assert!((100..=200).contains(&street), "{name}: half-black streets over white: {street}");
+        let streets = image.rgba.chunks_exact(4).filter(|p| p[0] == street).count();
+        assert!(streets * 20 > (SIZE * SIZE) as usize, "{name}: only {streets} px of street");
+        let darkest = image.rgba.chunks_exact(4).map(|p| p[0]).min().expect("pixels");
+        assert!(darkest + 1 >= street, "{name}: {darkest} is darker than a street ({street}): blended twice");
+        assert!(image.rgba.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]), "{name}: greys only");
+    }
+}
+
+#[test]
+fn per_feature_paint_draws_like_per_frame_paint() {
+    let engine = engine(Arc::new(Fixtures));
+    // The same paint as per-frame values, and built into the vertices (reading `class` makes it per feature): palette
+    // colours, zoom-dependent widths (sampled at the tile's zoom and the next, blended per frame) and opacity.
+    let per_frame = r#"
+        { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "@water" },
+        { "id": "buildings", "type": "fill", "source": "fixtures", "source_layer": "building", "color": "@building",
+          "opacity": 0.8, "outline_color": "@edge", "outline_width": "interpolate(linear, zoom, 14 => 1, 16 => 3)" },
+        { "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation", "color": "@road",
+          "width": "interpolate(linear, zoom, 14 => 2, 16 => 12)", "opacity": 0.9, "join": "round", "cap": "round" }"#;
+    let per_feature = r#"
+        { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water",
+          "color": "class == 'no such class' ? @road : @water" },
+        { "id": "buildings", "type": "fill", "source": "fixtures", "source_layer": "building",
+          "color": "class == 'no such class' ? @road : @building", "opacity": "class == 'no such class' ? 1 : 0.8",
+          "outline_color": "class == 'no such class' ? @road : @edge",
+          "outline_width": "class == 'no such class' ? 9 : interpolate(linear, zoom, 14 => 1, 16 => 3)" },
+        { "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
+          "color": "class == 'no such class' ? @water : @road",
+          "width": "class == 'no such class' ? 20 : interpolate(linear, zoom, 14 => 2, 16 => 12)",
+          "opacity": "class == 'no such class' ? 1 : 0.9", "join": "round", "cap": "round" }"#;
+    // At z14.5 the z14 tiles blend their samples halfway; at z15.5 they're over-zoomed and rebuilt for z15.
+    for (zoom, name) in [(14.5, "z14.5"), (15.5, "z15.5")] {
+        let camera = Camera::new(downtown().center, zoom);
+        let expected = snapshot_at(&engine, fixture_style(per_frame), camera, &format!("paint-per-frame-{name}"));
+        let actual = snapshot_at(&engine, fixture_style(per_feature), camera, &format!("paint-per-feature-{name}"));
+        let share = agreement(&actual, 2, |x, y| Some(pixel(&expected, x, y)));
+        assert!(share > 0.998, "{name}: only {:.3}% of pixels agree", share * 100.0);
+        // Water, streets (0.9 black over whatever is below) and building outlines all show.
+        // (The river is out of view at z15.5.)
+        assert!(zoom > 15.0 || count(&actual, WATER) * 50 > (SIZE * SIZE) as usize, "{name}: water");
+        let streets = actual.rgba.chunks_exact(4).filter(|p| p[0] < 40 && p[1] < 40 && p[2] < 40).count();
+        assert!(streets * 50 > (SIZE * SIZE) as usize, "{name}: only {streets} px of street");
+        // Outlines are 1.25–2.75 px wide, antialiased over the buildings' pink: count mostly green pixels.
+        let outlines = actual.rgba.chunks_exact(4).filter(|p| p[1] > 180 && p[0] < 128).count();
+        assert!(outlines * 200 > (SIZE * SIZE) as usize, "{name}: only {outlines} px of building outline");
+    }
+
+    // Tokens chosen per feature keep following the palette: in the dark theme, both draw the dark colours.
+    let map = |style, name: &str| {
+        let map = engine.create_map(downtown());
+        map.resize(SIZE, SIZE, 1.0);
+        map.set_style(style);
+        map.set_theme(Some("dark"), false);
+        snapshot(&map, name)
+    };
+    let expected = map(fixture_style(per_frame), "paint-per-frame-dark");
+    let actual = map(fixture_style(per_feature), "paint-per-feature-dark");
+    let share = agreement(&actual, 2, |x, y| Some(pixel(&expected, x, y)));
+    assert!(share > 0.998, "dark: only {:.3}% of pixels agree", share * 100.0);
+    assert_eq!(pixel(&actual, SIZE - 2, SIZE - 2), [0, 0, 128], "dark water");
+
+    // And features do get their own paint: minor streets in one colour, the others in another.
+    let split = fixture_style(
+        r#"{ "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
+             "color": "class == 'minor' ? @water : @building", "width": 4 }"#,
+    );
+    let image = snapshot_of(&engine, split, "paint-by-class");
+    for (color, what) in [(WATER, "minor streets"), (BUILDING, "other streets")] {
+        let n = count(&image, color);
+        assert!(n * 100 > (SIZE * SIZE) as usize, "{what}: only {n} px");
+    }
+}
+
+#[test]
+fn dashes_draw_part_of_each_line() {
+    let engine = engine(Arc::new(Fixtures));
+    let streets = |dash: &str| {
+        fixture_style(&format!(
+            r#"{{ "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
+                  "color": "@road", "width": 4 {dash} }}"#
+        ))
+    };
+    let solid = snapshot_of(&engine, streets(""), "dash-solid");
+    let dashed = snapshot_of(&engine, streets(r#", "dasharray": [2, 2]"#), "dash-2-2");
+    let sparse = snapshot_of(&engine, streets(r#", "dasharray": [1, 5]"#), "dash-1-5");
+    let ink = |image: &Image| image.rgba.chunks_exact(4).filter(|p| p[0] < 128).count() as f64;
+    let (solid_ink, dashed_ink, sparse_ink) = (ink(&solid), ink(&dashed), ink(&sparse));
+    assert!(solid_ink > f64::from(SIZE * SIZE) / 50.0, "streets: {solid_ink} px");
+    // Half of each street is dash, and a sixth with [1, 5]. More in practice: every line starts with a dash, and many
+    // street segments at this zoom are only a few dashes long; crossings add other streets' dashes to gaps.
+    let (half, sixth) = (dashed_ink / solid_ink, sparse_ink / solid_ink);
+    let report = format!("[2, 2] inks {:.1}%, [1, 5] {:.1}% of the solid streets", half * 100.0, sixth * 100.0);
+    assert!((0.45..0.75).contains(&half) && (0.15..0.45).contains(&sixth), "{report}");
+    assert!(sixth < half * 0.7, "{report}");
+    // Dashes lie on the streets.
+    let on_streets = (0..SIZE)
+        .flat_map(|y| (0..SIZE).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&dashed, x, y)[0] < 128)
+        .filter(|&(x, y)| pixel(&solid, x, y)[0] < 200)
+        .count() as f64;
+    assert!(
+        on_streets / dashed_ink > 0.999,
+        "{:.2}% of dash pixels are off the streets",
+        100.0 - 100.0 * on_streets / dashed_ink
+    );
+}
+
+#[test]
+fn backgrounds_above_the_bottom_cover_the_layers_below() {
+    let engine = engine(Arc::new(Fixtures));
+    let style = fixture_style(
+        r#"{ "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "@water" },
+           { "id": "veil", "type": "background", "color": "@road", "opacity": 0.5 }"#,
+    );
+    let image = snapshot_of(&engine, style, "background-veil");
+    // Half black over the white land and over the blue river, everywhere.
+    let [r, g, b] = pixel(&image, SIZE - 2, SIZE - 2);
+    assert!(r == 0 && g == 0 && (100..=200).contains(&b), "veiled water: {:?}", [r, g, b]);
+    let land = pixel(&image, 1, 1);
+    assert!(land[0] == land[1] && land[1] == land[2] && (100..=200).contains(&land[0]), "veiled land: {land:?}");
+    assert!(image.rgba.chunks_exact(4).all(|p| p[0] <= 200 && p[2] <= 200), "nothing escapes the veil");
+}
+
+/// Level Light over the fixtures, as a phone draws it: 2 physical px per dp.
+fn level_light_map(engine: &Engine, zoom: f64) -> Map {
+    let text =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../styles/level-light.jsonc"))
+            .expect("Level Light");
+    let text = text.replace(
+        r#""tilejson": "https://tiles.openfreemap.org/planet""#,
+        r#""tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14"#,
+    );
+    let map = engine.create_map(Camera::new(downtown().center, zoom));
+    map.resize(2 * SIZE, 2 * SIZE, 2.0);
+    map.set_style(MapStyle::from_jsonc(&text).expect("Level Light"));
+    map
+}
+
+fn rgb(hex: u32) -> [u8; 3] {
+    [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8]
+}
+
+#[test]
+fn level_light_and_dark_draw_downtown() {
+    let engine = engine(Arc::new(Fixtures));
+    let map = level_light_map(&engine, 14.5);
+    let light = snapshot(&map, "level-light-z14.5");
+    let total = light.rgba.len() / 4;
+    let share = |image: &Image, hex: u32| count(image, rgb(hex)) as f64 / total as f64;
+    // Old Town: the river, city blocks of buildings, white streets with grey casings.
+    assert_eq!(pixel(&light, 2 * SIZE - 2, 2 * SIZE - 2), rgb(0xcdd1d6), "the Willamette");
+    assert!(share(&light, 0xcdd1d6) > 0.02, "water");
+    assert!(share(&light, 0xe3e3e3) > 0.05, "buildings");
+    assert!(share(&light, 0xffffff) > 0.03, "streets");
+    assert!(share(&light, 0xdadada) + share(&light, 0xcbcbcb) > 0.005, "casings");
+    assert_eq!(snapshot(&map, "level-light-z14.5-again").rgba, light.rgba, "deterministic");
+
+    // Level Dark: each light colour becomes its dark counterpart. Only inside areas of one colour: an antialiased edge
+    // can blend to a token's colour in one theme and not in the other.
+    map.set_theme(Some("dark"), false);
+    let dark = snapshot(&map, "level-dark-z14.5");
+    assert_eq!(pixel(&dark, 2 * SIZE - 2, 2 * SIZE - 2), rgb(0x22272d), "the dark Willamette");
+    let pairs = [
+        (0xf3f3f3, 0x121314), // land
+        (0xcdd1d6, 0x22272d), // water
+        (0xe3e3e3, 0x1f2022), // building
+        (0xdadada, 0x1a1b1d), // casing
+    ];
+    let expected_dark = |x: u32, y: u32| {
+        let before = pixel(&light, x, y);
+        let (xs, ys) =
+            (x.saturating_sub(1)..=(x + 1).min(light.width - 1), y.saturating_sub(1)..=(y + 1).min(light.height - 1));
+        let uniform = ys.into_iter().all(|ny| xs.clone().all(|nx| pixel(&light, nx, ny) == before));
+        let pair = pairs.iter().find(|&&(l, _)| rgb(l) == before);
+        pair.filter(|_| uniform).map(|&(_, d)| rgb(d))
+    };
+    let matched = agreement(&dark, 1, expected_dark);
+    if matched <= 0.99 {
+        // The most common misses: light colour, expected dark colour, actual dark colour.
+        type Miss = ([u8; 3], [u8; 3], [u8; 3]);
+        let mut misses: HashMap<Miss, u32> = HashMap::new();
+        for y in 0..dark.height {
+            for x in 0..dark.width {
+                let actual = pixel(&dark, x, y);
+                if let Some(want) = expected_dark(x, y).filter(|&want| !close(actual, want, 1)) {
+                    *misses.entry((pixel(&light, x, y), want, actual)).or_default() += 1;
+                }
+            }
+        }
+        let mut misses: Vec<_> = misses.into_iter().collect();
+        misses.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        panic!("only {:.2}% took their dark colour; misses: {:?}", matched * 100.0, &misses[..misses.len().min(8)]);
+    }
+    map.set_theme(None, false);
+    assert_eq!(snapshot(&map, "level-light-z14.5-back").rgba, light.rgba);
+
+    // Closer in, past the source's last zoom: tiles are over-zoomed and rebuilt for z16, buildings get outlines.
+    let close = snapshot(&level_light_map(&engine, 16.0), "level-light-z16");
+    assert!(share(&close, 0xe3e3e3) > 0.05, "buildings");
+    assert!(share(&close, 0xd7d7d7) > 0.002, "building outlines");
+    assert!(share(&close, 0xffffff) > 0.05, "streets");
 }
 
 #[test]

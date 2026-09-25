@@ -20,7 +20,7 @@ pub use fetch::{FetchCompletion, FetchRequest, FetchResult, Fetcher, RequestId};
 pub use level_geo::{
     Camera, DVec2, EdgeInsets, GesturePhase, LngLat, PlatformGesture, Pointer, TouchEvent, TouchHistory, TouchKind,
 };
-pub use level_render::{BackendChoice, GpuOptions, Image};
+pub use level_render::{BackendChoice, FirstInstance, GpuOptions, Image};
 pub use level_style::{Diagnostic, Severity, StyleError};
 pub use style::MapStyle;
 pub use surface::{MetalLayer, RawSurface, SurfaceSource, WindowSurface};

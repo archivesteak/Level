@@ -11,22 +11,29 @@
 //! (The first design, one draw per tile per layer with its own buffers, bind group offset and stencil reference,
 //! measured 0.5–2.6 ms here, against 0.12–0.46 ms for these.)
 //!
+//! A second table measures the renderer by layer kind (fills, opaque lines, translucent lines, which draw twice) for
+//! each way of passing the tile to the shader (`TileIndex`): `first_instance`, and the per-draw immediates and uniform
+//! offsets that devices without base instances use.
+//!
 //! Geometry is kept small so the numbers show the CPU cost of encoding and submitting, which is what differs.
-
-// `[0..n]` is one clip group spanning n tiles, not a list of numbers.
-#![allow(clippy::single_range_in_vec_init)]
 //!
 //! Run: `cargo run --release -p level-render --example draw_bench [-- --backend vulkan|gles|dx12|metal]`.
 //! On Android, build it with cargo ndk, `adb push` it and run it from `adb shell`.
 
+// `[0..n]` is one clip group spanning n tiles, not a list of numbers.
+#![allow(clippy::single_range_in_vec_init)]
+
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
+use level_geometry::{LineJoin, LineStyle, LineTessellator, LineVertex};
 use level_render::{
-    BackendChoice, COLOR_FORMAT, Frame, FrameTile, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, LayerDraw,
-    MapRenderer, OffscreenTarget, Pipelines, TILE_EXTENT, TileDraw, TileMesh,
+    BackendChoice, COLOR_FORMAT, FillPaint, FirstInstance, Frame, FrameTile, GeometryAllocator, GeometryArena,
+    GpuContext, GpuOptions, LayerDraw, LinePaint, MapRenderer, MeshKind, OffscreenTarget, Pipelines, TILE_EXTENT,
+    TileDraw, TileMesh,
 };
 use wgpu::util::DeviceExt;
 
@@ -55,8 +62,9 @@ fn main() {
         "{} on {:?}, {}x MSAA, {WIDTH}x{HEIGHT}, {TRIANGLES} triangles per tile-layer, median of {FRAMES} frames",
         ctx.info.name, ctx.info.backend, ctx.caps.sample_count
     );
+    let cell = |(cpu, total): (Duration, Duration)| format!("{:>6.3} / {:>6.3}", ms(cpu), ms(total));
     let indirect = ctx.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
-    println!("encode / frame, ms (CPU to submit / until the GPU is done):");
+    println!("encode / frame, ms (CPU to submit / until the GPU is done), fills:");
     println!(
         "{:>5} {:>6} | {:>15} | {:>15} | {:>15} | {:>15}",
         "tiles", "layers", "renderer", "concatenated", "indirect", "loop"
@@ -65,8 +73,7 @@ fn main() {
         let scene = Scene::new(tiles, layers);
         let production = Production::new(&ctx, &scene);
         let batched = Batched::new(&ctx, &scene);
-        let cell = |(cpu, total): (Duration, Duration)| format!("{:>6.3} / {:>6.3}", ms(cpu), ms(total));
-        let a = measure(&ctx, |encoder| production.encode(&ctx, encoder, &scene));
+        let a = measure(&ctx, |encoder| production.encode(&ctx, encoder, &scene, Layers::Fills));
         let b = measure(&ctx, |encoder| batched.encode(&ctx, encoder, &scene, Mode::Concatenated));
         let c = indirect.then(|| measure(&ctx, |encoder| batched.encode(&ctx, encoder, &scene, Mode::Indirect)));
         let d = measure(&ctx, |encoder| batched.encode(&ctx, encoder, &scene, Mode::Loop));
@@ -82,6 +89,30 @@ fn main() {
         "renderer and loop: {0}×{1} bare draws + 1. concatenated: {1}+1 draws. indirect: {1} multi-draws of {0}.",
         "tiles", "layers"
     );
+    drop(ctx);
+
+    println!("\nrenderer by layer kind and tile index, ms (CPU to submit / until the GPU is done):");
+    println!(
+        "{:>13} {:>5} {:>6} | {:>15} | {:>15} | {:>17}",
+        "tile index", "tiles", "layers", "fills", "lines", "translucent lines"
+    );
+    for first_instance in [FirstInstance::Auto, FirstInstance::Emulate, FirstInstance::EmulateWithUniformOffsets] {
+        let ctx = GpuContext::new(&GpuOptions { backend, first_instance, ..Default::default() }).expect("GPU");
+        let mode = format!("{:?}", ctx.caps.tile_index);
+        for (tiles, layers) in SCENARIOS {
+            let scene = Scene::new(tiles, layers);
+            let production = Production::new(&ctx, &scene);
+            let [fills, lines, translucent] = [Layers::Fills, Layers::Lines, Layers::TranslucentLines]
+                .map(|kind| measure(&ctx, |encoder| production.encode(&ctx, encoder, &scene, kind)));
+            println!(
+                "{mode:>13} {tiles:>5} {layers:>6} | {} | {} | {:>17}",
+                cell(fills),
+                cell(lines),
+                cell(translucent)
+            );
+        }
+    }
+    println!("translucent lines draw each tile-layer twice (see map.rs).");
 }
 
 /// How the batched renderer issues each layer.
@@ -93,6 +124,16 @@ enum Mode {
     Indirect,
     /// One bare `draw_indexed` per tile per layer (the fallback without indirect draws, e.g. GLES 3.0).
     Loop,
+}
+
+/// What the production renderer draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layers {
+    Fills,
+    /// Opaque lines, one pass.
+    Lines,
+    /// Half-transparent lines, which blend once per pixel in two passes.
+    TranslucentLines,
 }
 
 fn ms(d: Duration) -> f64 {
@@ -120,13 +161,22 @@ fn measure(ctx: &GpuContext, mut encode: impl FnMut(&mut wgpu::CommandEncoder)) 
     (cpu[FRAMES / 2], total[FRAMES / 2])
 }
 
-/// A grid of tiles over the target, each with `layers` layers of small triangles.
+/// A grid of tiles over the target, each with `layers` layers of small triangles, and as many layers of short lines.
 struct Scene {
     tiles: u32,
     layers: u32,
     matrices: Vec<[[f32; 4]; 4]>,
     /// Per tile: vertices of all its layers (layer-major).
     vertices: Vec<Vec<[i16; 2]>>,
+    /// Per tile: line geometry of all its layers.
+    lines: Vec<TileLines>,
+}
+
+/// One tile's line geometry: all its layers in one buffer, and each layer's index range.
+struct TileLines {
+    vertices: Vec<LineVertex>,
+    indices: Vec<u32>,
+    layers: Vec<Range<u32>>,
 }
 
 impl Scene {
@@ -159,10 +209,30 @@ impl Scene {
                     .collect()
             })
             .collect();
-        Self { tiles, layers, matrices, vertices }
+        // Lines: per layer, zigzags with round joins adding up to about as many triangles as the fills.
+        let mut tessellator = LineTessellator::new();
+        let style = LineStyle::new(LineJoin::Round, level_geometry::LineCap::Butt);
+        let lines = (0..tiles)
+            .map(|_| {
+                let mut buffers = level_geometry::LineBuffers::new();
+                let layers = (0..layers)
+                    .map(|_| {
+                        let start = buffers.indices.len() as u32;
+                        while buffers.indices.len() as u32 - start < TRIANGLES * 3 {
+                            let (x, y) = (i32::from(next()), i32::from(next()));
+                            let zigzag = [[x, y], [x + 60, y + 40], [x + 120, y], [x + 180, y + 40]];
+                            tessellator.tessellate(&zigzag, false, &style, &mut buffers);
+                        }
+                        start..buffers.indices.len() as u32
+                    })
+                    .collect();
+                TileLines { vertices: buffers.vertices, indices: buffers.indices, layers }
+            })
+            .collect();
+        Self { tiles, layers, matrices, vertices, lines }
     }
 
-    fn layer_indices(&self, layer: u32) -> std::ops::Range<u32> {
+    fn layer_indices(&self, layer: u32) -> Range<u32> {
         let per_layer = TRIANGLES * 3;
         layer * per_layer..(layer + 1) * per_layer
     }
@@ -173,7 +243,8 @@ struct Production {
     target: OffscreenTarget,
     renderer: std::cell::RefCell<MapRenderer>,
     arena: GeometryArena,
-    meshes: Vec<TileMesh>,
+    fills: Vec<TileMesh>,
+    lines: Vec<TileMesh>,
 }
 
 impl Production {
@@ -181,7 +252,7 @@ impl Production {
         let target = OffscreenTarget::new(ctx, WIDTH, HEIGHT);
         let pipelines = Arc::new(Pipelines::new(ctx, target.format()));
         let mut arena = GeometryArena::new(GeometryAllocator::new());
-        let meshes = scene
+        let fills = scene
             .vertices
             .iter()
             .map(|v| {
@@ -190,29 +261,53 @@ impl Production {
                 arena.upload(ctx, prepared)
             })
             .collect();
-        Self { target, renderer: std::cell::RefCell::new(MapRenderer::new(ctx, pipelines)), arena, meshes }
+        let lines = scene
+            .lines
+            .iter()
+            .map(|lines| {
+                let (vertices, indices) = (lines.vertices.clone(), lines.indices.clone());
+                let prepared = arena.allocator().prepare(MeshKind::Line, vertices, indices).expect("triangles");
+                arena.upload(ctx, prepared)
+            })
+            .collect();
+        Self { target, renderer: std::cell::RefCell::new(MapRenderer::new(ctx, pipelines)), arena, fills, lines }
     }
 
-    fn encode(&self, ctx: &GpuContext, encoder: &mut wgpu::CommandEncoder, scene: &Scene) {
+    fn encode(&self, ctx: &GpuContext, encoder: &mut wgpu::CommandEncoder, scene: &Scene, kind: Layers) {
         // The same grid as the other variants, in world px = physical px.
         let columns = (scene.tiles as f32).sqrt().ceil() as u32;
         let rows = scene.tiles.div_ceil(columns);
         let side = (WIDTH as f32 / columns as f32).min(HEIGHT as f32 / rows as f32);
-        let tiles: Vec<FrameTile> = self
-            .meshes
-            .iter()
-            .enumerate()
-            .map(|(t, mesh)| FrameTile {
-                offset: [(t as u32 % columns) as f32 * side, (t as u32 / columns) as f32 * side],
+        let tiles: Vec<FrameTile> = (0..scene.tiles)
+            .map(|t| FrameTile {
+                offset: [(t % columns) as f32 * side, (t / columns) as f32 * side],
                 px_per_unit: side / TILE_EXTENT as f32,
-                mesh: Some(mesh),
             })
             .collect();
+        let color = |l: u32| [0.2 + l as f32 * 0.01, 0.3, 0.4, 1.0];
         let layers: Vec<LayerDraw> = (0..scene.layers)
-            .map(|l| LayerDraw::Fill {
-                group: 0,
-                color: [0.2 + l as f32 * 0.01, 0.3, 0.4, 1.0],
-                draws: (0..scene.tiles).map(|t| TileDraw { tile: t, indices: scene.layer_indices(l) }).collect(),
+            .map(|l| match kind {
+                Layers::Fills => LayerDraw::Fill {
+                    group: 0,
+                    paint: FillPaint::solid(color(l)),
+                    draws: (0..scene.tiles)
+                        .map(|t| TileDraw { tile: t, mesh: &self.fills[t as usize], indices: scene.layer_indices(l) })
+                        .collect(),
+                },
+                Layers::Lines | Layers::TranslucentLines => LayerDraw::Line {
+                    group: 0,
+                    paint: LinePaint {
+                        opacity: if kind == Layers::Lines { 1.0 } else { 0.5 },
+                        ..LinePaint::solid(color(l), 2.0)
+                    },
+                    draws: (0..scene.tiles)
+                        .map(|t| TileDraw {
+                            tile: t,
+                            mesh: &self.lines[t as usize],
+                            indices: scene.lines[t as usize].layers[l as usize].clone(),
+                        })
+                        .collect(),
+                },
             })
             .collect();
         let (sx, sy) = (2.0 / WIDTH as f32, 2.0 / HEIGHT as f32);
@@ -221,6 +316,7 @@ impl Production {
             clear: [0.95, 0.95, 0.95, 1.0],
             pixel_ratio: 1.0,
             world: [[sx, 0.0, 0.0, 0.0], [0.0, -sy, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-1.0, 1.0, 0.0, 1.0]],
+            palette: &[],
             tiles: &tiles,
             groups: &groups,
             layers: &layers,

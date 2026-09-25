@@ -4,26 +4,74 @@
 //!
 //! 1. **Clip prepass**: one instanced draw writes each tile's clip depth over its square. Within a clip group
 //!    (one source), finer tiles are nearer, so where a fallback tile and a finer tile overlap, the finer one wins.
-//! 2. **Layers**, bottom to top. Each tile's part of a layer is one bare draw: its index range in the shared
-//!    [`GeometryArena`], with the tile's index in the frame as the instance index. The shader reads the tile's
-//!    placement and clip depth from the frame's tile table and draws with depth test `Equal`, so a tile's geometry
-//!    (which overhangs its square by the MVT buffer) lands only where that tile won the prepass.
+//! 2. **Layers**, bottom to top. A background covers the target. A fill or line layer draws each tile's part as one
+//!    bare draw: an index range of one of the tile's meshes in the shared [`GeometryArena`], with the tile's index in
+//!    the frame telling the shader where the tile is. The shader reads the tile's placement and clip depth from the
+//!    frame's tile table and draws with depth test `Equal`, so a tile's geometry (which overhangs its square by the
+//!    MVT buffer) lands only where that tile won the prepass.
 //!
-//! Nothing changes between a layer's draws but the index range: no buffers, bind groups or stencil references. This
-//! is what keeps encoding cheap (measured in `examples/draw_bench.rs`).
+//! Between a layer's draws nothing changes but the index range (and the page's buffers when the page changes): no
+//! bind groups or stencil references. This is what keeps encoding cheap (measured in `examples/draw_bench.rs`).
+//!
+//! **Tile index.** A draw passes its tile as `first_instance` where the device honours it ([`TileIndex`]). Where it
+//! doesn't (Metal before Apple3, the iOS simulator, GLES 3.0), each draw sets the tile as an immediate, or as a
+//! dynamic offset into a table of tile numbers, and draws instance 0.
 //!
 //! **Clip depth.** Tile `i` of a group (coarsest first, from 1) gets the Depth16Unorm step `CLIP_BASE − i`, placed a
 //! quarter step above the step value. Whether the GPU rounds or truncates when converting to 16 bits, and whatever
 //! rounding the perspective divide adds when pitched, the stored value is that step exactly, so `Equal` is exact.
+//!
+//! **Paint.** Each layer's paint ([`FillPaint`], [`LinePaint`]) is one uniform block at a dynamic offset. Meshes of the
+//! plain kinds ([`MeshKind::Fill`], [`MeshKind::Line`]) take everything from it; the paint kinds carry per-feature
+//! values at two zoom stops that combine with it as `level_geometry::vertex` describes, blended by the paint's `t`.
+//! Per-feature colours may name palette tokens, whose colours come from the frame's [`Frame::palette`].
+//!
+//! **Translucent lines.** Line geometry overlaps itself on the inside of turns (see `level_geometry`), and a layer's
+//! lines may cross, so a translucent line drawn in one pass would blend twice there. A translucent line layer blends
+//! once per pixel instead (per tile and layer: every pixel belongs to one tile), in two passes over the same draws.
+//! The map is opaque, so the target's alpha is 1 everywhere between layers, and it holds a per-pixel note while the
+//! layer draws:
+//!
+//! 1. Alpha only, blend `min`: each pixel keeps 1 − the highest alpha any of the layer's fragments has there.
+//! 2. Colour × (1 − destination alpha) + destination × destination alpha, and alpha back to 1, which turns every
+//!    later fragment of the layer on that pixel into a no-op.
+//!
+//! The depth and stencil buffers can't do this as well:
+//!
+//! - Depth can't at all. Clipping needs `Equal` against the tile's value, a test with two sides, and a "drawn" marker
+//!   needs the test to fail once the fragment's own value is written. One compare function can't do both: for any
+//!   assignment of per-tile values, a tile's overhanging geometry passes on some other tile's pixels.
+//! - A stencil needs a combined depth-stencil format, and `Depth24PlusStencil8` is float depth on Apple GPUs (and on
+//!   some Vulkan drivers), where pitched clip depths aren't exact, so `Equal` would leave holes. Marking in the
+//!   stencil also keeps the *first* fragment, whose antialiased edge can hide a more opaque fragment of the same layer:
+//!   a faint seam inside every turn. The alpha note keeps the highest coverage, needs no format change and no clears,
+//!   and works on GLES 3.0.
+//!
+//! It costs a second pipeline and the same bare draws again, for translucent line layers only: a layer drawn with
+//! partial alpha (colour alpha × opacity below 1), blur, a width under one physical px at the camera centre, or
+//! per-feature paint (whose opacity isn't known here). Opaque line layers draw in one pass: where they overlap
+//! themselves they blend the same colour over itself, which only shows at a sub-pixel corner. Targets with less than
+//! 8 bits of alpha have no room for the note and draw every line layer in one pass.
+//!
+//! **Line offsets** move each outline vertex along its extrusion (the segment normal, or the miter at a miter tip),
+//! so segments and outward joins are exact. Join hubs have no extrusion and stay on the joint; their fragments get
+//! their distance from the offset line, so the part of the join fan between the joint and the offset line is not
+//! drawn. Square caps recover the segment normal from their extrusion. Two approximations remain, both invisible for
+//! offsets under half the width: round caps shrink to a half disc of radius (half width − |offset|) around the
+//! original endpoint (vanishing into a butt end as the offset grows), and where the offset points to the inside of a
+//! turn the segments overshoot the offset line's joint by about (|offset| − half width) · tan(turn / 2), because
+//! segment vertices don't know the turn. Exact round caps and inner joins would need the geometry to carry each
+//! vertex's segment normal (for example the fan step in spare flag bits).
 
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
 
-use crate::arena::{GeometryArena, TileMesh};
-use crate::context::{DEPTH_FORMAT, GpuContext};
+use crate::arena::{GeometryArena, MeshKind, TileMesh};
+use crate::context::{DEPTH_FORMAT, GpuContext, TileIndex};
 use crate::target::FrameViews;
 
 /// Tile geometry is in tile units with this extent (MVT's default). Other extents are rescaled at build time.
@@ -31,6 +79,9 @@ pub const TILE_EXTENT: u32 = 4096;
 
 /// At most this many tiles per frame: the size of the shader's tile table (16 KiB, the GLES 3.0 uniform limit).
 pub const MAX_FRAME_TILES: usize = 1024;
+
+/// At most this many colours in [`Frame::palette`]: the palette token slots 1–255 (slot 0 is white).
+pub const MAX_PALETTE_COLORS: usize = level_geometry::vertex::MAX_PALETTE_TOKENS;
 
 /// The depth step of clip id 0; clip id `i` uses `CLIP_BASE - i`, so finer tiles (higher ids) are nearer.
 const CLIP_BASE: u32 = 2048;
@@ -48,30 +99,255 @@ struct Globals {
     _pad: [f32; 3],
 }
 
+/// One layer's paint: the shader's `Paint`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct FillPaint {
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct PaintUniform {
+    /// The colour × opacity, premultiplied.
+    premul: [f32; 4],
+    /// The colour, straight alpha.
     color: [f32; 4],
+    /// Zoom-stop blend factors: colour, width, offset, blur.
+    t: [f32; 4],
+    /// Width, offset and blur in dp, and the opacity.
+    line: [f32; 4],
+    /// Dashes as (start, end) pairs, two per row.
+    dash: [[f32; 4]; 4],
+    /// Dash count, period and duty cycle.
+    dash_info: [f32; 4],
+}
+
+impl PaintUniform {
+    fn background(color: [f32; 4]) -> Self {
+        Self { premul: premultiply(color, 1.0), ..Self::default() }
+    }
+
+    fn fill(paint: &FillPaint) -> Self {
+        Self {
+            premul: premultiply(paint.color, paint.opacity),
+            color: paint.color,
+            t: [paint.t, 0.0, 0.0, 0.0],
+            line: [0.0, 0.0, 0.0, paint.opacity],
+            ..Self::default()
+        }
+    }
+
+    fn line(paint: &LinePaint) -> Self {
+        let (dash, dash_info) = dash_uniform(paint.dash.as_ref());
+        Self {
+            premul: premultiply(paint.color, paint.opacity),
+            color: paint.color,
+            t: paint.t,
+            line: [paint.width, paint.offset, paint.blur, paint.opacity],
+            dash,
+            dash_info,
+        }
+    }
+}
+
+fn premultiply([r, g, b, a]: [f32; 4], opacity: f32) -> [f32; 4] {
+    let a = a * opacity;
+    [r * a, g * a, b * a, a]
+}
+
+/// A dash pattern as the shader wants it: each dash's (start, end) within one period, two per row, and
+/// `[dashes, period, share of the period that is dashes, 0]`. No pattern, or one without length, is a solid line.
+fn dash_uniform(dash: Option<&Dash>) -> ([[f32; 4]; 4], [f32; 4]) {
+    const SOLID: ([[f32; 4]; 4], [f32; 4]) = ([[0.0; 4]; 4], [0.0; 4]);
+    let Some(dash) = dash else { return SOLID };
+    let lengths = &dash.lengths[..usize::from(dash.count).min(dash.lengths.len())];
+    // An odd list repeats, so that dashes and gaps alternate: at most 7 × 2 entries, so at most 7 dashes.
+    let entries = if lengths.len() % 2 == 1 { 2 * lengths.len() } else { lengths.len() };
+    let mut out = [[0.0; 4]; 4];
+    let (mut at, mut on, mut dashes) = (0.0f32, 0.0f32, 0usize);
+    for i in 0..entries {
+        let length = lengths[i % lengths.len()];
+        let length = if length.is_finite() { length.max(0.0) } else { 0.0 };
+        if i % 2 == 0 {
+            let slot = &mut out[dashes / 2][(dashes % 2) * 2..][..2];
+            slot.copy_from_slice(&[at, at + length]);
+            dashes += 1;
+            on += length;
+        }
+        at += length;
+    }
+    if !(at > 0.0 && at.is_finite()) {
+        return SOLID;
+    }
+    (out, [dashes as f32, at, on / at, 0.0])
 }
 
 /// Tile table: one `vec4` per frame tile (origin xy, px per unit, clip depth).
 const TABLE_BYTES: u64 = (MAX_FRAME_TILES * 16) as u64;
+/// Palette table: white, then the frame's palette colours.
+const PALETTE_SLOTS: usize = MAX_PALETTE_COLORS + 1;
+const PALETTE_BYTES: u64 = (PALETTE_SLOTS * 16) as u64;
+const WHITE: [f32; 4] = [1.0; 4];
 
-const FILL_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-    array_stride: 4,
-    step_mode: wgpu::VertexStepMode::Vertex,
-    attributes: &[wgpu::VertexAttribute { format: wgpu::VertexFormat::Sint16x2, offset: 0, shader_location: 0 }],
-};
+const FILL_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Sint16x2];
+/// `FillPaintVertex`: position, colour at each zoom stop, palette tokens.
+const FILL_PAINT_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Sint16x2, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Uint16x2];
+/// `LineVertex`: position, extrusion + side + flags, distance.
+const LINE_ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Sint16x2, 1 => Sint8x4, 2 => Float32];
+/// `LinePaintVertex`: a `LineVertex`, colours, width, offset, blur, palette tokens.
+const LINE_PAINT_ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
+    0 => Sint16x2, 1 => Sint8x4, 2 => Float32, 3 => Unorm8x4, 4 => Unorm8x4, 5 => Uint16x2, 6 => Sint16x2,
+    7 => Uint16x2, 8 => Uint16x2
+];
+
+fn vertex_layout(kind: MeshKind) -> wgpu::VertexBufferLayout<'static> {
+    let attributes: &'static [wgpu::VertexAttribute] = match kind {
+        MeshKind::Fill => &FILL_ATTRIBUTES,
+        MeshKind::FillPaint => &FILL_PAINT_ATTRIBUTES,
+        MeshKind::Line => &LINE_ATTRIBUTES,
+        MeshKind::LinePaint => &LINE_PAINT_ATTRIBUTES,
+    };
+    wgpu::VertexBufferLayout {
+        array_stride: u64::from(kind.vertex_bytes()),
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes,
+    }
+}
+
+/// The WGSL that tells the shader its tile: `tile_index(instance_index)` for the device's [`TileIndex`].
+fn tile_index_wgsl(tile_index: TileIndex) -> &'static str {
+    match tile_index {
+        TileIndex::FirstInstance => "fn tile_index(instance: u32) -> u32 { return instance; }\n",
+        TileIndex::Immediate => concat!(
+            "struct TileBase { index: u32 }\n",
+            "var<immediate> tile_base: TileBase;\n",
+            "fn tile_index(instance: u32) -> u32 { return tile_base.index + instance; }\n",
+        ),
+        TileIndex::UniformOffset => concat!(
+            "@group(2) @binding(0) var<uniform> tile_base: vec4<u32>;\n",
+            "fn tile_index(instance: u32) -> u32 { return tile_base.x + instance; }\n",
+        ),
+    }
+}
+
+/// A pipeline's colour output: how it blends and which channels it writes.
+#[derive(Clone, Copy)]
+struct Output {
+    blend: Option<wgpu::BlendState>,
+    write: wgpu::ColorWrites,
+}
+
+impl Output {
+    /// Depth only.
+    const NONE: Self = Self { blend: None, write: wgpu::ColorWrites::empty() };
+    /// Premultiplied colour over the target.
+    const OVER: Self =
+        Self { blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write: wgpu::ColorWrites::ALL };
+    /// Translucent lines, pass 1: the lowest `1 − alpha` into the target's alpha.
+    const MARK: Self = Self {
+        blend: Some(wgpu::BlendState {
+            color: wgpu::BlendComponent::REPLACE,
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Min,
+            },
+        }),
+        write: wgpu::ColorWrites::ALPHA,
+    };
+    /// Translucent lines, pass 2: colour weighted by the note in the target's alpha, which goes back to 1.
+    const ONCE: Self = Self {
+        blend: Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::DstAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::REPLACE,
+        }),
+        write: wgpu::ColorWrites::ALL,
+    };
+}
+
+/// Builds the pipelines that share one layout and shader module.
+struct PipelineBuilder<'a> {
+    device: &'a wgpu::Device,
+    layout: &'a wgpu::PipelineLayout,
+    shader: &'a wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    multisample: wgpu::MultisampleState,
+}
+
+impl PipelineBuilder<'_> {
+    fn build(
+        &self,
+        label: &str,
+        (vs, fs): (&str, &str),
+        vertices: Option<MeshKind>,
+        depth: wgpu::DepthStencilState,
+        output: Output,
+    ) -> wgpu::RenderPipeline {
+        let buffers = [vertices.map(vertex_layout)];
+        let buffers = if vertices.is_some() { &buffers[..] } else { &[] };
+        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(self.layout),
+            vertex: wgpu::VertexState {
+                module: self.shader,
+                entry_point: Some(vs),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers,
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(depth),
+            multisample: self.multisample,
+            fragment: Some(wgpu::FragmentState {
+                module: self.shader,
+                entry_point: Some(fs),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.format,
+                    blend: output.blend,
+                    write_mask: output.write,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+}
+
+/// The table of tile numbers draws point into with a dynamic offset ([`TileIndex::UniformOffset`]): slot `i` holds
+/// `i`.
+#[derive(Debug)]
+struct TileBases {
+    group: wgpu::BindGroup,
+    stride: u32,
+    _buffer: wgpu::Buffer,
+}
 
 /// Pipelines and layouts for one colour format. Shared by every map drawing to that format.
 #[derive(Debug)]
 pub struct Pipelines {
     format: wgpu::TextureFormat,
+    tile_index: TileIndex,
     frame_layout: wgpu::BindGroupLayout,
     paint_layout: wgpu::BindGroupLayout,
+    bases: Option<TileBases>,
+    /// Whether the target has the alpha bits translucent lines keep their note in.
+    blend_once: bool,
     clip: wgpu::RenderPipeline,
     clear_depth: wgpu::RenderPipeline,
+    background: wgpu::RenderPipeline,
     fill: wgpu::RenderPipeline,
+    fill_paint: wgpu::RenderPipeline,
+    /// Opaque lines, per line kind ([`line_kind`]).
+    line: [wgpu::RenderPipeline; 2],
+    /// Translucent lines, pass 1.
+    line_mark: [wgpu::RenderPipeline; 2],
+    /// Translucent lines, pass 2.
+    line_once: [wgpu::RenderPipeline; 2],
+}
+
+/// Index of a line kind in the line pipeline arrays.
+fn line_kind(kind: MeshKind) -> usize {
+    usize::from(kind == MeshKind::LinePaint)
 }
 
 fn uniform_entry(binding: u32, size: u64, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
@@ -97,135 +373,439 @@ fn depth(write: bool, compare: wgpu::CompareFunction) -> wgpu::DepthStencilState
     }
 }
 
+/// Whether `format` has at least 8 bits of alpha.
+fn has_alpha_8(format: wgpu::TextureFormat) -> bool {
+    use wgpu::TextureFormat as F;
+    matches!(
+        format,
+        F::Rgba8Unorm
+            | F::Rgba8UnormSrgb
+            | F::Bgra8Unorm
+            | F::Bgra8UnormSrgb
+            | F::Rgba16Unorm
+            | F::Rgba16Float
+            | F::Rgba32Float
+    )
+}
+
 impl Pipelines {
     /// Creates the pipelines for render targets of `format` (a non-sRGB 8-bit format).
     pub fn new(ctx: &GpuContext, format: wgpu::TextureFormat) -> Self {
         let device = &ctx.device;
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/tile.wgsl"));
+        let tile_index = ctx.caps.tile_index;
+        let source = [tile_index_wgsl(tile_index), include_str!("shaders/tile.wgsl")].concat();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("level tile"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("level frame"),
-            entries: &[uniform_entry(0, size_of::<Globals>() as u64, false), uniform_entry(1, TABLE_BYTES, false)],
+            entries: &[
+                uniform_entry(0, size_of::<Globals>() as u64, false),
+                uniform_entry(1, TABLE_BYTES, false),
+                uniform_entry(2, PALETTE_BYTES, false),
+            ],
         });
         let paint_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("level fill paint"),
-            entries: &[uniform_entry(0, size_of::<FillPaint>() as u64, true)],
+            label: Some("level layer paint"),
+            entries: &[uniform_entry(0, size_of::<PaintUniform>() as u64, true)],
+        });
+        let bases = (tile_index == TileIndex::UniformOffset).then(|| {
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("level tile bases"),
+                entries: &[uniform_entry(0, 16, true)],
+            });
+            let stride = ctx.caps.uniform_offset_alignment.max(16);
+            let mut contents = vec![0u8; MAX_FRAME_TILES * stride as usize];
+            for (tile, slot) in contents.chunks_exact_mut(stride as usize).enumerate() {
+                slot[..4].copy_from_slice(&(tile as u32).to_ne_bytes());
+            }
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("level tile bases"),
+                contents: &contents,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("level tile bases"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: NonZeroU64::new(16),
+                    }),
+                }],
+            });
+            (layout, TileBases { group, stride, _buffer: buffer })
         });
         // One layout for every pipeline, so bind groups stay bound across pipeline switches.
+        let mut group_layouts = vec![Some(&frame_layout), Some(&paint_layout)];
+        if let Some((layout, _)) = &bases {
+            group_layouts.push(Some(layout));
+        }
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("level map"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&paint_layout)],
-            immediate_size: 0,
+            bind_group_layouts: &group_layouts,
+            immediate_size: if tile_index == TileIndex::Immediate { 4 } else { 0 },
         });
-        let multisample =
-            wgpu::MultisampleState { count: ctx.caps.sample_count, mask: !0, alpha_to_coverage_enabled: false };
-        let no_color = [Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() })];
-        let pipeline = |label, vs, fs, buffers: &[Option<wgpu::VertexBufferLayout>], depth_state, targets| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vs),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers,
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(depth_state),
-                multisample,
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        // The nearest (finest) tile's depth stays.
-        let clip =
-            pipeline("level clip", "vs_clip", "fs_none", &[], depth(true, wgpu::CompareFunction::Less), &no_color[..]);
-        let clear_depth = pipeline(
-            "level clear depth",
-            "vs_clear",
-            "fs_none",
-            &[],
-            depth(true, wgpu::CompareFunction::Always),
-            &no_color[..],
-        );
-        let fill_target = [Some(wgpu::ColorTargetState {
+        let builder = PipelineBuilder {
+            device,
+            layout: &layout,
+            shader: &shader,
             format,
-            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
-        let fill = pipeline(
-            "level fill",
-            "vs_fill",
-            "fs_fill",
-            &[Some(FILL_VERTEX_LAYOUT)],
-            depth(false, wgpu::CompareFunction::Equal),
-            &fill_target[..],
-        );
-        Self { format, frame_layout, paint_layout, clip, clear_depth, fill }
+            multisample: wgpu::MultisampleState {
+                count: ctx.caps.sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+        };
+        use wgpu::CompareFunction::{Always, Equal, Less};
+        let clipped = depth(false, Equal);
+        let line = |label: &str, kind: MeshKind, fs: &str, output: Output| {
+            builder.build(label, (entry_line(kind), fs), Some(kind), clipped.clone(), output)
+        };
+        let line_kinds = [MeshKind::Line, MeshKind::LinePaint];
+        Self {
+            format,
+            tile_index,
+            blend_once: has_alpha_8(format),
+            // The nearest (finest) tile's depth stays.
+            clip: builder.build("level clip", ("vs_clip", "fs_none"), None, depth(true, Less), Output::NONE),
+            clear_depth: builder.build(
+                "level clear depth",
+                ("vs_clear", "fs_none"),
+                None,
+                depth(true, Always),
+                Output::NONE,
+            ),
+            background: builder.build(
+                "level background",
+                ("vs_clear", "fs_paint"),
+                None,
+                depth(false, Always),
+                Output::OVER,
+            ),
+            fill: builder.build(
+                "level fill",
+                ("vs_fill", "fs_paint"),
+                Some(MeshKind::Fill),
+                clipped.clone(),
+                Output::OVER,
+            ),
+            fill_paint: builder.build(
+                "level fill paint",
+                ("vs_fill_paint", "fs_color"),
+                Some(MeshKind::FillPaint),
+                clipped.clone(),
+                Output::OVER,
+            ),
+            line: line_kinds.map(|kind| line("level line", kind, "fs_line", Output::OVER)),
+            line_mark: line_kinds.map(|kind| line("level line mark", kind, "fs_line_mark", Output::MARK)),
+            line_once: line_kinds.map(|kind| line("level line once", kind, "fs_line_color", Output::ONCE)),
+            frame_layout,
+            paint_layout,
+            bases: bases.map(|(_, bases)| bases),
+        }
     }
 
     /// The colour format these pipelines draw to.
     pub fn format(&self) -> wgpu::TextureFormat {
         self.format
     }
+
+    /// How their draws pass the tile to the shader.
+    pub fn tile_index(&self) -> TileIndex {
+        self.tile_index
+    }
+}
+
+/// The vertex shader for a line kind.
+fn entry_line(kind: MeshKind) -> &'static str {
+    if kind == MeshKind::LinePaint { "vs_line_paint" } else { "vs_line" }
 }
 
 /// One tile in a frame.
-#[derive(Clone, Copy, Debug)]
-pub struct FrameTile<'a> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameTile {
     /// Where the tile's origin is, in world px relative to the camera centre (`Transform::tile_offset`).
     pub offset: [f32; 2],
     /// Logical px per tile unit at the camera zoom (`Transform::pixels_per_tile_unit`).
     pub px_per_unit: f32,
-    /// The tile's geometry, if it has any.
-    pub mesh: Option<&'a TileMesh>,
 }
 
-/// A range of one tile's indices to draw.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TileDraw {
+/// A range of one tile's mesh to draw.
+#[derive(Clone, Debug)]
+pub struct TileDraw<'a> {
     /// Index into [`Frame::tiles`].
     pub tile: u32,
-    /// The range, relative to the start of the tile's mesh (as the tile build returns it).
+    /// The mesh; its [`kind`](TileMesh::kind) picks the pipeline. A fill layer draws [`MeshKind::Fill`] and
+    /// [`MeshKind::FillPaint`] meshes, a line layer [`MeshKind::Line`] and [`MeshKind::LinePaint`] ones; draws of other
+    /// kinds are skipped.
+    pub mesh: &'a TileMesh,
+    /// The range, relative to the start of the mesh (as the tile build returns it).
     pub indices: Range<u32>,
 }
 
+/// A fill layer's paint in one frame. Per-feature values in [`MeshKind::FillPaint`] meshes combine with it: colours
+/// multiply per channel, and the opacity multiplies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillPaint {
+    /// Gamma-space sRGB with straight (not premultiplied) alpha, 0–1.
+    pub color: [f32; 4],
+    /// 0–1.
+    pub opacity: f32,
+    /// Blend factor between per-feature colours' lower (0) and upper (1) zoom stop.
+    pub t: f32,
+}
+
+impl FillPaint {
+    /// `color` at full opacity.
+    pub const fn solid(color: [f32; 4]) -> Self {
+        Self { color, opacity: 1.0, t: 0.0 }
+    }
+
+    fn is_visible(&self) -> bool {
+        self.color[3] * self.opacity > 0.0
+    }
+}
+
+impl Default for FillPaint {
+    /// Black at full opacity, as in the style.
+    fn default() -> Self {
+        Self::solid([0.0, 0.0, 0.0, 1.0])
+    }
+}
+
+/// A dash pattern.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Dash {
+    /// Dash, gap, dash… lengths in line widths, ≥ 0. Only the first [`count`](Self::count) are used.
+    pub lengths: [f32; 8],
+    /// How many of [`lengths`](Self::lengths) the pattern has, 1–8 (0 draws a solid line). An odd list repeats so that
+    /// dashes and gaps alternate: `[3]` is 3 on, 3 off; `[2, 1, 3]` is 2 on, 1 off, 3 on, 2 off, 1 on, 3 off.
+    pub count: u8,
+}
+
+impl Dash {
+    /// The pattern of `lengths` (the first 8).
+    pub fn new(lengths: &[f32]) -> Self {
+        let count = lengths.len().min(8);
+        let mut dash = Self { lengths: [0.0; 8], count: count as u8 };
+        dash.lengths[..count].copy_from_slice(&lengths[..count]);
+        dash
+    }
+}
+
+/// A line layer's paint in one frame. Per-feature values in [`MeshKind::LinePaint`] meshes combine with it: colours
+/// and opacities multiply, widths multiply, offsets and blurs add.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinePaint {
+    /// Gamma-space sRGB with straight (not premultiplied) alpha, 0–1.
+    pub color: [f32; 4],
+    /// 0–1.
+    pub opacity: f32,
+    /// Width in dp. Lines under one physical px are drawn one px wide with their alpha scaled by the width.
+    pub width: f32,
+    /// Sideways offset in dp, positive to the right of the line's direction.
+    pub offset: f32,
+    /// Blur in dp: widens the antialiasing ramp inwards.
+    pub blur: f32,
+    /// Blend factors between per-feature values' lower (0) and upper (1) zoom stop, per property: colour (with
+    /// opacity), width, offset, blur.
+    pub t: [f32; 4],
+    /// The dash pattern, if dashed.
+    pub dash: Option<Dash>,
+}
+
+impl LinePaint {
+    /// A solid line of `color` and `width` dp.
+    pub const fn solid(color: [f32; 4], width: f32) -> Self {
+        Self { color, opacity: 1.0, width, offset: 0.0, blur: 0.0, t: [0.0; 4], dash: None }
+    }
+
+    fn is_visible(&self) -> bool {
+        self.color[3] * self.opacity > 0.0 && self.width > 0.0
+    }
+
+    /// Whether the layer may draw partial alpha beyond its antialiased edges, so it must blend once per pixel.
+    fn is_translucent(&self, pixel_ratio: f32) -> bool {
+        self.color[3] * self.opacity < 1.0 || self.blur > 0.0 || self.width * pixel_ratio < 1.0
+    }
+}
+
+impl Default for LinePaint {
+    /// A black line 1 dp wide, as in the style.
+    fn default() -> Self {
+        Self::solid([0.0, 0.0, 0.0, 1.0], 1.0)
+    }
+}
+
 /// One style layer's draws in a frame.
-#[derive(Clone, Debug, PartialEq)]
-pub enum LayerDraw {
-    /// A fill layer: solid colour, clipped per tile.
+#[derive(Clone, Debug)]
+pub enum LayerDraw<'a> {
+    /// Covers the whole target, unclipped.
+    Background {
+        /// Gamma-space sRGB with straight alpha, 0–1, the opacity folded into the alpha.
+        color: [f32; 4],
+    },
+    /// Filled polygons, clipped per tile.
     Fill {
         /// The clip group (index into [`Frame::groups`]) its tiles belong to.
         group: u32,
-        /// Gamma-space colour with straight (not premultiplied) alpha, 0–1.
-        color: [f32; 4],
+        /// The paint.
+        paint: FillPaint,
         /// The parts of tiles to fill.
-        draws: Vec<TileDraw>,
+        draws: Vec<TileDraw<'a>>,
+    },
+    /// Stroked lines, clipped per tile. Translucent ones blend once per pixel.
+    Line {
+        /// The clip group (index into [`Frame::groups`]) its tiles belong to.
+        group: u32,
+        /// The paint.
+        paint: LinePaint,
+        /// The parts of tiles to stroke.
+        draws: Vec<TileDraw<'a>>,
     },
 }
 
 /// Everything needed to draw one frame of a map.
 #[derive(Clone, Debug)]
 pub struct Frame<'a> {
-    /// Background colour (gamma space, straight alpha).
+    /// The colour the target is cleared to (gamma space, straight alpha).
     pub clear: [f32; 4],
     /// Physical px per logical px.
     pub pixel_ratio: f32,
     /// World px relative to the camera centre → clip space (`Transform::world_matrix`).
     pub world: [[f32; 4]; 4],
+    /// The palette's token colours (gamma-space sRGB, straight alpha), in token order: per-feature colours refer to
+    /// token `n` as palette slot `n + 1`. At most [`MAX_PALETTE_COLORS`]; missing tokens are white.
+    pub palette: &'a [[f32; 4]],
     /// The tiles, at most [`MAX_FRAME_TILES`] (extra tiles are ignored).
-    pub tiles: &'a [FrameTile<'a>],
+    pub tiles: &'a [FrameTile],
     /// Clip groups: ranges of `tiles` clipped together, one per source. Within a group, tiles go coarsest first:
     /// where tiles overlap, the later one wins. The depth buffer is rebuilt whenever the next layer draws from
     /// another group.
     pub groups: &'a [Range<u32>],
     /// The style's layers, bottom to top.
-    pub layers: &'a [LayerDraw],
+    pub layers: &'a [LayerDraw<'a>],
+}
+
+/// One draw of a layer, as sorted for encoding.
+#[derive(Clone, Copy, Debug)]
+struct DrawItem {
+    kind: MeshKind,
+    page: u32,
+    first: u32,
+    end: u32,
+    tile: u32,
+}
+
+/// Collects a layer's valid draws of fill (or line) meshes into `items`, sorted by kind and page so pipelines and
+/// buffers change as rarely as possible.
+fn collect(items: &mut Vec<DrawItem>, tiles: &Range<u32>, draws: &[TileDraw], fill: bool) {
+    items.clear();
+    for draw in draws {
+        let mesh = draw.mesh;
+        if mesh.kind().is_fill() != fill || !tiles.contains(&draw.tile) {
+            continue;
+        }
+        let end = draw.indices.end.min(mesh.index_count());
+        if draw.indices.start >= end {
+            continue;
+        }
+        let first = mesh.first_index() + draw.indices.start;
+        items.push(DrawItem {
+            kind: mesh.kind(),
+            page: mesh.page(),
+            first,
+            end: first + (end - draw.indices.start),
+            tile: draw.tile,
+        });
+    }
+    items.sort_unstable_by_key(|d| (d.kind, d.page, d.first));
+}
+
+/// How draws tell the shader their tile ([`TileIndex`]).
+enum Indexing<'p> {
+    FirstInstance,
+    Immediate,
+    UniformOffset(&'p TileBases),
+}
+
+impl<'p> Indexing<'p> {
+    fn new(pipelines: &'p Pipelines) -> Self {
+        match (pipelines.tile_index, &pipelines.bases) {
+            (TileIndex::FirstInstance, _) => Indexing::FirstInstance,
+            (TileIndex::Immediate, _) => Indexing::Immediate,
+            (TileIndex::UniformOffset, Some(bases)) => Indexing::UniformOffset(bases),
+            (TileIndex::UniformOffset, None) => unreachable!("tile bases are created for uniform offsets"),
+        }
+    }
+
+    /// Binds what every pipeline's layout needs before the first draw: the table of tile bases, for uniform offsets.
+    /// (Immediates can only be set once a pipeline is, and every draw that reads them sets them.)
+    fn begin(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Indexing::UniformOffset(_) = self {
+            self.set_base(pass, 0);
+        }
+    }
+
+    /// Sets the tile base: what `tile_index` adds to the instance index.
+    #[inline]
+    fn set_base(&self, pass: &mut wgpu::RenderPass<'_>, base: u32) {
+        match self {
+            Indexing::FirstInstance => {}
+            Indexing::Immediate => pass.set_immediates(0, bytemuck::bytes_of(&base)),
+            Indexing::UniformOffset(bases) => pass.set_bind_group(2, &bases.group, &[base * bases.stride]),
+        }
+    }
+
+    /// Draws `indices` of frame tile `tile`.
+    #[inline]
+    fn draw_tile(&self, pass: &mut wgpu::RenderPass<'_>, indices: Range<u32>, tile: u32) {
+        if let Indexing::FirstInstance = self {
+            pass.draw_indexed(indices, 0, tile..tile + 1);
+        } else {
+            self.set_base(pass, tile);
+            pass.draw_indexed(indices, 0, 0..1);
+        }
+    }
+
+    /// Draws `vertices` once per frame tile in `tiles` (the clip prepass).
+    fn draw_tiles(&self, pass: &mut wgpu::RenderPass<'_>, vertices: Range<u32>, tiles: Range<u32>) {
+        if let Indexing::FirstInstance = self {
+            pass.draw(vertices, tiles);
+        } else {
+            self.set_base(pass, tiles.start);
+            pass.draw(vertices, 0..tiles.len() as u32);
+        }
+    }
+}
+
+/// Encodes a layer's sorted draws, switching pipelines where the mesh kind changes and buffers where the page does.
+fn draw_items<'p>(
+    pass: &mut wgpu::RenderPass<'_>,
+    arena: &GeometryArena,
+    indexing: &Indexing,
+    items: &[DrawItem],
+    bound_page: &mut Option<u32>,
+    pipeline: impl Fn(MeshKind) -> &'p wgpu::RenderPipeline,
+) {
+    let mut kind = None;
+    for item in items {
+        if kind != Some(item.kind) {
+            pass.set_pipeline(pipeline(item.kind));
+            kind = Some(item.kind);
+        }
+        if *bound_page != Some(item.page) {
+            let Some(buffers) = arena.page(item.page) else { continue };
+            pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+            pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
+            *bound_page = Some(item.page);
+        }
+        indexing.draw_tile(pass, item.first..item.end, item.tile);
+    }
 }
 
 /// Per-map drawing state: the frame's uniforms and the scratch lists draws are sorted in.
@@ -236,13 +816,18 @@ pub struct MapRenderer {
     pipelines: Arc<Pipelines>,
     globals: wgpu::Buffer,
     table: wgpu::Buffer,
+    palette: wgpu::Buffer,
     frame_group: wgpu::BindGroup,
     paint: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     paint_stride: u64,
     table_staging: Vec<[f32; 4]>,
+    /// What the palette buffer holds: white, the last frame's palette, white.
+    palette_staging: Vec<[f32; 4]>,
+    /// How many colours of `palette_staging` (after slot 0) came from the last frame's palette.
+    palette_len: usize,
     paint_staging: Vec<u8>,
-    /// This layer's draws: (page, first index, end index, frame tile).
-    draws: Vec<(u32, u32, u32, u32)>,
+    /// This layer's draws.
+    draws: Vec<DrawItem>,
 }
 
 impl MapRenderer {
@@ -258,22 +843,33 @@ impl MapRenderer {
         };
         let globals = buffer("level globals", size_of::<Globals>() as u64);
         let table = buffer("level tile table", TABLE_BYTES);
+        let palette_staging = vec![WHITE; PALETTE_SLOTS];
+        let palette = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("level palette"),
+            contents: bytemuck::cast_slice(&palette_staging),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let frame_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("level frame"),
             layout: &pipelines.frame_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: table.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: palette.as_entire_binding() },
             ],
         });
+        let alignment = u64::from(ctx.caps.uniform_offset_alignment.max(16));
         Self {
             pipelines,
             globals,
             table,
+            palette,
             frame_group,
             paint: None,
-            paint_stride: u64::from(ctx.caps.uniform_offset_alignment.max(16)),
+            paint_stride: (size_of::<PaintUniform>() as u64).next_multiple_of(alignment),
             table_staging: Vec::new(),
+            palette_staging,
+            palette_len: 0,
             paint_staging: Vec::new(),
             draws: Vec::new(),
         }
@@ -304,14 +900,14 @@ impl MapRenderer {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &buffer,
                     offset: 0,
-                    size: NonZeroU64::new(size_of::<FillPaint>() as u64),
+                    size: NonZeroU64::new(size_of::<PaintUniform>() as u64),
                 }),
             }],
         });
         self.paint = Some((buffer, group));
     }
 
-    /// Writes the frame's uniforms: globals, the tile table and each layer's paint.
+    /// Writes the frame's uniforms: globals, the tile table, the palette (when it changed) and each layer's paint.
     fn write_uniforms(&mut self, ctx: &GpuContext, frame: &Frame, groups: &[Range<u32>], tile_count: u32) {
         self.table_staging.clear();
         self.table_staging
@@ -327,14 +923,24 @@ impl MapRenderer {
             ctx.queue.write_buffer(&self.table, 0, bytemuck::cast_slice(&self.table_staging));
         }
 
+        // The palette only changes with the theme.
+        let colors = &frame.palette[..frame.palette.len().min(MAX_PALETTE_COLORS)];
+        if colors.len() != self.palette_len || self.palette_staging[1..=colors.len()] != *colors {
+            self.palette_staging.truncate(1);
+            self.palette_staging.extend_from_slice(colors);
+            self.palette_staging.resize(PALETTE_SLOTS, WHITE);
+            self.palette_len = colors.len();
+            ctx.queue.write_buffer(&self.palette, 0, bytemuck::cast_slice(&self.palette_staging));
+        }
+
         self.paint_staging.clear();
         for layer in frame.layers {
-            match layer {
-                LayerDraw::Fill { color: [r, g, b, a], .. } => {
-                    let paint = FillPaint { color: [r * a, g * a, b * a, *a] };
-                    self.paint_staging.extend_from_slice(bytemuck::bytes_of(&paint));
-                }
-            }
+            let paint = match layer {
+                LayerDraw::Background { color } => PaintUniform::background(*color),
+                LayerDraw::Fill { paint, .. } => PaintUniform::fill(paint),
+                LayerDraw::Line { paint, .. } => PaintUniform::line(paint),
+            };
+            self.paint_staging.extend_from_slice(bytemuck::bytes_of(&paint));
             self.paint_staging.resize(self.paint_staging.len().next_multiple_of(self.paint_stride as usize), 0);
         }
         self.ensure_paint(ctx, self.paint_staging.len() as u64);
@@ -365,60 +971,139 @@ impl MapRenderer {
             .collect();
         self.write_uniforms(ctx, frame, &groups, tile_count);
 
-        let Self { pipelines, frame_group, paint, paint_stride, draws: scratch, .. } = self;
+        let Self { pipelines, frame_group, paint, paint_stride, draws: items, .. } = self;
+        let pipelines: &Pipelines = pipelines;
         let (_, paint_group) = paint.as_ref().expect("ensured by write_uniforms");
         let [r, g, b, a] = frame.clear.map(f64::from);
         let mut pass = views.begin_pass(encoder, wgpu::Color { r: r * a, g: g * a, b: b * a, a });
         pass.set_bind_group(0, &*frame_group, &[]);
         pass.set_bind_group(1, paint_group, &[0]);
+        let indexing = Indexing::new(pipelines);
+        indexing.begin(&mut pass);
         let mut clipped_group: Option<u32> = None;
         let mut bound_page: Option<u32> = None;
 
         for (layer_index, layer) in frame.layers.iter().enumerate() {
-            match layer {
-                LayerDraw::Fill { group, draws, .. } => {
-                    let Some(tiles) = groups.get(*group as usize) else { continue };
-                    // This layer's draws, in page order so buffers change as rarely as possible.
-                    scratch.clear();
-                    for draw in draws {
-                        if !tiles.contains(&draw.tile) {
-                            continue;
-                        }
-                        let Some(mesh) = frame.tiles[draw.tile as usize].mesh else { continue };
-                        let end = draw.indices.end.min(mesh.index_count());
-                        if draw.indices.start >= end {
-                            continue;
-                        }
-                        let first = mesh.first_index() + draw.indices.start;
-                        scratch.push((mesh.page(), first, first + (end - draw.indices.start), draw.tile));
+            let paint_offset = (layer_index as u64 * *paint_stride) as u32;
+            let (group, draws, fill) = match layer {
+                LayerDraw::Background { color } => {
+                    if color[3] > 0.0 {
+                        pass.set_pipeline(&pipelines.background);
+                        pass.set_bind_group(1, paint_group, &[paint_offset]);
+                        pass.draw(0..3, 0..1);
                     }
-                    if scratch.is_empty() {
-                        continue;
-                    }
-                    scratch.sort_unstable_by_key(|&(page, first, ..)| (page, first));
+                    continue;
+                }
+                LayerDraw::Fill { group, paint, draws } if paint.is_visible() => (*group, draws, true),
+                LayerDraw::Line { group, paint, draws } if paint.is_visible() => (*group, draws, false),
+                LayerDraw::Fill { .. } | LayerDraw::Line { .. } => continue,
+            };
+            let Some(tiles) = groups.get(group as usize) else { continue };
+            collect(items, tiles, draws, fill);
+            if items.is_empty() {
+                continue;
+            }
 
-                    if clipped_group != Some(*group) {
-                        if clipped_group.is_some() {
-                            pass.set_pipeline(&pipelines.clear_depth);
-                            pass.draw(0..3, 0..1);
-                        }
-                        pass.set_pipeline(&pipelines.clip);
-                        pass.draw(0..6, tiles.clone());
-                        clipped_group = Some(*group);
-                    }
-                    pass.set_pipeline(&pipelines.fill);
-                    pass.set_bind_group(1, paint_group, &[(layer_index as u64 * *paint_stride) as u32]);
-                    for &(page, first, end, tile) in scratch.iter() {
-                        if bound_page != Some(page) {
-                            let Some(buffers) = arena.page(page) else { continue };
-                            pass.set_vertex_buffer(0, buffers.vertices.slice(..));
-                            pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
-                            bound_page = Some(page);
-                        }
-                        pass.draw_indexed(first..end, 0, tile..tile + 1);
-                    }
+            if clipped_group != Some(group) {
+                if clipped_group.is_some() {
+                    pass.set_pipeline(&pipelines.clear_depth);
+                    pass.draw(0..3, 0..1);
+                }
+                pass.set_pipeline(&pipelines.clip);
+                indexing.draw_tiles(&mut pass, 0..6, tiles.clone());
+                clipped_group = Some(group);
+            }
+            pass.set_bind_group(1, paint_group, &[paint_offset]);
+            match layer {
+                LayerDraw::Line { paint, .. }
+                    if pipelines.blend_once
+                        && (paint.is_translucent(frame.pixel_ratio)
+                            || items.last().is_some_and(|d| d.kind == MeshKind::LinePaint)) =>
+                {
+                    let (mark, once) = (&pipelines.line_mark, &pipelines.line_once);
+                    draw_items(&mut pass, arena, &indexing, items, &mut bound_page, |k| &mark[line_kind(k)]);
+                    draw_items(&mut pass, arena, &indexing, items, &mut bound_page, |k| &once[line_kind(k)]);
+                }
+                LayerDraw::Line { .. } => {
+                    let line = &pipelines.line;
+                    draw_items(&mut pass, arena, &indexing, items, &mut bound_page, |k| &line[line_kind(k)]);
+                }
+                _ => {
+                    let pick =
+                        |k: MeshKind| if k == MeshKind::FillPaint { &pipelines.fill_paint } else { &pipelines.fill };
+                    draw_items(&mut pass, arena, &indexing, items, &mut bound_page, pick);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertex_layouts_cover_their_strides() {
+        for kind in MeshKind::ALL {
+            let layout = vertex_layout(kind);
+            let last = layout.attributes.last().expect("attributes");
+            assert_eq!(last.offset + last.format.size(), layout.array_stride, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn paint_uniform_matches_the_shader() {
+        // premul, color, t, line, dash[4], dash_info: 9 vec4s.
+        assert_eq!(size_of::<PaintUniform>(), 9 * 16);
+    }
+
+    #[test]
+    fn dash_patterns() {
+        let (dashes, info) = dash_uniform(Some(&Dash::new(&[2.0, 1.0])));
+        assert_eq!(info, [1.0, 3.0, 2.0 / 3.0, 0.0]);
+        assert_eq!(dashes[0][..2], [0.0, 2.0]);
+
+        // Odd lists repeat: [2, 1, 3] is 2 on, 1 off, 3 on, 2 off, 1 on, 3 off.
+        let (dashes, info) = dash_uniform(Some(&Dash::new(&[2.0, 1.0, 3.0])));
+        assert_eq!(info, [3.0, 12.0, 6.0 / 12.0, 0.0]);
+        assert_eq!(dashes[0], [0.0, 2.0, 3.0, 6.0]);
+        assert_eq!(dashes[1][..2], [8.0, 9.0]);
+
+        // The longest odd list: 7 × 2 entries, 7 dashes.
+        let (dashes, info) = dash_uniform(Some(&Dash::new(&[1.0; 7])));
+        assert_eq!(info[..2], [7.0, 14.0]);
+        assert_eq!(dashes[3][..2], [12.0, 13.0]);
+
+        // No pattern, no length, or nothing usable: solid.
+        for dash in [None, Some(Dash::new(&[])), Some(Dash::new(&[0.0, 0.0])), Some(Dash::new(&[f32::NAN]))] {
+            assert_eq!(dash_uniform(dash.as_ref()).1[0], 0.0, "{dash:?}");
+        }
+        // Zero-length dashes with gaps: dashes of no length (drawn as nothing), not solid.
+        assert_eq!(dash_uniform(Some(&Dash::new(&[0.0, 2.0]))).1, [1.0, 2.0, 0.0, 0.0]);
+        // Negative and infinite lengths count as 0; counts past 8 are ignored.
+        assert_eq!(dash_uniform(Some(&Dash::new(&[-1.0, 2.0, f32::INFINITY, 1.0]))).1, [2.0, 3.0, 0.0, 0.0]);
+        let long = Dash { lengths: [1.0; 8], count: 200 };
+        assert_eq!(dash_uniform(Some(&long)).1[..2], [4.0, 8.0]);
+    }
+
+    #[test]
+    fn line_translucency() {
+        let line = LinePaint::solid([0.0, 0.0, 0.0, 1.0], 2.0);
+        assert!(!line.is_translucent(1.0));
+        assert!(LinePaint { opacity: 0.5, ..line }.is_translucent(1.0));
+        assert!(LinePaint { color: [0.0, 0.0, 0.0, 0.9], ..line }.is_translucent(1.0));
+        assert!(LinePaint { blur: 1.0, ..line }.is_translucent(1.0));
+        // Thinner than a physical px: faded.
+        assert!(LinePaint { width: 0.4, ..line }.is_translucent(2.0));
+        assert!(!LinePaint { width: 0.5, ..line }.is_translucent(2.0));
+        assert!(!LinePaint { width: 0.0, ..line }.is_visible());
+        assert!(!LinePaint { opacity: 0.0, ..line }.is_visible());
+    }
+
+    #[test]
+    fn eight_bit_alpha() {
+        assert!(has_alpha_8(wgpu::TextureFormat::Rgba8Unorm));
+        assert!(has_alpha_8(wgpu::TextureFormat::Bgra8Unorm));
+        assert!(!has_alpha_8(wgpu::TextureFormat::Rgb10a2Unorm));
     }
 }

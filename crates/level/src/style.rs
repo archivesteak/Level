@@ -7,6 +7,7 @@
 use std::sync::{Arc, OnceLock};
 
 use level_core::bucket::{BuildSpec, LayerBuild, LayerBuildKind};
+use level_render::{Dash, FillPaint, LinePaint};
 use level_style::{
     Color, Diagnostic, EvalContext, LayerKind, Palette, Property, PropertyType, Source, Style, StyleError,
     TileSource as StyleTiles,
@@ -117,6 +118,8 @@ pub(crate) struct CompiledLayer {
     pub min_zoom: f64,
     pub max_zoom: f64,
     pub draw: DrawKind,
+    /// Some per-feature paint depends on zoom: its blend factors depend on each tile's evaluation zoom.
+    pub samples_zoom: bool,
 }
 
 /// A style prepared for drawing.
@@ -172,6 +175,7 @@ impl CompiledStyle {
             }
             let index = index as u32;
             let source = layer.source.as_deref().and_then(|s| source_ids.iter().position(|id| *id == s));
+            let mut samples_zoom = false;
             let draw = match (&layer.kind, source) {
                 (LayerKind::Background(_), _) => DrawKind::Background,
                 (LayerKind::Fill(_) | LayerKind::Line(_), Some(source)) => {
@@ -184,6 +188,7 @@ impl CompiledStyle {
                         },
                         LayerBuildKind::Line { paint, .. } => DrawKind::Line { source, per_feature: !paint.is_empty() },
                     };
+                    samples_zoom = build.samples_zoom();
                     builds[source].push(build);
                     draw
                 }
@@ -196,7 +201,7 @@ impl CompiledStyle {
                     continue;
                 }
             };
-            layers.push(CompiledLayer { index, min_zoom: layer.minzoom, max_zoom: layer.maxzoom, draw });
+            layers.push(CompiledLayer { index, min_zoom: layer.minzoom, max_zoom: layer.maxzoom, draw, samples_zoom });
         }
         for (source, layers) in sources.iter_mut().zip(builds) {
             let build = BuildSpec { layers, palette: palette.clone() };
@@ -222,12 +227,12 @@ impl CompiledStyle {
             }
             LayerKind::Fill(fill) => {
                 let paint = &fill.paint;
-                let fill_uniforms = FillUniforms {
+                let fill_uniforms = FillPaint {
                     color: eval.color(&paint.color),
                     opacity: eval.number(&paint.opacity) as f32,
                     t: eval.t(&paint.color).max(eval.t(&paint.opacity)),
                 };
-                let outline = paint.outline_color.as_ref().map(|color| LineUniforms {
+                let outline = paint.outline_color.as_ref().map(|color| LinePaint {
                     color: eval.color(color),
                     opacity: eval.number(&paint.opacity) as f32,
                     width: eval.number(&paint.outline_width) as f32,
@@ -246,9 +251,9 @@ impl CompiledStyle {
                     for (slot, value) in lengths.iter_mut().zip(&values) {
                         *slot = value.max(0.0) as f32;
                     }
-                    Dash { lengths, count: values.len().min(8) as u8 }
+                    Dash::new(&lengths[..values.len().min(8)])
                 });
-                LayerUniforms::Line(LineUniforms {
+                LayerUniforms::Line(LinePaint {
                     color: eval.color(&paint.color),
                     opacity: eval.number(&paint.opacity) as f32,
                     width: eval.number_or(&paint.width, 1.0) as f32,
@@ -312,45 +317,17 @@ fn straight(color: Color, opacity: f64) -> [f32; 4] {
     [r, g, b, a * opacity.clamp(0.0, 1.0) as f32]
 }
 
-/// A dash pattern in line widths: dash, gap, dash… (`count` of `lengths` used; odd counts repeat).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Dash {
-    pub lengths: [f32; 8],
-    pub count: u8,
-}
-
-/// Per-frame fill values. `color` and `opacity` multiply the vertex values of per-feature meshes (neutral when the
-/// property is per feature); `t` blends those vertices' two zoom samples.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FillUniforms {
-    pub color: [f32; 4],
-    pub opacity: f32,
-    pub t: f32,
-}
-
-/// Per-frame line values (see `level_geometry::vertex` for how they combine with per-feature vertices). `t` blends
-/// [colour and opacity, width, offset, blur].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LineUniforms {
-    pub color: [f32; 4],
-    pub opacity: f32,
-    pub width: f32,
-    pub offset: f32,
-    pub blur: f32,
-    pub t: [f32; 4],
-    pub dash: Option<Dash>,
-}
-
-/// A layer's per-frame values.
+/// A layer's per-frame values. Paint of per-feature meshes combines with them (see `level_geometry::vertex`): a
+/// property built per feature leaves its uniform neutral, and `t` blends the vertices' two zoom samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum LayerUniforms {
     /// Straight-alpha colour with the opacity folded in.
     Background([f32; 4]),
     Fill {
-        fill: FillUniforms,
-        outline: Option<LineUniforms>,
+        fill: FillPaint,
+        outline: Option<LinePaint>,
     },
-    Line(LineUniforms),
+    Line(LinePaint),
 }
 
 #[cfg(test)]

@@ -365,7 +365,7 @@ impl Map {
         let _ = wait.recv();
     }
 
-    /// Sets the colour drawn behind everything (sRGB, 0..1).
+    /// Sets the colour drawn behind everything (sRGB, 0..1), in place of the style's bottom background layer.
     pub fn set_background(&self, rgba: [f32; 4]) {
         self.shared.send(Msg::SetBackground { map: self.id, rgba });
     }

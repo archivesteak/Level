@@ -29,6 +29,34 @@ impl BackendChoice {
     }
 }
 
+/// Whether draws may pass their tile as `first_instance` (see [`TileIndex`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FirstInstance {
+    /// Use `first_instance` where the device honours it, and emulate it elsewhere.
+    #[default]
+    Auto,
+    /// Emulate it even where it works ([`TileIndex::Immediate`], or [`TileIndex::UniformOffset`] without
+    /// immediates): tests exercise the path of devices without base instances this way.
+    Emulate,
+    /// Emulate it with [`TileIndex::UniformOffset`] even where better ways work, to test that last resort.
+    EmulateWithUniformOffsets,
+}
+
+/// How a draw tells the shader which frame tile it draws: the tile's index is `base + instance_index`.
+///
+/// Instanced draws with a `first_instance` are the cheapest (no state change per draw), but not every device honours
+/// one: Metal on Apple GPUs before Apple3 (and the iOS simulator) ignores it, and GLES 3.0 has no base instance at
+/// all. Those devices lack [`wgpu::DownlevelFlags::BASE_VERTEX`], which covers base vertex and first instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileIndex {
+    /// `first_instance` is the tile and `base` is 0: bare draws.
+    FirstInstance,
+    /// `base` is an immediate ([`wgpu::Features::IMMEDIATES`]) set before each draw, with `first_instance` 0.
+    Immediate,
+    /// `base` is read from a uniform buffer at a dynamic offset set before each draw, with `first_instance` 0.
+    UniformOffset,
+}
+
 /// Options for [`GpuContext::new`].
 #[derive(Clone, Debug)]
 pub struct GpuOptions {
@@ -38,11 +66,18 @@ pub struct GpuOptions {
     pub force_software: bool,
     /// Allow 4× MSAA where it's cheap (Vulkan and Metal). GLES never uses MSAA: its resolve costs a full-screen blit.
     pub allow_msaa: bool,
+    /// Whether to rely on `first_instance` where it works ([`FirstInstance::Auto`]) or emulate it (tests).
+    pub first_instance: FirstInstance,
 }
 
 impl Default for GpuOptions {
     fn default() -> Self {
-        Self { backend: BackendChoice::Auto, force_software: false, allow_msaa: true }
+        Self {
+            backend: BackendChoice::Auto,
+            force_software: false,
+            allow_msaa: true,
+            first_instance: FirstInstance::Auto,
+        }
     }
 }
 
@@ -82,6 +117,8 @@ pub struct GpuCaps {
     pub max_texture_side: u32,
     /// Required alignment for dynamic uniform buffer offsets.
     pub uniform_offset_alignment: u32,
+    /// How draws pass their tile to the shader.
+    pub tile_index: TileIndex,
 }
 
 /// The process-wide GPU: one instance, adapter, device and queue shared by every map and snapshot.
@@ -139,10 +176,23 @@ impl GpuContext {
         } else {
             wgpu::Limits::downlevel_defaults()
         };
-        let limits = base.using_resolution(adapter_limits.clone()).using_alignment(adapter_limits.clone());
+        let mut limits = base.using_resolution(adapter_limits.clone()).using_alignment(adapter_limits.clone());
+        let base_instance = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::BASE_VERTEX);
+        let immediates =
+            adapter.features().contains(wgpu::Features::IMMEDIATES) && adapter_limits.max_immediate_size >= 4;
+        let tile_index = match options.first_instance {
+            FirstInstance::Auto if base_instance => TileIndex::FirstInstance,
+            FirstInstance::Auto | FirstInstance::Emulate if immediates => TileIndex::Immediate,
+            _ => TileIndex::UniformOffset,
+        };
+        let mut required_features = wgpu::Features::empty();
+        if tile_index == TileIndex::Immediate {
+            required_features |= wgpu::Features::IMMEDIATES;
+            limits.max_immediate_size = 4;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("level"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: limits.clone(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -166,14 +216,16 @@ impl GpuContext {
             transient_attachments: matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Metal),
             max_texture_side: limits.max_texture_dimension_2d,
             uniform_offset_alignment: limits.min_uniform_buffer_offset_alignment,
+            tile_index,
         };
         log::info!(
-            "GPU: {} ({:?}, {:?}), MSAA {}x, transient attachments: {}",
+            "GPU: {} ({:?}, {:?}), MSAA {}x, transient attachments: {}, tile index: {:?}",
             info.name,
             info.backend,
             info.device_type,
             caps.sample_count,
-            caps.transient_attachments
+            caps.transient_attachments,
+            caps.tile_index
         );
         Ok(Self { instance, adapter, device, queue, info, caps })
     }

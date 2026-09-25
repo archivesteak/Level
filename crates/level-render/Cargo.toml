@@ -14,6 +14,8 @@ metal = ["wgpu/metal"]
 dx12 = ["wgpu/dx12"]
 
 [dependencies]
+# The vertex formats tile meshes are uploaded in.
+level-geometry.workspace = true
 wgpu.workspace = true
 parking_lot.workspace = true
 bytemuck.workspace = true
@@ -24,6 +26,10 @@ pollster.workspace = true
 [dev-dependencies]
 # Render tests run on WARP, Windows' built-in software GPU (docs/PLAN.md §7).
 wgpu = { workspace = true, features = ["dx12", "vulkan", "metal"] }
+# Real camera transforms (bearing, pitch) for the render tests.
+level-geo.workspace = true
+# Render tests save what they drew.
+png.workspace = true
 
 [lints]
 workspace = true

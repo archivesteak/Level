@@ -1,9 +1,12 @@
 //! Where tile geometry lives on the GPU: a few large vertex and index buffers ("pages") shared by every tile, so a
 //! frame draws tile after tile with bare draw calls and no buffer or bind-group changes in between.
 //!
+//! Each [`MeshKind`] (a vertex format) has its own pages, so a page's vertex buffer has one stride and binds to the
+//! pipelines of that kind.
+//!
 //! Getting a tile onto the GPU takes two steps:
 //!
-//! 1. **Prepare** ([`GeometryAllocator::prepare_fill`], on a worker): reserve space in a page and rebase the tile's
+//! 1. **Prepare** ([`GeometryAllocator::prepare`], on a worker): reserve space in a page and rebase the tile's
 //!    indices to it, in place (GLES 3.0 can't offset indices at draw time). This is the CPU work, done off the GPU
 //!    thread.
 //! 2. **Upload** ([`GeometryArena::upload`], on the GPU thread): copy the prepared bytes into the page.
@@ -14,16 +17,55 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use bytemuck::Pod;
+use level_geometry::LineVertex;
+use level_geometry::vertex::{FillPaintVertex, LinePaintVertex};
 use parking_lot::Mutex;
 
 use crate::context::GpuContext;
 
-/// Vertices per page: 4 MiB of `i16 × 2` positions.
-const PAGE_VERTICES: u32 = 1 << 20;
-/// Indices per page: 8 MiB of `u32`.
-const PAGE_INDICES: u32 = 1 << 21;
-/// Bytes per fill vertex.
-const VERTEX_BYTES: u64 = 4;
+/// Vertex bytes per page: 4 MiB, whatever the kind (so 1 Mi fill vertices, or 113 Ki paint-line vertices).
+const PAGE_VERTEX_BYTES: u32 = 4 << 20;
+/// Indices per page, per vertex it holds: 8 MiB of `u32` for a page of fills.
+const PAGE_INDICES_PER_VERTEX: u32 = 2;
+
+/// What a mesh's vertices are: this decides their stride, their pages and the pipelines that draw them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MeshKind {
+    /// Fill positions, `[i16; 2]` in tile units: 4 bytes. Paint comes from the layer's uniforms.
+    Fill,
+    /// Fills with per-feature paint: [`FillPaintVertex`], 16 bytes.
+    FillPaint,
+    /// Lines: [`LineVertex`], 12 bytes. Paint comes from the layer's uniforms.
+    Line,
+    /// Lines with per-feature paint: [`LinePaintVertex`], 36 bytes.
+    LinePaint,
+}
+
+impl MeshKind {
+    /// Every kind.
+    pub const ALL: [MeshKind; 4] = [MeshKind::Fill, MeshKind::FillPaint, MeshKind::Line, MeshKind::LinePaint];
+
+    /// Bytes per vertex: the vertex buffer stride.
+    pub const fn vertex_bytes(self) -> u32 {
+        match self {
+            MeshKind::Fill => size_of::<[i16; 2]>() as u32,
+            MeshKind::FillPaint => size_of::<FillPaintVertex>() as u32,
+            MeshKind::Line => size_of::<LineVertex>() as u32,
+            MeshKind::LinePaint => size_of::<LinePaintVertex>() as u32,
+        }
+    }
+
+    /// Whether fill layers draw it (else line layers do).
+    pub const fn is_fill(self) -> bool {
+        matches!(self, MeshKind::Fill | MeshKind::FillPaint)
+    }
+
+    /// Vertices in a page of this kind.
+    const fn page_vertices(self) -> u32 {
+        PAGE_VERTEX_BYTES / self.vertex_bytes()
+    }
+}
 
 /// First-fit allocator over `0..capacity`, with free ranges kept sorted and coalesced.
 #[derive(Debug)]
@@ -72,6 +114,7 @@ impl Ranges {
 
 #[derive(Debug)]
 struct Page {
+    kind: MeshKind,
     vertex_capacity: u32,
     index_capacity: u32,
     vertices: Ranges,
@@ -80,6 +123,7 @@ struct Page {
 
 #[derive(Debug, Default)]
 struct State {
+    /// Pages of every kind; a page's number is its index here.
     pages: Vec<Page>,
     used_bytes: u64,
 }
@@ -101,46 +145,71 @@ impl fmt::Debug for GeometryAllocator {
 /// A reservation in one page. Freed on drop.
 struct Allocation {
     state: Arc<Mutex<State>>,
+    kind: MeshKind,
     page: u32,
     vertices: Range<u32>,
     indices: Range<u32>,
 }
 
+impl Allocation {
+    fn bytes(&self) -> u64 {
+        bytes(self.kind, &self.vertices, &self.indices)
+    }
+}
+
 impl Drop for Allocation {
     fn drop(&mut self) {
+        let bytes = self.bytes();
         let mut state = self.state.lock();
-        state.used_bytes -= bytes(&self.vertices, &self.indices);
+        state.used_bytes -= bytes;
         let page = &mut state.pages[self.page as usize];
         page.vertices.free(self.vertices.clone());
         page.indices.free(self.indices.clone());
     }
 }
 
-fn bytes(vertices: &Range<u32>, indices: &Range<u32>) -> u64 {
-    vertices.len() as u64 * VERTEX_BYTES + indices.len() as u64 * 4
+fn bytes(kind: MeshKind, vertices: &Range<u32>, indices: &Range<u32>) -> u64 {
+    vertices.len() as u64 * u64::from(kind.vertex_bytes()) + indices.len() as u64 * 4
+}
+
+/// Vertex data waiting for upload, whatever its element type, so preparing a mesh never copies it.
+trait VertexData: Send + Sync {
+    fn bytes(&self) -> &[u8];
+}
+
+impl<V: Pod + Send + Sync> VertexData for Vec<V> {
+    fn bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(self)
+    }
 }
 
 /// A tile's geometry with space reserved and indices rebased, waiting for [`GeometryArena::upload`].
 pub struct PreparedMesh {
     allocation: Allocation,
-    vertices: Vec<[i16; 2]>,
+    vertices: Box<dyn VertexData>,
     indices: Vec<u32>,
 }
 
 impl fmt::Debug for PreparedMesh {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreparedMesh")
+            .field("kind", &self.allocation.kind)
             .field("page", &self.allocation.page)
-            .field("vertices", &self.vertices.len())
+            .field("vertices", &self.allocation.vertices.len())
             .field("indices", &self.indices.len())
             .finish()
     }
 }
 
 impl PreparedMesh {
+    /// What its vertices are.
+    pub fn kind(&self) -> MeshKind {
+        self.allocation.kind
+    }
+
     /// Bytes it will take on the GPU.
     pub fn bytes(&self) -> u64 {
-        bytes(&self.allocation.vertices, &self.allocation.indices)
+        self.allocation.bytes()
     }
 }
 
@@ -155,53 +224,76 @@ impl GeometryAllocator {
         self.0.lock().used_bytes
     }
 
-    /// Reserves space for a tile's fill geometry and rebases `indices` (relative to `vertices`) to the page, in
-    /// place. `None` when there are no triangles or the tile has more than `u32::MAX` vertices or indices.
-    pub fn prepare_fill(&self, vertices: Vec<[i16; 2]>, mut indices: Vec<u32>) -> Option<PreparedMesh> {
-        if vertices.is_empty() || indices.is_empty() {
+    /// Reserves space for a tile's geometry of `kind` and rebases `indices` (relative to `vertices`) to the page, in
+    /// place.
+    ///
+    /// `vertices` are the vertex bytes in `kind`'s format: a `Vec<u8>`, or a `Vec` of the vertex type itself
+    /// (`[i16; 2]`, [`FillPaintVertex`], [`LineVertex`] or [`LinePaintVertex`]), which is kept as it is until the
+    /// upload, without a copy.
+    ///
+    /// `None` when there are no triangles, when the vertex data isn't a whole number of `kind`'s vertices, or when
+    /// the tile has more than `u32::MAX` vertices or indices. Out-of-range indices (a bug upstream) are clamped to
+    /// the tile's own vertices, never another tile's.
+    pub fn prepare<V: Pod + Send + Sync>(
+        &self,
+        kind: MeshKind,
+        vertices: Vec<V>,
+        mut indices: Vec<u32>,
+    ) -> Option<PreparedMesh> {
+        let stride = kind.vertex_bytes() as usize;
+        let vertex_bytes = vertices.len().checked_mul(size_of::<V>())?;
+        if vertex_bytes == 0 || indices.is_empty() || !vertex_bytes.is_multiple_of(stride) {
             return None;
         }
-        let vertex_count = u32::try_from(vertices.len()).ok()?;
+        let vertex_count = u32::try_from(vertex_bytes / stride).ok()?;
         let index_count = u32::try_from(indices.len()).ok()?;
-        let allocation = {
-            let mut state = self.0.lock();
-            let found = state.pages.iter_mut().enumerate().find_map(|(i, page)| {
-                let vertices = page.vertices.alloc(vertex_count)?;
-                match page.indices.alloc(index_count) {
-                    Some(indices) => Some((i, vertices, indices)),
-                    None => {
-                        page.vertices.free(vertices);
-                        None
-                    }
-                }
-            });
-            let (page, vertex_range, index_range) = match found {
-                Some(found) => found,
-                None => {
-                    // A new page, at least as big as this tile.
-                    let vertex_capacity = PAGE_VERTICES.max(vertex_count);
-                    let index_capacity = PAGE_INDICES.max(index_count);
-                    let mut page = Page {
-                        vertex_capacity,
-                        index_capacity,
-                        vertices: Ranges::new(vertex_capacity),
-                        indices: Ranges::new(index_capacity),
-                    };
-                    let vertices = page.vertices.alloc(vertex_count).expect("fits a new page");
-                    let indices = page.indices.alloc(index_count).expect("fits a new page");
-                    state.pages.push(page);
-                    (state.pages.len() - 1, vertices, indices)
-                }
-            };
-            state.used_bytes += bytes(&vertex_range, &index_range);
-            Allocation { state: self.0.clone(), page: page as u32, vertices: vertex_range, indices: index_range }
-        };
-        // Out-of-range indices (a bug upstream) are clamped to the tile's own vertices, never another tile's.
+        let allocation = self.reserve(kind, vertex_count, index_count);
         let (base, last) = (allocation.vertices.start, vertex_count - 1);
         for index in &mut indices {
             *index = base + (*index).min(last);
         }
-        Some(PreparedMesh { allocation, vertices, indices })
+        Some(PreparedMesh { allocation, vertices: Box::new(vertices), indices })
+    }
+
+    /// [`prepare`](Self::prepare) for [`MeshKind::Fill`].
+    pub fn prepare_fill(&self, vertices: Vec<[i16; 2]>, indices: Vec<u32>) -> Option<PreparedMesh> {
+        self.prepare(MeshKind::Fill, vertices, indices)
+    }
+
+    /// Finds room in a page of `kind`, or adds a page.
+    fn reserve(&self, kind: MeshKind, vertex_count: u32, index_count: u32) -> Allocation {
+        let mut state = self.0.lock();
+        let found = state.pages.iter_mut().enumerate().filter(|(_, page)| page.kind == kind).find_map(|(i, page)| {
+            let vertices = page.vertices.alloc(vertex_count)?;
+            match page.indices.alloc(index_count) {
+                Some(indices) => Some((i, vertices, indices)),
+                None => {
+                    page.vertices.free(vertices);
+                    None
+                }
+            }
+        });
+        let (page, vertices, indices) = match found {
+            Some(found) => found,
+            None => {
+                // A new page, at least as big as this tile.
+                let vertex_capacity = kind.page_vertices().max(vertex_count);
+                let index_capacity = (kind.page_vertices() * PAGE_INDICES_PER_VERTEX).max(index_count);
+                let mut page = Page {
+                    kind,
+                    vertex_capacity,
+                    index_capacity,
+                    vertices: Ranges::new(vertex_capacity),
+                    indices: Ranges::new(index_capacity),
+                };
+                let vertices = page.vertices.alloc(vertex_count).expect("fits a new page");
+                let indices = page.indices.alloc(index_count).expect("fits a new page");
+                state.pages.push(page);
+                (state.pages.len() - 1, vertices, indices)
+            }
+        };
+        state.used_bytes += bytes(kind, &vertices, &indices);
+        Allocation { state: self.0.clone(), kind, page: page as u32, vertices, indices }
     }
 }
 
@@ -213,6 +305,7 @@ pub struct TileMesh {
 impl fmt::Debug for TileMesh {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TileMesh")
+            .field("kind", &self.allocation.kind)
             .field("page", &self.allocation.page)
             .field("indices", &self.allocation.indices)
             .finish()
@@ -220,6 +313,11 @@ impl fmt::Debug for TileMesh {
 }
 
 impl TileMesh {
+    /// What its vertices are.
+    pub fn kind(&self) -> MeshKind {
+        self.allocation.kind
+    }
+
     /// The page its geometry is in.
     pub fn page(&self) -> u32 {
         self.allocation.page
@@ -237,7 +335,7 @@ impl TileMesh {
 
     /// GPU memory it uses, in bytes.
     pub fn bytes(&self) -> u64 {
-        bytes(&self.allocation.vertices, &self.allocation.indices)
+        self.allocation.bytes()
     }
 }
 
@@ -268,6 +366,7 @@ impl GeometryArena {
     /// Copies a prepared mesh into its page, creating the page's buffers on first use.
     pub fn upload(&mut self, ctx: &GpuContext, mesh: PreparedMesh) -> TileMesh {
         let page = mesh.allocation.page as usize;
+        let stride = u64::from(mesh.allocation.kind.vertex_bytes());
         if self.pages.len() <= page {
             self.pages.resize_with(page + 1, || None);
         }
@@ -287,18 +386,15 @@ impl GeometryArena {
             PageBuffers {
                 vertices: buffer(
                     "level tile vertices",
-                    u64::from(vertex_capacity) * VERTEX_BYTES,
+                    u64::from(vertex_capacity) * stride,
                     wgpu::BufferUsages::VERTEX,
                 ),
                 indices: buffer("level tile indices", u64::from(index_capacity) * 4, wgpu::BufferUsages::INDEX),
             }
         });
         let a = &mesh.allocation;
-        ctx.queue.write_buffer(
-            &buffers.vertices,
-            u64::from(a.vertices.start) * VERTEX_BYTES,
-            bytemuck::cast_slice(&mesh.vertices),
-        );
+        // Every stride is a multiple of 4, as buffer writes require.
+        ctx.queue.write_buffer(&buffers.vertices, u64::from(a.vertices.start) * stride, mesh.vertices.bytes());
         ctx.queue.write_buffer(&buffers.indices, u64::from(a.indices.start) * 4, bytemuck::cast_slice(&mesh.indices));
         TileMesh { allocation: mesh.allocation }
     }
@@ -368,10 +464,78 @@ mod tests {
     #[test]
     fn big_tiles_get_their_own_page() {
         let allocator = GeometryAllocator::new();
-        let big = vec![[0i16, 0]; PAGE_VERTICES as usize + 10];
+        let big = vec![[0i16, 0]; MeshKind::Fill.page_vertices() as usize + 10];
         let mesh = allocator.prepare_fill(big, vec![0, 1, 2]).unwrap();
         let small = allocator.prepare_fill(vec![[0, 0]; 3], vec![0, 1, 2]).unwrap();
         assert_eq!(mesh.allocation.page, 0);
         assert_eq!(small.allocation.page, 1, "the oversized page is full");
+    }
+
+    #[test]
+    fn strides_match_the_vertex_formats() {
+        assert_eq!(MeshKind::ALL.map(MeshKind::vertex_bytes), [4, 16, 12, 36]);
+        // A page of fills is unchanged by kinds: 1 Mi vertices and 2 Mi indices.
+        assert_eq!(MeshKind::Fill.page_vertices(), 1 << 20);
+        for kind in MeshKind::ALL {
+            assert!(kind.vertex_bytes().is_multiple_of(4), "buffer writes need 4-byte multiples");
+            assert!(kind.page_vertices() * kind.vertex_bytes() <= PAGE_VERTEX_BYTES);
+        }
+    }
+
+    #[test]
+    fn each_kind_has_its_own_pages() {
+        let allocator = GeometryAllocator::new();
+        let line = |n: usize| vec![LineVertex::default(); n];
+        let fill = allocator.prepare_fill(vec![[0, 0]; 3], vec![0, 1, 2]).unwrap();
+        let a = allocator.prepare(MeshKind::Line, line(4), vec![0, 1, 2, 2, 1, 3]).unwrap();
+        let b = allocator.prepare(MeshKind::Line, line(3), vec![0, 1, 2]).unwrap();
+        let paint = allocator.prepare(MeshKind::LinePaint, vec![LinePaintVertex::default(); 3], vec![0, 1, 2]).unwrap();
+        assert_eq!(
+            [fill.kind(), a.kind(), b.kind(), paint.kind()],
+            [MeshKind::Fill, MeshKind::Line, MeshKind::Line, MeshKind::LinePaint]
+        );
+        // Lines share a page of their own, after the fill page; paint lines get another.
+        assert_eq!([fill.allocation.page, a.allocation.page, b.allocation.page, paint.allocation.page], [0, 1, 1, 2]);
+        // Indices are rebased within the line page, which starts empty.
+        assert_eq!(b.indices, [4, 5, 6]);
+        assert_eq!(allocator.used_bytes(), (3 * 4 + 3 * 4) + (7 * 12 + 9 * 4) + (3 * 36 + 3 * 4));
+        drop((fill, a, b, paint));
+        assert_eq!(allocator.used_bytes(), 0);
+    }
+
+    #[test]
+    fn vertices_can_come_as_bytes() {
+        let allocator = GeometryAllocator::new();
+        let vertices = [
+            LineVertex { pos: [1, 2], extrude: [0, 63], side: 1, flags: 0, dist: 0.0 },
+            LineVertex { pos: [1, 2], extrude: [0, -63], side: -1, flags: 0, dist: 0.0 },
+            LineVertex { pos: [9, 2], extrude: [0, 63], side: 1, flags: 0, dist: 8.0 },
+            LineVertex { pos: [9, 2], extrude: [0, -63], side: -1, flags: 0, dist: 8.0 },
+        ];
+        let bytes: Vec<u8> = bytemuck::cast_slice(&vertices).to_vec();
+        let from_bytes = allocator.prepare(MeshKind::Line, bytes.clone(), vec![0, 1, 2, 2, 1, 3]).unwrap();
+        let typed = allocator.prepare(MeshKind::Line, vertices.to_vec(), vec![0, 1, 2, 2, 1, 3]).unwrap();
+        assert_eq!(from_bytes.vertices.bytes(), typed.vertices.bytes());
+        assert_eq!(from_bytes.allocation.vertices.len(), 4);
+        // Not a whole number of vertices of the kind (48 bytes are 1⅓ paint-line vertices): refused rather than drawn
+        // from misaligned data.
+        assert!(allocator.prepare(MeshKind::Line, bytes[..47].to_vec(), vec![0, 1, 2]).is_none());
+        assert!(allocator.prepare(MeshKind::LinePaint, bytes, vec![0, 1, 2]).is_none());
+        assert!(allocator.prepare(MeshKind::Line, Vec::<u8>::new(), vec![0, 1, 2]).is_none());
+        assert!(allocator.prepare(MeshKind::Line, vertices.to_vec(), Vec::new()).is_none());
+    }
+
+    #[test]
+    fn big_meshes_of_wide_kinds_get_their_own_page() {
+        let allocator = GeometryAllocator::new();
+        let capacity = MeshKind::LinePaint.page_vertices() as usize;
+        // 4 MiB of 36-byte vertices.
+        assert_eq!(capacity, (4 << 20) / 36);
+        let full = allocator.prepare(MeshKind::LinePaint, vec![LinePaintVertex::default(); capacity], vec![0]).unwrap();
+        let big =
+            allocator.prepare(MeshKind::LinePaint, vec![LinePaintVertex::default(); capacity + 1], vec![0]).unwrap();
+        let small = allocator.prepare(MeshKind::LinePaint, vec![LinePaintVertex::default(); 1], vec![0]).unwrap();
+        assert_eq!([full.allocation.page, big.allocation.page, small.allocation.page], [0, 1, 2]);
+        assert_eq!(allocator.0.lock().pages[1].vertex_capacity, capacity as u32 + 1);
     }
 }

@@ -206,8 +206,8 @@ impl LayerBuild {
         }
     }
 
-    /// Whether any per-feature paint also depends on zoom.
-    fn samples_zoom(&self) -> bool {
+    /// Whether any per-feature paint also depends on zoom (its two zoom samples are blended per frame).
+    pub fn samples_zoom(&self) -> bool {
         let mut zoom = false;
         let mut check = |class: level_style::EvalClass| zoom |= class.depends_on_zoom() && class.depends_on_feature();
         let mut line = |p: &LineFeaturePaint| {

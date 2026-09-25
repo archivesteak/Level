@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use level_core::bucket::LayerRange;
+use level_core::bucket::{LayerRange, MeshKind, Part};
 use level_geo::{TileCoverOptions, TileId, Transform, WrappedTileId};
 use level_render::{GeometryArena, GpuContext, PreparedMesh, TileMesh};
 
@@ -36,10 +36,24 @@ const RETRY_MAX_NS: u64 = 60_000_000_000;
 /// Keep at most this many tiny "nothing here" / "bad tile" records.
 const MAX_NEGATIVE_ENTRIES: usize = 2048;
 
-/// A tile built on a worker: its geometry, prepared for upload, and each style layer's index range.
+/// A tile's meshes, one per vertex format, indexed by [`mesh_index`].
+pub(crate) type Meshes<T> = [Option<T>; 4];
+
+/// Where a tile keeps its mesh of vertex format `kind` in [`Meshes`].
+pub(crate) fn mesh_index(kind: MeshKind) -> usize {
+    match kind {
+        MeshKind::Fill => 0,
+        MeshKind::FillPaint => 1,
+        MeshKind::Line => 2,
+        MeshKind::LinePaint => 3,
+    }
+}
+
+/// A tile built on a worker: its geometry, prepared for upload, and each style layer part's index range.
 #[derive(Debug)]
 pub(crate) struct BuiltTile {
-    pub mesh: Option<PreparedMesh>,
+    /// Boxed: builds travel in messages and wait in tile slots, which stay small.
+    pub meshes: Box<Meshes<PreparedMesh>>,
     pub layers: Vec<LayerRange>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
@@ -48,8 +62,8 @@ pub(crate) struct BuiltTile {
 /// A tile on the GPU.
 #[derive(Debug)]
 pub(crate) struct ReadyTile {
-    pub mesh: Option<TileMesh>,
-    /// Sorted by layer.
+    pub meshes: Meshes<TileMesh>,
+    /// Sorted by layer, then part.
     pub layers: Vec<LayerRange>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
@@ -57,12 +71,14 @@ pub(crate) struct ReadyTile {
 
 impl ReadyTile {
     fn bytes(&self) -> u64 {
-        self.mesh.as_ref().map_or(0, TileMesh::bytes)
+        self.meshes.iter().flatten().map(TileMesh::bytes).sum()
     }
 
-    /// The index range of style layer `layer`, if this tile has any of it.
-    pub fn layer(&self, layer: u32) -> Option<&LayerRange> {
-        self.layers.binary_search_by_key(&layer, |r| r.layer).ok().map(|i| &self.layers[i])
+    /// The mesh and index range of `part` of style layer `layer`, if this tile has any of it.
+    pub fn part(&self, layer: u32, part: Part) -> Option<(&TileMesh, &LayerRange)> {
+        let i = self.layers.binary_search_by_key(&(layer, part), |r| (r.layer, r.part)).ok()?;
+        let range = &self.layers[i];
+        Some((self.meshes[mesh_index(range.kind)].as_ref()?, range))
     }
 }
 
@@ -148,8 +164,8 @@ impl UploadBudget {
 pub(crate) trait Uploader {
     /// Whether the frame's budget is spent.
     fn spent(&self) -> bool;
-    /// Uploads a tile's mesh (none for a tile with nothing to draw), charging the budget.
-    fn upload(&mut self, mesh: Option<PreparedMesh>) -> Option<TileMesh>;
+    /// Uploads a tile's meshes, charging the budget one tile and their bytes.
+    fn upload(&mut self, meshes: Meshes<PreparedMesh>) -> Meshes<TileMesh>;
 }
 
 /// The engine's uploader.
@@ -164,11 +180,12 @@ impl Uploader for GpuUploader<'_> {
         self.budget.tiles == 0 || self.budget.bytes == 0
     }
 
-    fn upload(&mut self, mesh: Option<PreparedMesh>) -> Option<TileMesh> {
-        let mesh = mesh.map(|prepared| self.arena.upload(self.ctx, prepared));
+    fn upload(&mut self, meshes: Meshes<PreparedMesh>) -> Meshes<TileMesh> {
+        let meshes = meshes.map(|mesh| mesh.map(|prepared| self.arena.upload(self.ctx, prepared)));
+        let bytes: u64 = meshes.iter().flatten().map(TileMesh::bytes).sum();
         self.budget.tiles = self.budget.tiles.saturating_sub(1);
-        self.budget.bytes = self.budget.bytes.saturating_sub(mesh.as_ref().map_or(0, TileMesh::bytes));
-        mesh
+        self.budget.bytes = self.budget.bytes.saturating_sub(bytes);
+        meshes
     }
 }
 
@@ -594,7 +611,8 @@ fn upload_tiles(
             let Slot::Built(built) = std::mem::replace(&mut entry.slot, Slot::Empty) else { unreachable!() };
             built
         };
-        let ready = ReadyTile { mesh: uploader.upload(built.mesh), layers: built.layers, eval_zoom: built.eval_zoom };
+        let meshes = uploader.upload(*built.meshes);
+        let ready = ReadyTile { meshes, layers: built.layers, eval_zoom: built.eval_zoom };
         *ready_bytes += ready.bytes();
         if let Slot::Ready(old) = std::mem::replace(&mut entry.slot, Slot::Ready(ready)) {
             *ready_bytes -= old.bytes();
@@ -622,10 +640,10 @@ mod tests {
             self.0 == 0
         }
 
-        fn upload(&mut self, mesh: Option<PreparedMesh>) -> Option<TileMesh> {
-            assert!(mesh.is_none());
+        fn upload(&mut self, meshes: Meshes<PreparedMesh>) -> Meshes<TileMesh> {
+            assert!(meshes.iter().all(Option::is_none));
             self.0 -= 1;
-            None
+            [None, None, None, None]
         }
     }
 
@@ -649,7 +667,8 @@ mod tests {
 
     /// A tile's build, with nothing to draw.
     fn built(eval_zoom: u8) -> Loaded<BuiltTile> {
-        Loaded::Data { value: BuiltTile { mesh: None, layers: Vec::new(), eval_zoom }, stale: false }
+        let value = BuiltTile { meshes: Box::new([None, None, None, None]), layers: Vec::new(), eval_zoom };
+        Loaded::Data { value, stale: false }
     }
 
     /// Delivers a build for every load, at its evaluation zoom. Returns how many deliveries could change the picture.

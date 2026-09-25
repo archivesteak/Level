@@ -1911,8 +1911,11 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
+ "level-geo",
+ "level-geometry",
  "log",
  "parking_lot",
+ "png",
  "pollster",
  "wgpu",
 ]
