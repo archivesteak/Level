@@ -53,7 +53,7 @@ fn line(index: u32, source_layer: &str) -> LayerBuild {
 }
 
 fn spec(layers: Vec<LayerBuild>) -> BuildSpec {
-    BuildSpec { layers, palette: Arc::new(Palette::new()) }
+    BuildSpec { layers, palette: Arc::new(Palette::new()), ..BuildSpec::default() }
 }
 
 fn base_style() -> BuildSpec {
@@ -336,7 +336,11 @@ fn per_feature_palette_colours_keep_their_tokens() {
         };
         layer
     };
-    let with = |layer, palette: &Palette| BuildSpec { layers: vec![layer], palette: Arc::new(palette.clone()) };
+    let with = |layer, palette: &Palette| BuildSpec {
+        layers: vec![layer],
+        palette: Arc::new(palette.clone()),
+        ..BuildSpec::default()
+    };
 
     // A chosen token is stored as its slot (park: position 1, slot 2), with the opacity in a white colour.
     let spec = with(landuse("class == 'residential' ? @park : #00ff00"), &palette);

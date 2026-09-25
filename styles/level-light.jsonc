@@ -1,11 +1,17 @@
 // Level Light: a quiet, neutral base map for the OpenMapTiles schema, served by OpenFreeMap.
 // Its `dark` theme is Level Dark. Every colour is a palette token, so switching theme cross-fades without rebuilding
-// anything. Widths are dp. Labels arrive with symbol layers.
+// anything. Widths and text sizes are dp. Labels are in the map language, in the built-in Noto Sans; later label
+// layers are placed first, so cities win over towns, towns over neighbourhoods, and so on down to rivers.
 {
   "$schema": "./level-style.schema.json",
   "version": 1,
   "name": "Level Light",
   "transition": 300,
+
+  "fonts": {
+    "default": ["Noto Sans Regular"],
+    "medium": ["Noto Sans Medium"]
+  },
 
   "sources": {
     "openmaptiles": {
@@ -44,7 +50,12 @@
     "path": "#cdcdcd",
     "rail": "#c4c4c4",
     "boundary": "#a9a9b5",
-    "boundary_state": "#c4c4cc"
+    "boundary_state": "#c4c4cc",
+    "label": "#454548",
+    "label_muted": "#7a7a80",
+    "label_road": "#6c6c72",
+    "label_water": "#687a90",
+    "halo": "#f3f3f3"
   },
 
   "themes": {
@@ -77,7 +88,12 @@
       "path": "#2e2f33",
       "rail": "#36373b",
       "boundary": "#5a5a66",
-      "boundary_state": "#45454f"
+      "boundary_state": "#45454f",
+      "label": "#cacacf",
+      "label_muted": "#8b8b93",
+      "label_road": "#9c9ca4",
+      "label_water": "#7d8ea6",
+      "halo": "#121314"
     }
   },
 
@@ -214,6 +230,40 @@
       "color": "@boundary_state", "width": "interpolate(linear, zoom, 3 => 0.5, 12 => 1.5)", "dasharray": [3, 1.5] },
     { "id": "boundary-country", "type": "line", "source": "openmaptiles", "source_layer": "boundary",
       "filter": "admin_level == 2 && maritime != 1 && disputed != 1",
-      "color": "@boundary", "width": "interpolate(linear, zoom, 0 => 0.6, 10 => 2)", "join": "round" }
+      "color": "@boundary", "width": "interpolate(linear, zoom, 0 => 0.6, 10 => 2)", "join": "round" },
+
+    // ---- Labels -------------------------------------------------------------------------------------------------
+    { "id": "water-name-line", "type": "symbol", "source": "openmaptiles", "source_layer": "water_name",
+      "filter": "geometry_type() == 'line'", "minzoom": 11, "placement": "line", "spacing": 400,
+      "text": "localized_name()", "text_size": "interpolate(linear, zoom, 11 => 11, 16 => 14)",
+      "text_letter_spacing": 0.08, "text_slant": 12,
+      "text_color": "@label_water", "halo_color": "@water", "halo_width": 1.2 },
+    { "id": "water-name-point", "type": "symbol", "source": "openmaptiles", "source_layer": "water_name",
+      "filter": "geometry_type() == 'point'", "minzoom": 9,
+      "text": "localized_name()", "text_size": "interpolate(linear, zoom, 9 => 11, 16 => 15)", "text_max_width": 7,
+      "text_letter_spacing": 0.08, "text_slant": 12,
+      "text_color": "@label_water", "halo_color": "@water", "halo_width": 1.2 },
+    { "id": "street-names", "type": "symbol", "source": "openmaptiles", "source_layer": "transportation_name",
+      "filter": "class in ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'service']", "minzoom": 13,
+      "placement": "line", "spacing": 300, "max_angle": 40,
+      "text": "localized_name()", "text_size": "interpolate(linear, zoom, 13 => 10, 17 => 13, 20 => 16)",
+      "text_color": "@label_road", "halo_color": "@road", "halo_width": 1.5 },
+    { "id": "poi-names", "type": "symbol", "source": "openmaptiles", "source_layer": "poi",
+      "filter": "rank <= 20", "minzoom": 15, "sort_key": "rank",
+      "text": "localized_name()", "text_size": 11, "text_max_width": 8,
+      "text_color": "@label_muted", "halo_color": "@halo", "halo_width": 1.2 },
+    { "id": "place-neighbourhood", "type": "symbol", "source": "openmaptiles", "source_layer": "place",
+      "filter": "class in ['suburb', 'quarter', 'neighbourhood']", "minzoom": 11, "maxzoom": 16,
+      "text": "localized_name()", "font": "medium", "text_transform": "uppercase", "text_letter_spacing": 0.12,
+      "text_size": "interpolate(linear, zoom, 11 => 10, 15 => 12)", "text_max_width": 8,
+      "text_color": "@label_muted", "halo_color": "@halo", "halo_width": 1.5 },
+    { "id": "place-town", "type": "symbol", "source": "openmaptiles", "source_layer": "place",
+      "filter": "class in ['town', 'village', 'hamlet']", "minzoom": 8, "maxzoom": 15, "sort_key": "rank",
+      "text": "localized_name()", "font": "medium", "text_size": "interpolate(linear, zoom, 8 => 11, 14 => 15)",
+      "text_max_width": 8, "text_color": "@label", "halo_color": "@halo", "halo_width": 1.5 },
+    { "id": "place-city", "type": "symbol", "source": "openmaptiles", "source_layer": "place",
+      "filter": "class == 'city'", "maxzoom": 14, "sort_key": "rank",
+      "text": "localized_name()", "font": "medium", "text_size": "interpolate(linear, zoom, 4 => 12, 12 => 20)",
+      "text_max_width": 8, "text_color": "@label", "halo_color": "@halo", "halo_width": 1.8 }
   ]
 }

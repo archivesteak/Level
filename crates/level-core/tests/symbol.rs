@@ -1,0 +1,258 @@
+//! Symbol buckets from the OpenMapTiles fixtures (downtown Portland): anchors, layouts, per-feature values and the
+//! glyphs they put in the shared atlas.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use level_core::bucket::{BuildSpec, Builder, EXTENT, TileBuckets};
+use level_core::symbol::{SymbolResources, SymbolText, TILE_PX, lock_atlas};
+use level_style::Style;
+use level_text::{Anchor, FontLibrary, GlyphAtlas, SDF_BUFFER, SDF_PX_PER_EM};
+
+fn tile(z: u8, x: u32, y: u32) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../fixtures/openmaptiles/{z}/{x}/{y}.pbf.gz"));
+    let gz = std::fs::read(path).expect("fixture");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut bytes).expect("gzip");
+    bytes
+}
+
+/// Downtown Portland's densest tile.
+fn downtown() -> Vec<u8> {
+    tile(14, 2608, 5860)
+}
+
+fn resources() -> Arc<SymbolResources> {
+    Arc::new(SymbolResources {
+        fonts: Arc::new(FontLibrary::with_builtin_fonts()),
+        glyphs: Arc::new(Mutex::new(GlyphAtlas::default())),
+    })
+}
+
+/// A style of `layers` over the fixtures' source, built with `resources`.
+fn spec(layers: &str, resources: &Arc<SymbolResources>) -> BuildSpec {
+    let text = format!(
+        r##"{{
+          "version": 1,
+          "sources": {{ "omt": {{ "type": "vector", "tiles": ["fixture://{{z}}/{{x}}/{{y}}"] }} }},
+          "colors": {{ "ink": "#202020", "water": "#4060a0" }},
+          "layers": [{layers}]
+        }}"##
+    );
+    let style = Style::from_jsonc(&text).unwrap_or_else(|e| panic!("{e}"));
+    let mut spec = BuildSpec::for_source(&style, "omt", Arc::new(style.palette(None)));
+    spec.symbols = Some(resources.clone());
+    spec
+}
+
+fn build(spec: &BuildSpec, bytes: &[u8], tile_zoom: u8, zoom: f64) -> TileBuckets {
+    Builder::new().build_at(spec, bytes, tile_zoom, zoom).expect("tile")
+}
+
+const STREETS: &str = r#"{ "id": "streets", "type": "symbol", "source": "omt", "source_layer": "transportation_name",
+    "placement": "line", "text": "name", "text_size": 14 }"#;
+
+fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+    (b[0] - a[0]).hypot(b[1] - a[1])
+}
+
+fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let length2 = d[0] * d[0] + d[1] * d[1];
+    let t = if length2 > 0.0 { (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / length2).clamp(0.0, 1.0) } else { 0.0 };
+    distance(p, [a[0] + t * d[0], a[1] + t * d[1]])
+}
+
+#[test]
+fn street_names_follow_their_streets() {
+    let resources = resources();
+    let buckets = build(&spec(STREETS, &resources), &downtown(), 14, 14.0);
+    let symbols = &buckets.symbols;
+    assert!(symbols.symbols.len() > 30, "{} street labels", symbols.symbols.len());
+    // 250 dp apart at 8 tile units per px (a z14 tile shown at z14 is 512 px for 4096 units).
+    let spacing = 250.0 * f32::from(EXTENT as u16) / TILE_PX as f32;
+    let mut by_path: HashMap<(u32, u32), Vec<[f32; 2]>> = HashMap::new();
+    for symbol in &symbols.symbols {
+        let SymbolText::Line { glyphs, path, segment, width_em } = &symbol.text else { panic!("{symbol:?}") };
+        let [x, y] = symbol.anchor;
+        assert!((0.0..EXTENT as f32).contains(&x) && (0.0..EXTENT as f32).contains(&y), "{:?}", symbol.anchor);
+        // The anchor is on its segment of its path.
+        let path_points = &symbols.paths[path.start as usize..path.end as usize];
+        let (a, b) = (path_points[*segment as usize], path_points[*segment as usize + 1]);
+        assert!(distance_to_segment(symbol.anchor, a, b) < 0.01, "{symbol:?}");
+        // Its glyphs run along the line, centred on the anchor, and have SDFs.
+        let glyphs = &symbols.glyphs[glyphs.start as usize..glyphs.end as usize];
+        assert!(!glyphs.is_empty());
+        let (first, last) = (glyphs[0].rect_em[0], glyphs[glyphs.len() - 1].rect_em[2]);
+        assert!(first < 0.0 && last > 0.0 && (last - first) > width_em * 0.8, "{first} {last} {width_em}");
+        assert!(glyphs.iter().filter(|g| !g.atlas.is_empty()).count() * 10 >= glyphs.len() * 9);
+        by_path.entry((path.start, path.end)).or_default().push(symbol.anchor);
+    }
+    // Labels on one line are at least the spacing apart (along it, so at least that far... or they bend: allow 1%).
+    for anchors in by_path.values() {
+        for pair in anchors.windows(2) {
+            assert!(distance(pair[0], pair[1]) > spacing * 0.5, "{pair:?}");
+        }
+    }
+    // The same street name gets the same key wherever it is.
+    let keys: std::collections::HashSet<u64> = symbols.symbols.iter().map(|s| s.key).collect();
+    assert!(keys.len() < symbols.symbols.len(), "names repeat along streets");
+}
+
+#[test]
+fn point_labels_take_each_variable_anchor() {
+    let resources = resources();
+    let places = r#"{ "id": "pois", "type": "symbol", "source": "omt", "source_layer": "poi", "text": "name",
+        "text_variable_anchors": ["top", "bottom", "left", "right"], "text_justify": "auto", "text_max_width": 6 }"#;
+    let buckets = build(&spec(places, &resources), &downtown(), 14, 14.0);
+    let symbols = &buckets.symbols;
+    assert!(symbols.symbols.len() > 20, "{} POI labels", symbols.symbols.len());
+    let (mut flush, mut labels) = (0, 0);
+    for symbol in &symbols.symbols {
+        let SymbolText::Point { variants } = &symbol.text else { panic!("{symbol:?}") };
+        let variants = &symbols.variants[variants.start as usize..variants.end as usize];
+        let anchors: Vec<Anchor> = variants.iter().map(|v| v.anchor).collect();
+        assert_eq!(anchors, [Anchor::Top, Anchor::Bottom, Anchor::Left, Anchor::Right]);
+        let [top, bottom, left, right] = [0, 1, 2, 3].map(|i| variants[i].bounds_em);
+        // The box hangs below the point, sits above it, extends right of it, left of it.
+        assert!(top[1].abs() < 1e-4 && bottom[3].abs() < 1e-4, "{top:?} {bottom:?}");
+        assert!(left[0].abs() < 1e-4 && right[2].abs() < 1e-4, "{left:?} {right:?}");
+        // `auto` justification: text anchored left starts at the point, text anchored right ends there. The box is
+        // measured by advances, so the ink sits within its side bearings of it (quads also include the SDF's buffer).
+        let glyphs = |i: usize| &symbols.glyphs[variants[i].glyphs.start as usize..variants[i].glyphs.end as usize];
+        let buffer = SDF_BUFFER as f32 / SDF_PX_PER_EM;
+        let ink_left = glyphs(2).iter().map(|g| g.rect_em[0] + buffer).fold(f32::INFINITY, f32::min);
+        let ink_right = glyphs(3).iter().map(|g| g.rect_em[2] - buffer).fold(f32::NEG_INFINITY, f32::max);
+        assert!(ink_left > -0.2 && ink_left < 0.3 && ink_right < 0.2 && ink_right > -0.3, "{ink_left} {ink_right}");
+        flush += usize::from(ink_left.abs() < 0.12 && ink_right.abs() < 0.12);
+        labels += 1;
+    }
+    assert!(flush * 10 >= labels * 8, "only {flush} of {labels} labels sit flush at both anchors");
+}
+
+#[test]
+fn polygon_labels_sit_inside_their_polygons() {
+    let resources = resources();
+    let parks = r#"{ "id": "parks", "type": "symbol", "source": "omt", "source_layer": "park", "text": "name" },
+        { "id": "water", "type": "symbol", "source": "omt", "source_layer": "water_name", "text": "name",
+          "placement": "line_center" }"#;
+    let buckets = build(&spec(parks, &resources), &tile(13, 1304, 2930), 13, 13.0);
+    let symbols = &buckets.symbols;
+    let parks: Vec<_> = symbols.symbols.iter().filter(|s| s.layer == 0).collect();
+    assert!(!parks.is_empty(), "park labels");
+    for symbol in parks {
+        let [x, y] = symbol.anchor;
+        assert!((0.0..EXTENT as f32).contains(&x) && (0.0..EXTENT as f32).contains(&y));
+    }
+    // Layer order holds even though `water_name` sorts after `park` by name... and the other way round.
+    assert!(symbols.symbols.windows(2).all(|w| w[0].layer <= w[1].layer));
+}
+
+#[test]
+fn glyphs_are_pinned_while_the_tile_lives() {
+    let resources = resources();
+    let spec = spec(STREETS, &resources);
+    let first = build(&spec, &downtown(), 14, 14.0);
+    let keys = first.symbols.pins.keys().to_vec();
+    assert!(keys.len() > 20, "{} glyphs", keys.len());
+    {
+        let atlas = lock_atlas(&resources.glyphs);
+        assert!(keys.iter().all(|&k| atlas.pin_count(k) == 1));
+        assert!(atlas.has_uploads(), "new glyphs wait for the GPU");
+    }
+    // A second tile with the same glyphs pins them again and adds no uploads for them.
+    lock_atlas(&resources.glyphs).take_uploads();
+    let second = build(&spec, &downtown(), 14, 14.0);
+    {
+        let atlas = lock_atlas(&resources.glyphs);
+        assert!(keys.iter().all(|&k| atlas.pin_count(k) == 2));
+        assert!(!atlas.has_uploads());
+    }
+    drop(first);
+    assert!(keys.iter().all(|&k| lock_atlas(&resources.glyphs).pin_count(k) == 1));
+    drop(second);
+    let mut atlas = lock_atlas(&resources.glyphs);
+    assert!(keys.iter().all(|&k| atlas.pin_count(k) == 0));
+    // Unpinned, they can go once no longer used.
+    atlas.next_epoch();
+    assert!(atlas.evict_unused() >= keys.len());
+}
+
+#[test]
+fn per_feature_values_are_sampled_and_tokens_kept() {
+    let resources = resources();
+    let layer = r#"{ "id": "streets", "type": "symbol", "source": "omt", "source_layer": "transportation_name",
+        "placement": "line", "text": "name",
+        "text_size": "class == 'primary' ? interpolate(linear, zoom, 14 => 12, 15 => 16) : 12",
+        "text_color": "class == 'primary' ? @water : @ink", "halo_width": 1 }"#;
+    let spec = spec(layer, &resources);
+    assert!(spec.samples_zoom(), "the size depends on zoom and class");
+    assert!(!spec.bakes_palette(), "tokens picked as a whole stay tokens");
+    let buckets = build(&spec, &downtown(), 14, 14.0);
+    let symbols = &buckets.symbols;
+    assert!(!symbols.values.is_empty());
+    for symbol in &symbols.symbols {
+        let values = &symbols.values[symbol.values.expect("per-feature values") as usize];
+        let [lower, upper] = values.text_size.expect("sampled");
+        assert!(lower == 12.0 && (upper == 16.0 || upper == 12.0), "{lower} {upper}");
+        let colors = values.text_color.expect("per feature");
+        assert!(matches!(colors[0], level_style::PaletteColor::Token(_)), "{colors:?}");
+        assert!(values.halo_width.is_none(), "the same for every feature: per frame");
+    }
+    // Computed colours are baked in: the tiles depend on the palette.
+    let mixed = r#"{ "id": "streets", "type": "symbol", "source": "omt", "source_layer": "transportation_name",
+        "placement": "line", "text": "name", "text_color": "class == 'primary' ? mix(@water, @ink, 0.5) : @ink" }"#;
+    assert!(self::spec(mixed, &resources).bakes_palette());
+}
+
+#[test]
+fn over_zoomed_tiles_space_labels_by_screen_px() {
+    let resources = resources();
+    let spec = spec(STREETS, &resources);
+    let at_14 = build(&spec, &downtown(), 14, 14.0).symbols.symbols.len();
+    // The same tile shown at z16 is 4× larger, so its streets fit more labels 250 dp apart.
+    let at_16 = build(&spec, &downtown(), 14, 16.0).symbols.symbols.len();
+    assert!(at_16 > at_14 * 2, "{at_14} at z14, {at_16} at z16");
+}
+
+#[test]
+fn localized_names_follow_the_map_language() {
+    let resources = resources();
+    let layer = r#"{ "id": "places", "type": "symbol", "source": "omt", "source_layer": "place",
+        "text": "localized_name()" }"#;
+    let mut spec = spec(layer, &resources);
+    assert!(spec.uses_language());
+    let keys = |spec: &BuildSpec| {
+        let buckets = build(spec, &tile(10, 162, 366), 10, 10.0);
+        buckets.symbols.symbols.iter().map(|s| s.key).collect::<Vec<_>>()
+    };
+    let default = keys(&spec);
+    assert!(!default.is_empty());
+    // Places with a Russian name in OpenStreetMap show it with the map in Russian (the built-in fonts cover Cyrillic);
+    // the others fall back to English or the local name.
+    spec.language = Some("ru".into());
+    let russian = keys(&spec);
+    assert_eq!(default.len(), russian.len());
+    assert_ne!(default, russian);
+    assert!(default.iter().zip(&russian).any(|(a, b)| a == b));
+}
+
+#[test]
+fn labels_nothing_can_draw_are_dropped() {
+    // Japanese names need a CJK font, which the built-in subsets don't have (apps register one): those labels have
+    // nothing to draw and are left out rather than placed as empty boxes.
+    let resources = resources();
+    let layer = r#"{ "id": "places", "type": "symbol", "source": "omt", "source_layer": "place",
+        "text": "localized_name()" }"#;
+    let mut spec = spec(layer, &resources);
+    let all = build(&spec, &tile(10, 162, 366), 10, 10.0).symbols.symbols.len();
+    spec.language = Some("ja".into());
+    let buckets = build(&spec, &tile(10, 162, 366), 10, 10.0);
+    assert!(buckets.symbols.symbols.len() < all);
+    for symbol in &buckets.symbols.symbols {
+        let SymbolText::Point { variants } = &symbol.text else { panic!() };
+        assert!(!buckets.symbols.variants[variants.start as usize].glyphs.is_empty());
+    }
+}

@@ -9,9 +9,11 @@
 //!
 //! Output is one buffer pair per vertex format ([`MeshKind`]); each style layer gets index ranges into the formats it
 //! uses ([`LayerRange`]). Layers of a source layer whose parts with per-frame paint would come out the same (same
-//! filter, same geometry, same joins and caps; road casings and fills, typically) share one range.
+//! filter, same geometry, same joins and caps; road casings and fills, typically) share one range. Symbol layers
+//! build labels instead ([`symbol`](crate::symbol)), from the same decoded features.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -25,6 +27,8 @@ use level_style::{
     Color, EvalContext, Expression, FeatureAccess, GeometryType, Layer, LayerKind, LineCap, LineJoin, Palette,
     PaletteColor, PaletteUse, Property, PropertyType, Style, Value,
 };
+
+use crate::symbol::{SymbolBuild, SymbolResources, SymbolScratch, TileSymbols};
 
 /// The tile extent all bucket geometry uses (MVT's default). Layers with another extent are rescaled.
 pub const EXTENT: u32 = 4096;
@@ -89,6 +93,8 @@ pub enum LayerBuildKind {
         /// Per-feature line paint.
         paint: LineFeaturePaint,
     },
+    /// Labels.
+    Symbol(Box<SymbolBuild>),
 }
 
 /// One style layer to build.
@@ -114,10 +120,18 @@ fn feature_part<T: PropertyType>(property: &Property<T>) -> Option<Property<T>> 
 }
 
 impl LayerBuild {
-    /// What style layer `layer`, at `index` in its style, builds into its source's tiles. `None` for layers that
-    /// build nothing from tiles here: backgrounds, and symbol and circle layers (placed elsewhere).
-    pub fn from_style_layer(index: u32, layer: &Layer) -> Option<LayerBuild> {
+    /// What style layer `layer`, at `index` in its style, builds into its source's tiles, with the style's font stacks
+    /// `fonts` (see [`Style::fonts`]). `None` for layers that build nothing from tiles: backgrounds, and circle layers
+    /// (not drawn yet).
+    pub fn from_style_layer(index: u32, layer: &Layer, fonts: &BTreeMap<String, Vec<String>>) -> Option<LayerBuild> {
         let kind = match &layer.kind {
+            LayerKind::Symbol(symbol) => {
+                let stack = symbol.layout.font.as_deref().unwrap_or("default");
+                LayerBuildKind::Symbol(Box::new(SymbolBuild {
+                    symbol: symbol.clone(),
+                    fonts: fonts.get(stack).cloned().unwrap_or_default(),
+                }))
+            }
             LayerKind::Fill(fill) => {
                 let paint = &fill.paint;
                 LayerBuildKind::Fill {
@@ -156,7 +170,7 @@ impl LayerBuild {
                     },
                 }
             }
-            LayerKind::Background(_) | LayerKind::Symbol(_) | LayerKind::Circle(_) => return None,
+            LayerKind::Background(_) | LayerKind::Circle(_) => return None,
         };
         Some(LayerBuild {
             layer: index,
@@ -177,6 +191,7 @@ impl LayerBuild {
                 outline.as_ref().filter(|o| o.is_empty()).map(|_| key(Part::Outline, Some(LineStyle::default()))),
             ],
             LayerBuildKind::Line { style, paint } => [None, paint.is_empty().then(|| key(Part::Line, Some(*style)))],
+            LayerBuildKind::Symbol(_) => [None, None],
         }
     }
 
@@ -203,6 +218,7 @@ impl LayerBuild {
                 f(paint.opacity.as_ref().and_then(Property::expression));
             }
             LayerBuildKind::Line { paint, .. } => line(paint),
+            LayerBuildKind::Symbol(symbol) => symbol.expressions(&mut f),
         }
     }
 
@@ -221,6 +237,7 @@ impl LayerBuild {
                 paint.opacity.iter().for_each(|p| check(p.class()));
             }
             LayerBuildKind::Line { paint, .. } => line(paint),
+            LayerBuildKind::Symbol(symbol) => return symbol.samples_zoom(),
         }
         zoom
     }
@@ -245,6 +262,7 @@ impl LayerBuild {
                     color(&paint.color) || number(&paint.opacity) || outline.as_ref().is_some_and(line)
                 }
                 LayerBuildKind::Line { paint, .. } => line(paint),
+                LayerBuildKind::Symbol(symbol) => symbol.bakes_palette(),
             }
     }
 }
@@ -268,17 +286,28 @@ pub struct BuildSpec {
     /// The current theme's palette. Per-feature colours that pick a token store the token, not its colour (see
     /// `level_geometry::vertex`); the palette's colours only go into tiles that [bake](Self::bakes_palette) them.
     pub palette: Arc<Palette>,
+    /// Fonts and the glyph atlas, for symbol layers. Without them, symbol layers build nothing.
+    pub symbols: Option<Arc<SymbolResources>>,
+    /// The map language, for `localized_name()` (see [`uses_language`](Self::uses_language)).
+    pub language: Option<String>,
 }
 
 impl BuildSpec {
-    /// What the visible layers of `style` that read source `source` build, with `palette` (the shown theme's).
+    /// What the visible layers of `style` that read source `source` build, with `palette` (the shown theme's). Symbol
+    /// layers need [`symbols`](Self::symbols) set too.
     pub fn for_source(style: &Style, source: &str, palette: Arc<Palette>) -> BuildSpec {
         let layers = (0u32..)
             .zip(style.layers())
             .filter(|(_, layer)| layer.visible && layer.source.as_deref() == Some(source))
-            .filter_map(|(index, layer)| LayerBuild::from_style_layer(index, layer))
+            .filter_map(|(index, layer)| LayerBuild::from_style_layer(index, layer, style.fonts()))
             .collect();
-        BuildSpec { layers, palette }
+        BuildSpec { layers, palette, symbols: None, language: None }
+    }
+
+    /// Whether the tiles depend on the map language (labels showing `localized_name()`), so changing it must rebuild
+    /// them.
+    pub fn uses_language(&self) -> bool {
+        self.layers.iter().any(|layer| matches!(&layer.kind, LayerBuildKind::Symbol(symbol) if symbol.uses_language()))
     }
 
     /// Whether nothing would be built.
@@ -353,8 +382,8 @@ impl<V> Default for Buffers<V> {
     }
 }
 
-/// A tile's built geometry: a buffer pair per vertex format, and each layer part's index range.
-#[derive(Clone, Debug, Default)]
+/// A tile's built geometry: a buffer pair per vertex format, and each layer part's index range; and its labels.
+#[derive(Debug, Default)]
 pub struct TileBuckets {
     /// Fills with per-frame paint.
     pub fill: FillBuffers,
@@ -366,6 +395,8 @@ pub struct TileBuckets {
     pub line_paint: Buffers<LinePaintVertex>,
     /// Layer parts with triangles, sorted by layer, then part.
     pub layers: Vec<LayerRange>,
+    /// The labels of symbol layers.
+    pub symbols: TileSymbols,
     /// Features that failed to decode or tessellate (skipped, not fatal).
     pub skipped_features: u32,
 }
@@ -385,7 +416,7 @@ impl TileBuckets {
 
     /// Whether there is nothing to draw.
     pub fn is_empty(&self) -> bool {
-        self.layers.is_empty()
+        self.layers.is_empty() && self.symbols.is_empty()
     }
 
     fn index_len(&self, kind: MeshKind) -> u32 {
@@ -408,9 +439,9 @@ pub enum BuildError {
 
 /// A feature as the style's expressions see it. Property keys the layer's expressions read are looked up in the MVT
 /// layer's key table once per layer, so a lookup is a short scan and no string compare against the whole table.
-struct MvtFeature<'f, 'l, 'a> {
-    feature: &'f Feature<'l, 'a>,
-    keys: &'f [(String, Option<u32>)],
+pub(crate) struct MvtFeature<'f, 'l, 'a> {
+    pub(crate) feature: &'f Feature<'l, 'a>,
+    pub(crate) keys: &'f [(String, Option<u32>)],
 }
 
 impl FeatureAccess for MvtFeature<'_, '_, '_> {
@@ -441,7 +472,7 @@ impl FeatureAccess for MvtFeature<'_, '_, '_> {
 
 impl Sampler<'_, Color> {
     /// Like [`sample`](Self::sample), keeping palette tokens chosen as a whole as tokens.
-    fn sample_palette(&self, palette: &Palette, feature: &dyn FeatureAccess) -> [PaletteColor; 2] {
+    pub(crate) fn sample_palette(&self, palette: &Palette, feature: &dyn FeatureAccess) -> [PaletteColor; 2] {
         let at =
             |zoom| self.property.eval_palette_color(&EvalContext::new(palette).with_zoom(zoom).with_feature(feature));
         let lower = at(self.zooms[0]);
@@ -451,13 +482,13 @@ impl Sampler<'_, Color> {
 }
 
 /// Samples a per-feature property at the two zoom stops of a tile's range.
-struct Sampler<'p, T: PropertyType> {
+pub(crate) struct Sampler<'p, T: PropertyType> {
     property: &'p Property<T>,
     zooms: [f64; 2],
 }
 
 impl<'p, T: PropertyType> Sampler<'p, T> {
-    fn new(property: &'p Property<T>, zoom: f64) -> Self {
+    pub(crate) fn new(property: &'p Property<T>, zoom: f64) -> Self {
         let zooms = if property.class().depends_on_zoom() {
             let stops = property.zoom_stops(zoom, zoom + 1.0);
             [stops.lower, stops.upper]
@@ -467,7 +498,7 @@ impl<'p, T: PropertyType> Sampler<'p, T> {
         Self { property, zooms }
     }
 
-    fn sample(&self, palette: &Palette, feature: &dyn FeatureAccess) -> [T; 2] {
+    pub(crate) fn sample(&self, palette: &Palette, feature: &dyn FeatureAccess) -> [T; 2] {
         let at = |zoom| self.property.eval(&EvalContext::new(palette).with_zoom(zoom).with_feature(feature));
         let lower = at(self.zooms[0]);
         let upper = if self.zooms[1] == self.zooms[0] { lower.clone() } else { at(self.zooms[1]) };
@@ -550,11 +581,12 @@ impl<'p> LineSamplers<'p> {
 pub struct Builder {
     fill: FillTessellator,
     line: LineTessellator,
-    geometry: Geometry,
-    scaled: Vec<[i32; 2]>,
-    rings: Vec<Range<usize>>,
+    pub(crate) geometry: Geometry,
+    pub(crate) scaled: Vec<[i32; 2]>,
+    pub(crate) rings: Vec<Range<usize>>,
     scratch_fill: FillBuffers,
     scratch_line: LineBuffers,
+    pub(crate) symbols: SymbolScratch,
 }
 
 impl Builder {
@@ -563,12 +595,27 @@ impl Builder {
         Self::default()
     }
 
-    /// Builds the buckets `spec` asks for from a tile's (inflated) MVT bytes, for evaluation zoom `zoom` (a whole
-    /// number: the tile's zoom, or the zoom level an over-zoomed tile is shown at).
+    /// [`build_at`](Self::build_at) for a tile shown at its own zoom `zoom` (a whole number).
+    ///
+    /// # Errors
+    /// As [`build_at`](Self::build_at).
+    pub fn build(&mut self, spec: &BuildSpec, bytes: &[u8], zoom: f64) -> Result<TileBuckets, BuildError> {
+        self.build_at(spec, bytes, zoom.clamp(0.0, 255.0) as u8, zoom)
+    }
+
+    /// Builds the buckets `spec` asks for from the (inflated) MVT bytes of a tile of zoom `tile_zoom`, for evaluation
+    /// zoom `zoom` (a whole number: the tile's zoom, or the zoom level an over-zoomed tile is shown at). Labels are
+    /// sized for that zoom: an over-zoomed tile is shown larger, so they take up fewer of its units.
     ///
     /// # Errors
     /// Only when the tile as a whole can't be read. Bad layers and features are skipped (and counted).
-    pub fn build(&mut self, spec: &BuildSpec, bytes: &[u8], zoom: f64) -> Result<TileBuckets, BuildError> {
+    pub fn build_at(
+        &mut self,
+        spec: &BuildSpec,
+        bytes: &[u8],
+        tile_zoom: u8,
+        zoom: f64,
+    ) -> Result<TileBuckets, BuildError> {
         let tile = Tile::parse(bytes)?;
         let mut out = TileBuckets::default();
 
@@ -595,6 +642,10 @@ impl Builder {
             // Parts built so far, for layers that draw the same triangles (road casings and fills, typically).
             let mut built: Vec<(PartKey, Option<Range<u32>>)> = Vec::new();
             for layer in group {
+                if let LayerBuildKind::Symbol(symbol) = &layer.kind {
+                    self.build_symbols(layer, symbol, &mvt, &keys, scale, zoom, tile_zoom, spec, &mut out);
+                    continue;
+                }
                 let shapes = layer.part_keys();
                 let reuse = shapes.each_ref().map(|shape| {
                     let shape = shape.as_ref()?;
@@ -610,6 +661,9 @@ impl Builder {
             }
         }
         out.layers.sort_by_key(|range| (range.layer, range.part));
+        // Source layers were built in name order: put the labels back in layer order, keeping feature order.
+        out.symbols.symbols.sort_by_key(|symbol| symbol.layer);
+        self.resolve_glyphs(spec, &mut out.symbols);
         Ok(out)
     }
 
@@ -644,10 +698,12 @@ impl Builder {
                 None,
                 Some(LineSamplers::new(paint, zoom)),
             ),
+            // Built by `build_symbols`.
+            LayerBuildKind::Symbol(_) => return,
         };
         let line_style = match &layer.kind {
             // Outlines: thin closed rings; miter joins keep polygon corners sharp.
-            LayerBuildKind::Fill { .. } => LineStyle::default(),
+            LayerBuildKind::Fill { .. } | LayerBuildKind::Symbol(_) => LineStyle::default(),
             LayerBuildKind::Line { style, .. } => *style,
         };
         let [reuse_fill, reuse_line] = reuse;
@@ -667,6 +723,7 @@ impl Builder {
             let wanted = match layer.kind {
                 LayerBuildKind::Fill { .. } => geom_type == GeomType::Polygon,
                 LayerBuildKind::Line { .. } => matches!(geom_type, GeomType::LineString | GeomType::Polygon),
+                LayerBuildKind::Symbol(_) => false,
             };
             if !wanted {
                 continue;
@@ -725,12 +782,13 @@ impl Builder {
                 push(Part::Outline, all_line, line_start, reuse_line);
             }
             LayerBuildKind::Line { .. } => push(Part::Line, all_line, line_start, reuse_line),
+            LayerBuildKind::Symbol(_) => {}
         }
     }
 
     /// Rescales the decoded geometry into [`EXTENT`] units (into `scaled`/`rings`), or records its parts as they
     /// are when the layer already uses the extent.
-    fn rescale(&mut self, scale: f64) {
+    pub(crate) fn rescale(&mut self, scale: f64) {
         self.scaled.clear();
         self.rings.clear();
         let exact = (scale - 1.0).abs() < f64::EPSILON;

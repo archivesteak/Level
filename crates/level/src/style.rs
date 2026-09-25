@@ -179,7 +179,7 @@ impl CompiledStyle {
             let draw = match (&layer.kind, source) {
                 (LayerKind::Background(_), _) => DrawKind::Background,
                 (LayerKind::Fill(_) | LayerKind::Line(_), Some(source)) => {
-                    let Some(build) = LayerBuild::from_style_layer(index, layer) else { continue };
+                    let Some(build) = LayerBuild::from_style_layer(index, layer, document.fonts()) else { continue };
                     let draw = match &build.kind {
                         LayerBuildKind::Fill { paint, outline } => DrawKind::Fill {
                             source,
@@ -187,6 +187,8 @@ impl CompiledStyle {
                             outline: outline.as_ref().map(|o| !o.is_empty()),
                         },
                         LayerBuildKind::Line { paint, .. } => DrawKind::Line { source, per_feature: !paint.is_empty() },
+                        // Fill and line layers only reach here (symbol layers are skipped below).
+                        LayerBuildKind::Symbol(_) => continue,
                     };
                     samples_zoom = build.samples_zoom();
                     builds[source].push(build);
@@ -204,7 +206,7 @@ impl CompiledStyle {
             layers.push(CompiledLayer { index, min_zoom: layer.minzoom, max_zoom: layer.maxzoom, draw, samples_zoom });
         }
         for (source, layers) in sources.iter_mut().zip(builds) {
-            let build = BuildSpec { layers, palette: palette.clone() };
+            let build = BuildSpec { layers, palette: palette.clone(), ..BuildSpec::default() };
             source.samples_zoom = build.samples_zoom();
             source.bakes_palette = build.bakes_palette();
             source.build = Arc::new(build);
