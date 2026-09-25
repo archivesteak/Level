@@ -94,6 +94,7 @@ mod clip;
 mod error;
 mod fill;
 mod line;
+pub mod vertex;
 
 pub use error::GeometryError;
 pub use fill::{FillBuffers, FillTessellator, MAX_POLYGON_VERTICES, ring_area2};
