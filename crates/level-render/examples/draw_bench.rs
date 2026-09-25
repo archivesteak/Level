@@ -320,6 +320,7 @@ impl Production {
             tiles: &tiles,
             groups: &groups,
             layers: &layers,
+            symbols: None,
         };
         self.renderer.borrow_mut().render(ctx, &self.arena, encoder, &self.target.views(), &frame);
     }

@@ -970,6 +970,7 @@ fn encode(
         tiles: &tiles,
         groups: &groups,
         layers: &layers,
+        symbols: None,
     };
     renderer.render(ctx, arena, encoder, views, &frame);
 }

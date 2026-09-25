@@ -149,6 +149,7 @@ pub fn frame<'a>(tiles: &'a [FrameTile], layers: &'a [LayerDraw<'a>], width: u32
         tiles,
         groups: std::slice::from_ref(&ALL_TILES),
         layers,
+        symbols: None,
     }
 }
 

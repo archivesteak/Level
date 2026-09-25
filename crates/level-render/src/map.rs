@@ -9,6 +9,8 @@
 //!    the frame telling the shader where the tile is. The shader reads the tile's placement and clip depth from the
 //!    frame's tile table and draws with depth test `Equal`, so a tile's geometry (which overhangs its square by the
 //!    MVT buffer) lands only where that tile won the prepass.
+//! 3. **Symbols** ([`Frame::symbols`]): text background boxes, glyphs and icons, in screen space over everything,
+//!    unclipped (see [`symbols`](crate::symbols)).
 //!
 //! Between a layer's draws nothing changes but the index range (and the page's buffers when the page changes): no
 //! bind groups or stencil references. This is what keeps encoding cheap (measured in `examples/draw_bench.rs`).
@@ -72,6 +74,7 @@ use wgpu::util::DeviceExt;
 
 use crate::arena::{GeometryArena, MeshKind, TileMesh};
 use crate::context::{DEPTH_FORMAT, GpuContext, TileIndex};
+use crate::symbols::{SymbolFrame, SymbolPipelines, SymbolRenderer};
 use crate::target::FrameViews;
 
 /// Tile geometry is in tile units with this extent (MVT's default). Other extents are rescaled at build time.
@@ -347,6 +350,8 @@ pub struct Pipelines {
     line_mark: [wgpu::RenderPipeline; 2],
     /// Translucent lines, pass 2.
     line_once: [wgpu::RenderPipeline; 2],
+    /// Boxes, glyphs and icons.
+    symbols: SymbolPipelines,
 }
 
 /// Index of a line kind in the line pipeline arrays.
@@ -354,7 +359,7 @@ fn line_kind(kind: MeshKind) -> usize {
     usize::from(kind == MeshKind::LinePaint)
 }
 
-fn uniform_entry(binding: u32, size: u64, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn uniform_entry(binding: u32, size: u64, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -507,6 +512,7 @@ impl Pipelines {
             line: line_kinds.map(|kind| line("level line", kind, "fs_line", Output::OVER)),
             line_mark: line_kinds.map(|kind| line("level line mark", kind, "fs_line_mark", Output::MARK)),
             line_once: line_kinds.map(|kind| line("level line once", kind, "fs_line_color", Output::ONCE)),
+            symbols: SymbolPipelines::new(ctx, format),
             frame_layout,
             paint_layout,
             bases: bases.map(|(_, bases)| bases),
@@ -703,6 +709,8 @@ pub struct Frame<'a> {
     pub groups: &'a [Range<u32>],
     /// The style's layers, bottom to top.
     pub layers: &'a [LayerDraw<'a>],
+    /// Text, icons and text backgrounds, drawn over every layer in screen space, unclipped. `None` draws none.
+    pub symbols: Option<SymbolFrame<'a>>,
 }
 
 /// One draw of a layer, as sorted for encoding.
@@ -842,6 +850,8 @@ pub struct MapRenderer {
     paint_staging: Vec<u8>,
     /// This layer's draws.
     draws: Vec<DrawItem>,
+    /// The frame's symbol instances and uniforms.
+    symbols: SymbolRenderer,
 }
 
 impl MapRenderer {
@@ -873,6 +883,7 @@ impl MapRenderer {
             ],
         });
         let alignment = u64::from(ctx.caps.uniform_offset_alignment.max(16));
+        let symbols = SymbolRenderer::new(ctx, &pipelines.symbols);
         Self {
             pipelines,
             globals,
@@ -886,6 +897,7 @@ impl MapRenderer {
             palette_len: 0,
             paint_staging: Vec::new(),
             draws: Vec::new(),
+            symbols,
         }
     }
 
@@ -984,8 +996,9 @@ impl MapRenderer {
             })
             .collect();
         self.write_uniforms(ctx, frame, &groups, tile_count);
+        self.symbols.prepare(ctx, frame.symbols.as_ref(), frame.pixel_ratio);
 
-        let Self { pipelines, frame_group, paint, paint_stride, draws: items, .. } = self;
+        let Self { pipelines, frame_group, paint, paint_stride, draws: items, symbols, .. } = self;
         let pipelines: &Pipelines = pipelines;
         let (_, paint_group) = paint.as_ref().expect("ensured by write_uniforms");
         let [r, g, b, a] = frame.clear.map(f64::from);
@@ -1049,6 +1062,10 @@ impl MapRenderer {
                 }
             }
         }
+
+        if let Some(frame_symbols) = &frame.symbols {
+            symbols.draw(&mut pass, &pipelines.symbols, frame_symbols.atlases);
+        }
     }
 }
 
@@ -1062,6 +1079,20 @@ mod tests {
             let layout = vertex_layout(kind);
             let last = layout.attributes.last().expect("attributes");
             assert_eq!(last.offset + last.format.size(), layout.array_stride, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn shader_translates_to_glsl_es_300() {
+        // GLES 3.0 devices have no base instance: they pass tiles with immediates (where wgpu offers them, which
+        // enables the capability) or uniform offsets.
+        use naga::valid::Capabilities;
+        for (tile_index, capabilities) in
+            [(TileIndex::Immediate, Capabilities::IMMEDIATES), (TileIndex::UniformOffset, Capabilities::empty())]
+        {
+            let source = [tile_index_wgsl(tile_index), include_str!("shaders/tile.wgsl")].concat();
+            let entry_points = crate::symbols::translate_to_gles(&source, capabilities);
+            assert!(entry_points.as_ref().is_ok_and(|&n| n == 12), "{tile_index:?}: {entry_points:?}");
         }
     }
 

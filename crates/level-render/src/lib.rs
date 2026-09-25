@@ -4,6 +4,7 @@
 pub mod arena;
 pub mod context;
 pub mod map;
+pub mod symbols;
 pub mod target;
 
 pub use arena::{GeometryAllocator, GeometryArena, MeshKind, PreparedMesh, TileMesh};
@@ -13,5 +14,8 @@ pub use context::{
 pub use map::{
     Dash, FillPaint, Frame, FrameTile, LayerDraw, LinePaint, MAX_FRAME_TILES, MAX_PALETTE_COLORS, MapRenderer,
     Pipelines, TILE_EXTENT, TileDraw,
+};
+pub use symbols::{
+    AtlasPage, BoxInstance, PageWrite, PageWriteError, QuadBatch, QuadInstance, SymbolAtlases, SymbolFrame,
 };
 pub use target::{Acquired, FrameViews, Image, OffscreenTarget, SurfaceFrame, SurfaceTarget};
