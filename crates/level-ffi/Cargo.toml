@@ -13,6 +13,11 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # doctest runner; this crate has no doctests anyway.
 doctest = false
 
+[features]
+# Full SVG documents as icons (`lvl_engine_add_svg_icon`, `addSvgIcon`), with resvg. Off by default: it adds to the
+# library's size, and apps can register images and SVG path data without it.
+svg = ["level/svg"]
+
 [dependencies]
 level.workspace = true
 log.workspace = true

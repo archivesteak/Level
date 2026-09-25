@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet};
 
 use level_core::bucket::{LayerRange, MeshKind, Part};
+use level_core::symbol::TileSymbols;
 use level_geo::{TileCoverOptions, TileId, Transform, WrappedTileId};
 use level_render::{GeometryArena, GpuContext, PreparedMesh, TileMesh};
 
@@ -55,6 +56,8 @@ pub(crate) struct BuiltTile {
     /// Boxed: builds travel in messages and wait in tile slots, which stay small.
     pub meshes: Box<Meshes<PreparedMesh>>,
     pub layers: Vec<LayerRange>,
+    /// Its labels and icons, if it has any.
+    pub symbols: Option<Box<TileSymbols>>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
 }
@@ -65,6 +68,8 @@ pub(crate) struct ReadyTile {
     pub meshes: Meshes<TileMesh>,
     /// Sorted by layer, then part.
     pub layers: Vec<LayerRange>,
+    /// Its labels and icons, placed and drawn each frame on the CPU side; they keep their glyphs in the atlas.
+    pub symbols: Option<Box<TileSymbols>>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
 }
@@ -612,7 +617,7 @@ fn upload_tiles(
             built
         };
         let meshes = uploader.upload(*built.meshes);
-        let ready = ReadyTile { meshes, layers: built.layers, eval_zoom: built.eval_zoom };
+        let ready = ReadyTile { meshes, layers: built.layers, symbols: built.symbols, eval_zoom: built.eval_zoom };
         *ready_bytes += ready.bytes();
         if let Slot::Ready(old) = std::mem::replace(&mut entry.slot, Slot::Ready(ready)) {
             *ready_bytes -= old.bytes();
@@ -667,7 +672,8 @@ mod tests {
 
     /// A tile's build, with nothing to draw.
     fn built(eval_zoom: u8) -> Loaded<BuiltTile> {
-        let value = BuiltTile { meshes: Box::new([None, None, None, None]), layers: Vec::new(), eval_zoom };
+        let value =
+            BuiltTile { meshes: Box::new([None, None, None, None]), layers: Vec::new(), symbols: None, eval_zoom };
         Loaded::Data { value, stale: false }
     }
 

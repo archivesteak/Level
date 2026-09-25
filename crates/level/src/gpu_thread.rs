@@ -32,8 +32,9 @@ use parking_lot::Mutex;
 use crate::clock;
 use crate::engine::{Event, FrameClock, MapId, Shared, Snapshot};
 use crate::loader::{Build, Done, LoadHandle, LoadRequest, Loaded};
+use crate::resources::Resources;
 use crate::source::{self, Resolved};
-use crate::style::{CompiledStyle, DrawKind, LayerUniforms, MapStyle, SourceTiles};
+use crate::style::{CompiledSource, CompiledStyle, DrawKind, LayerUniforms, MapStyle, SourceTiles};
 use crate::surface::SurfaceSource;
 use crate::tiles::{BuiltTile, GpuUploader, ReadyTile, TileSet, UploadBudget, View};
 
@@ -76,21 +77,87 @@ impl OwnedTouch {
 
 /// Messages to the GPU thread.
 pub(crate) enum Msg {
-    CreateMap { map: MapId, camera: Arc<Mutex<Camera>> },
-    DestroyMap { map: MapId, done: Sender<()> },
-    AttachSurface { map: MapId, source: SurfaceSource, width: u32, height: u32, pixel_ratio: f32 },
-    Resize { map: MapId, width: u32, height: u32, pixel_ratio: f32 },
-    DetachSurface { map: MapId, done: Sender<()> },
-    SetBackground { map: MapId, rgba: [f32; 4] },
-    SetStyle { map: MapId, style: Box<MapStyle> },
-    SetTheme { map: MapId, theme: Option<String>, animated: bool },
-    JumpTo { map: MapId, camera: Camera },
-    Touch { map: MapId, touch: OwnedTouch },
-    Gesture { map: MapId, gesture: PlatformGesture, time_ns: u64 },
-    ScrollZoom { map: MapId, delta: f64, anchor: DVec2, animated: bool },
-    TileLoaded { map: MapId, generation: u64, source: usize, tile: TileId, loaded: Loaded<BuiltTile> },
-    SourceLoaded { map: MapId, generation: u64, source: usize, loaded: Loaded<Resolved> },
-    Snapshot { map: MapId, timeout_ns: u64, done: Sender<Result<Snapshot, String>> },
+    CreateMap {
+        map: MapId,
+        camera: Arc<Mutex<Camera>>,
+    },
+    DestroyMap {
+        map: MapId,
+        done: Sender<()>,
+    },
+    AttachSurface {
+        map: MapId,
+        source: SurfaceSource,
+        width: u32,
+        height: u32,
+        pixel_ratio: f32,
+    },
+    Resize {
+        map: MapId,
+        width: u32,
+        height: u32,
+        pixel_ratio: f32,
+    },
+    DetachSurface {
+        map: MapId,
+        done: Sender<()>,
+    },
+    SetBackground {
+        map: MapId,
+        rgba: [f32; 4],
+    },
+    SetStyle {
+        map: MapId,
+        style: Box<MapStyle>,
+    },
+    SetTheme {
+        map: MapId,
+        theme: Option<String>,
+        animated: bool,
+    },
+    SetLanguage {
+        map: MapId,
+        language: Option<String>,
+    },
+    /// Fonts or icons changed: maps lay out again the tiles that use them.
+    ResourcesChanged,
+    JumpTo {
+        map: MapId,
+        camera: Camera,
+    },
+    Touch {
+        map: MapId,
+        touch: OwnedTouch,
+    },
+    Gesture {
+        map: MapId,
+        gesture: PlatformGesture,
+        time_ns: u64,
+    },
+    ScrollZoom {
+        map: MapId,
+        delta: f64,
+        anchor: DVec2,
+        animated: bool,
+    },
+    TileLoaded {
+        map: MapId,
+        generation: u64,
+        source: usize,
+        tile: TileId,
+        loaded: Loaded<BuiltTile>,
+    },
+    SourceLoaded {
+        map: MapId,
+        generation: u64,
+        source: usize,
+        loaded: Loaded<Resolved>,
+    },
+    Snapshot {
+        map: MapId,
+        timeout_ns: u64,
+        done: Sender<Result<Snapshot, String>>,
+    },
     Vsync(u64),
     Pause(Sender<()>),
     Resume,
@@ -162,6 +229,11 @@ struct MapState {
     controller: CameraController,
     camera_out: Arc<Mutex<Camera>>,
     style: Option<CompiledStyle>,
+    /// The language labels show (`localized_name()`).
+    language: Option<String>,
+    /// The fonts and icon generations the tiles were built with.
+    fonts_seen: u64,
+    icons_seen: u64,
     sources: Vec<SourceState>,
     /// The palette this frame draws with: the style's, or a blend while a theme switch fades.
     palette: Arc<Palette>,
@@ -191,6 +263,9 @@ impl MapState {
             controller: CameraController::new(initial, Viewport::default()),
             camera_out: camera,
             style: None,
+            language: None,
+            fonts_seen: 0,
+            icons_seen: 0,
             sources: Vec::new(),
             palette: Arc::default(),
             palette_fade: None,
@@ -378,6 +453,7 @@ impl GpuThread {
                         target.resize(ctx, width, height);
                     }
                     state.set_size(width, height, pixel_ratio);
+                    self.shows_at_scale(pixel_ratio);
                 }
             }
             Msg::DetachSurface { map, done } => {
@@ -394,12 +470,22 @@ impl GpuThread {
             }
             Msg::SetStyle { map, style } => {
                 if let Some(state) = self.maps.get_mut(&map) {
-                    set_style(state, &style);
+                    set_style(state, &style, &self.shared.resources);
                 }
             }
             Msg::SetTheme { map, theme, animated } => {
                 if let Some(state) = self.maps.get_mut(&map) {
-                    set_theme(state, theme.as_deref(), animated);
+                    set_theme(state, theme.as_deref(), animated, &self.shared.resources);
+                }
+            }
+            Msg::SetLanguage { map, language } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    set_language(state, language, &self.shared.resources);
+                }
+            }
+            Msg::ResourcesChanged => {
+                for state in self.maps.values_mut() {
+                    resources_changed(state, &self.shared.resources);
                 }
             }
             Msg::JumpTo { map, camera } => {
@@ -506,10 +592,23 @@ impl GpuThread {
                 state.target = Some(target);
                 state.surface_owner = owner;
                 state.set_size(width, height, pixel_ratio);
+                self.shows_at_scale(pixel_ratio);
             }
             Err(message) => {
                 log::error!("can't draw on the map's surface: {message}");
                 self.shared.push_event(Event::Failed { message });
+            }
+        }
+    }
+
+    /// A map shows at `pixel_ratio`: vector icons are redrawn for it if it's denser than any before.
+    fn shows_at_scale(&mut self, pixel_ratio: f32) {
+        let resources = &self.shared.resources;
+        let generation = resources.icons_generation();
+        resources.show_at_scale(pixel_ratio);
+        if resources.icons_generation() != generation {
+            for state in self.maps.values_mut() {
+                resources_changed(state, resources);
             }
         }
     }
@@ -579,12 +678,14 @@ fn source_failed(source: &mut SourceState, message: &str) {
     source.retry_at_ns = Some(clock::now_ns().saturating_add(delay));
 }
 
-/// The worker step that builds a tile with `spec`, evaluating its paint at `eval_zoom`.
-fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, eval_zoom: u8) -> Build<BuiltTile> {
+/// The worker step that builds tile `tile_zoom`/… with `spec`, evaluating its paint and laying out its labels at
+/// `eval_zoom`.
+fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, tile_zoom: u8, eval_zoom: u8) -> Build<BuiltTile> {
     Arc::new(move |_, bytes| {
         let buckets = BUILDER
-            .with(|builder| builder.borrow_mut().build(&spec, bytes, f64::from(eval_zoom)))
+            .with(|builder| builder.borrow_mut().build_at(&spec, bytes, tile_zoom, f64::from(eval_zoom)))
             .map_err(|e| e.to_string())?;
+        let symbols = (!buckets.symbols.is_empty()).then(|| Box::new(buckets.symbols));
         // In `mesh_index` order.
         let meshes = Box::new([
             allocator.prepare(RenderMesh::Fill, buckets.fill.vertices, buckets.fill.indices),
@@ -592,13 +693,15 @@ fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, eval_zoom: u8)
             allocator.prepare(RenderMesh::Line, buckets.line.vertices, buckets.line.indices),
             allocator.prepare(RenderMesh::LinePaint, buckets.line_paint.vertices, buckets.line_paint.indices),
         ]);
-        Ok(BuiltTile { meshes, layers: buckets.layers, eval_zoom })
+        Ok(BuiltTile { meshes, layers: buckets.layers, symbols, eval_zoom })
     })
 }
 
-fn set_style(state: &mut MapState, style: &MapStyle) {
+fn set_style(state: &mut MapState, style: &MapStyle, resources: &Resources) {
     state.sources.clear(); // cancels every load of the old style
-    let compiled = CompiledStyle::compile(style);
+    state.fonts_seen = resources.fonts_generation();
+    state.icons_seen = resources.icons_generation();
+    let compiled = CompiledStyle::compile(style, &resources.symbols(), state.language.as_deref());
     for source in &compiled.sources {
         let resolved = match &source.tiles {
             SourceTiles::Templates(urls) => {
@@ -627,21 +730,14 @@ fn set_style(state: &mut MapState, style: &MapStyle) {
 /// Shows the style in another theme (`docs/STYLE.md` §6, §11): when `animated`, the palette cross-fades over the
 /// style's transition. Tiles keep their geometry, since per-feature colours that pick a token hold the token; only
 /// sources whose tiles bake palette colours in are rebuilt, and they keep drawing until then.
-fn set_theme(state: &mut MapState, theme: Option<&str>, animated: bool) {
+fn set_theme(state: &mut MapState, theme: Option<&str>, animated: bool, resources: &Resources) {
     let Some(style) = state.style.as_ref().map(|s| s.style.clone()) else { return };
     if style.theme() == theme {
         return;
     }
     // The same document, so the same sources in the same order; later loads build with the new specs.
-    let compiled = CompiledStyle::compile(&style.with_theme(theme));
-    for index in 0..state.sources.len() {
-        if compiled.sources.get(index).is_some_and(|spec| spec.bakes_palette) {
-            let generation = state.next_generation();
-            let source = &mut state.sources[index];
-            source.generation = generation;
-            source.tiles.refresh();
-        }
-    }
+    let compiled = CompiledStyle::compile(&style.with_theme(theme), &resources.symbols(), state.language.as_deref());
+    refresh_sources(state, &compiled, |spec| spec.bakes_palette);
     let duration_ns = if animated { u64::from(compiled.style.document().transition_ms()) * 1_000_000 } else { 0 };
     state.palette_fade = (duration_ns > 0).then(|| PaletteFade {
         from: state.palette.clone(),
@@ -653,6 +749,50 @@ fn set_theme(state: &mut MapState, theme: Option<&str>, animated: bool) {
         state.palette = compiled.palette.clone();
     }
     state.style = Some(compiled);
+    state.dirty = true;
+}
+
+/// Rebuilds the tiles of the sources of `compiled` (the map's style, recompiled) that `rebuild` picks. Their tiles in
+/// view keep drawing until the rebuilds are uploaded.
+fn refresh_sources(state: &mut MapState, compiled: &CompiledStyle, rebuild: impl Fn(&CompiledSource) -> bool) {
+    for index in 0..state.sources.len() {
+        if compiled.sources.get(index).is_some_and(&rebuild) {
+            let generation = state.next_generation();
+            let source = &mut state.sources[index];
+            source.generation = generation;
+            source.tiles.refresh();
+        }
+    }
+}
+
+/// Shows labels in `language`: sources whose labels use `localized_name()` are rebuilt.
+fn set_language(state: &mut MapState, language: Option<String>, resources: &Resources) {
+    if state.language == language {
+        return;
+    }
+    state.language = language;
+    let Some(style) = state.style.as_ref().map(|s| s.style.clone()) else { return };
+    let compiled = CompiledStyle::compile(&style, &resources.symbols(), state.language.as_deref());
+    refresh_sources(state, &compiled, |spec| spec.uses_language);
+    state.style = Some(compiled);
+    state.presented_complete = false;
+    state.dirty = true;
+}
+
+/// Fonts or icons changed: sources whose labels use them are rebuilt (with the new fonts).
+fn resources_changed(state: &mut MapState, resources: &Resources) {
+    let (fonts, icons) = (resources.fonts_generation(), resources.icons_generation());
+    let (fonts_changed, icons_changed) = (fonts != state.fonts_seen, icons != state.icons_seen);
+    state.fonts_seen = fonts;
+    state.icons_seen = icons;
+    if !(fonts_changed || icons_changed) {
+        return;
+    }
+    let Some(style) = state.style.as_ref().map(|s| s.style.clone()) else { return };
+    let compiled = CompiledStyle::compile(&style, &resources.symbols(), state.language.as_deref());
+    refresh_sources(state, &compiled, |spec| (fonts_changed && spec.uses_fonts) || (icons_changed && spec.uses_icons));
+    state.style = Some(compiled);
+    state.presented_complete = false;
     state.dirty = true;
 }
 
@@ -743,7 +883,7 @@ fn prepare(
             let done: Done<BuiltTile> = Arc::new(move |loaded| {
                 let _ = sender.send(Msg::TileLoaded { map: id, generation, source: index, tile, loaded });
             });
-            loader.load(request, tile_build(spec.build.clone(), allocator.clone(), eval_zoom), done)
+            loader.load(request, tile_build(spec.build.clone(), allocator.clone(), tile.z, eval_zoom), done)
         };
         let view = View {
             transform: &transform,
@@ -958,6 +1098,8 @@ fn encode(
                         }
                     }
                 }
+                // Drawn after every layer, with the frame's symbols.
+                DrawKind::Symbol { .. } => {}
             }
         }
     }

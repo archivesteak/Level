@@ -37,8 +37,9 @@ use level_style::{
     PropertyType, SymbolLayer, SymbolPlacement, TextJustify, TextTransform as StyleTransform,
 };
 use level_text::{
-    Anchor, AtlasEntry, FontId, FontLibrary, GlyphAtlas, GlyphBitmap, GlyphKey, GlyphRasterizer, Justify,
-    LineLabelShape, PointLayoutOptions, SDF_PX_PER_EM, ShapeOptions, Shaper, TextLayout, TextTransform, builtin,
+    Anchor, AtlasEntry, FontId, FontLibrary, GlyphAtlas, GlyphBitmap, GlyphKey, GlyphRasterizer, IconAtlas, IconId,
+    Justify, LineLabelShape, PointLayoutOptions, SDF_PX_PER_EM, ShapeOptions, Shaper, TextLayout, TextTransform,
+    builtin,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 
@@ -149,6 +150,11 @@ impl SymbolBuild {
     pub fn uses_language(&self) -> bool {
         self.symbol.layout.text.as_ref().is_some_and(Property::uses_language)
     }
+
+    /// Whether the layer shows icons, so its tiles are laid out again when icons change.
+    pub fn uses_icons(&self) -> bool {
+        self.symbol.layout.icon.is_some()
+    }
 }
 
 /// Engine-wide resources symbol layers build with, shared by every worker.
@@ -157,6 +163,15 @@ pub struct SymbolResources {
     pub fonts: Arc<FontLibrary>,
     /// Glyph SDFs, shared with the GPU thread, which uploads them and advances its epoch.
     pub glyphs: Arc<Mutex<GlyphAtlas>>,
+    /// The icons the app registered, shared with the GPU thread, which uploads them.
+    pub icons: Arc<Mutex<IconAtlas>>,
+}
+
+impl SymbolResources {
+    /// Resources with `fonts` and empty atlases.
+    pub fn new(fonts: Arc<FontLibrary>) -> Self {
+        Self { fonts, glyphs: Arc::default(), icons: Arc::default() }
+    }
 }
 
 impl std::fmt::Debug for SymbolResources {
@@ -165,8 +180,9 @@ impl std::fmt::Debug for SymbolResources {
     }
 }
 
-/// Locks the atlas, whatever a panicking thread left it in (it holds no invariant a panic can break mid-way).
-pub fn lock_atlas(atlas: &Mutex<GlyphAtlas>) -> MutexGuard<'_, GlyphAtlas> {
+/// Locks a mutex shared with other threads, whatever a panicking thread left it in: the atlases hold no invariant a
+/// panic can break mid-way.
+pub fn lock_atlas<T>(atlas: &Mutex<T>) -> MutexGuard<'_, T> {
     atlas.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -194,12 +210,12 @@ impl TileSymbols {
     }
 }
 
-/// One label at one anchor.
+/// One label at one anchor: text, an icon, or both.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Symbol {
     /// The style layer's index.
     pub layer: u32,
-    /// With the layer, identifies the label across tiles: a hash of its text.
+    /// With the layer, identifies the label across tiles: a hash of its text and icon name.
     pub key: u64,
     /// Where it's anchored, in tile units.
     pub anchor: [f32; 2],
@@ -209,10 +225,23 @@ pub struct Symbol {
     pub feature: u32,
     /// Synthetic italic: the slant in degrees.
     pub slant: f32,
+    /// For symbols placed along a line (`line` and `line_center` placement): the line.
+    pub line: Option<SymbolLine>,
     /// The text.
-    pub text: SymbolText,
+    pub text: Option<SymbolText>,
+    /// The icon.
+    pub icon: Option<SymbolIcon>,
     /// Per-feature sizes and paint ([`TileSymbols::values`]), when the layer has any.
     pub values: Option<u32>,
+}
+
+/// The line a symbol is placed along.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolLine {
+    /// Its points ([`TileSymbols::paths`]), in tile units.
+    pub path: Range<u32>,
+    /// The anchor is on the segment from `path[segment]` to `path[segment + 1]`.
+    pub segment: u32,
 }
 
 /// A symbol's text.
@@ -223,18 +252,30 @@ pub enum SymbolText {
         /// The layouts.
         variants: Range<u32>,
     },
-    /// A line label, centred on the anchor and bent along the line.
+    /// A line label, centred on the anchor and bent along its [`Symbol::line`].
     Line {
         /// Its glyphs ([`TileSymbols::glyphs`]); their x runs along the line from the anchor, y across it (down is to
         /// the right of the line's direction).
         glyphs: Range<u32>,
-        /// The line ([`TileSymbols::paths`]).
-        path: Range<u32>,
-        /// The anchor is on the segment from `path[segment]` to `path[segment + 1]`.
-        segment: u32,
         /// The text's length along the line.
         width_em: f32,
     },
+}
+
+/// A symbol's icon. Its texels are looked up each frame by id, so an icon replaced since the tile was built draws as
+/// it is now (the engine rebuilds tiles whose icons changed, for their layout).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SymbolIcon {
+    /// The icon.
+    pub id: IconId,
+    /// Its size in dp when the tile was built, before `icon_size`.
+    pub size_dp: [f32; 2],
+    /// The part of the icon on the anchor point.
+    pub anchor: Anchor,
+    /// Offset from the anchor `[x, y]`, dp, y down.
+    pub offset_dp: [f32; 2],
+    /// Rotation, degrees clockwise.
+    pub rotate: f32,
 }
 
 /// A point label laid out for one anchor.
@@ -288,6 +329,12 @@ pub struct SymbolFeatureValues {
     pub shadow_blur: Option<[f32; 2]>,
     /// Background shadow offset `[x, y]`, dp.
     pub shadow_offset: Option<[[f32; 2]; 2]>,
+    /// Icon scale.
+    pub icon_size: Option<[f32; 2]>,
+    /// Icon tint (SDF icons).
+    pub icon_color: Option<[PaletteColor; 2]>,
+    /// Icon opacity.
+    pub icon_opacity: Option<[f32; 2]>,
 }
 
 /// Glyphs a tile pinned in the atlas: they stay put while it lives, and are unpinned when it's dropped.
@@ -346,6 +393,9 @@ pub(crate) struct SymbolScratch {
     pending: Vec<PendingGlyph>,
     anchors: Vec<LineAnchor>,
     line: Vec<[f64; 2]>,
+    /// Icon names looked up while building a layer: their id and size, if registered. Saves locking the icon atlas
+    /// for every feature.
+    icons: FxHashMap<String, Option<(IconId, [f32; 2])>>,
 }
 
 impl Default for SymbolScratch {
@@ -358,7 +408,26 @@ impl Default for SymbolScratch {
             pending: Vec::new(),
             anchors: Vec::new(),
             line: Vec::new(),
+            icons: FxHashMap::default(),
         }
+    }
+}
+
+impl SymbolScratch {
+    /// The id and size of the icon named `name`, if it is registered.
+    fn icon(&mut self, atlas: &Mutex<IconAtlas>, name: &str) -> Option<(IconId, [f32; 2])> {
+        if let Some(&found) = self.icons.get(name) {
+            return found;
+        }
+        let found = {
+            let atlas = lock_atlas(atlas);
+            atlas.find(name).and_then(|id| atlas.get(id).map(|entry| (id, entry.size_dp)))
+        };
+        if found.is_none() {
+            log::debug!("icon {name:?} is not registered");
+        }
+        self.icons.insert(name.to_owned(), found);
+        found
     }
 }
 
@@ -425,6 +494,9 @@ struct ValueSamplers<'p> {
     shadow_color: Option<Sampler<'p, Color>>,
     shadow_blur: Option<Sampler<'p, f64>>,
     shadow_offset: Option<Sampler<'p, [f64; 2]>>,
+    icon_size: Option<Sampler<'p, f64>>,
+    icon_color: Option<Sampler<'p, Color>>,
+    icon_opacity: Option<Sampler<'p, f64>>,
 }
 
 impl<'p> ValueSamplers<'p> {
@@ -447,6 +519,10 @@ impl<'p> ValueSamplers<'p> {
             shadow_color: shadow.and_then(|s| feature_sampler(&s.color, zoom)),
             shadow_blur: shadow.and_then(|s| feature_sampler(&s.blur, zoom)),
             shadow_offset: shadow.and_then(|s| feature_sampler(&s.offset, zoom)),
+            // Icon values only matter when there is an icon.
+            icon_size: layout.icon.as_ref().and_then(|_| feature_sampler(&layout.icon_size, zoom)),
+            icon_color: layout.icon.as_ref().and_then(|_| feature_sampler(&paint.icon_color, zoom)),
+            icon_opacity: layout.icon.as_ref().and_then(|_| feature_sampler(&paint.icon_opacity, zoom)),
         }
     }
 
@@ -464,6 +540,9 @@ impl<'p> ValueSamplers<'p> {
             && self.shadow_color.is_none()
             && self.shadow_blur.is_none()
             && self.shadow_offset.is_none()
+            && self.icon_size.is_none()
+            && self.icon_color.is_none()
+            && self.icon_opacity.is_none()
     }
 
     fn values(&self, palette: &Palette, cx: &EvalContext<'_>, feature: &MvtFeature<'_, '_, '_>) -> SymbolFeatureValues {
@@ -483,6 +562,9 @@ impl<'p> ValueSamplers<'p> {
             shadow_color: color(&self.shadow_color),
             shadow_blur: number(&self.shadow_blur),
             shadow_offset: self.shadow_offset.as_ref().map(|s| s.sample(palette, feature).map(|o| o.map(|v| v as f32))),
+            icon_size: number(&self.icon_size),
+            icon_color: color(&self.icon_color),
+            icon_opacity: number(&self.icon_opacity),
         }
     }
 }
@@ -505,11 +587,12 @@ impl Builder {
     ) {
         let Some(resources) = spec.symbols.as_deref() else { return };
         let (layout, placement) = (&build.symbol.layout, build.symbol.layout.placement);
-        // Icons arrive with the icon atlas; a layer without text has nothing to show yet.
-        let Some(text_property) = layout.text.as_ref() else { return };
         let fonts = &*resources.fonts;
-        let stack = font_stack(fonts, &build.fonts);
-        if stack.is_empty() {
+        // Text needs a font; with none (an engine without fonts), only icons show.
+        let stack = if layout.text.is_some() { font_stack(fonts, &build.fonts) } else { Vec::new() };
+        let text_property = layout.text.as_ref().filter(|_| !stack.is_empty());
+        let icon_property = layout.icon.as_ref();
+        if text_property.is_none() && icon_property.is_none() {
             return;
         }
         // Tile units per logical px at the evaluation zoom: an over-zoomed tile is shown larger.
@@ -517,6 +600,8 @@ impl Builder {
         let samplers = ValueSamplers::new(&build.symbol, zoom);
         let palette = &*spec.palette;
         let variant_anchors: Vec<StyleAnchor> = layout.text_variable_anchors.clone().unwrap_or_default();
+        // Icons may have changed since the last tile.
+        self.symbols.icons.clear();
 
         for (index, feature) in mvt.features().enumerate() {
             let Ok(feature) = feature else {
@@ -543,8 +628,10 @@ impl Builder {
             {
                 continue;
             }
-            let text = text_property.eval(&cx);
-            if text.trim().is_empty() {
+            let text = text_property.map(|p| p.eval(&cx)).filter(|text| !text.trim().is_empty());
+            let icon_name = icon_property.map(|p| p.eval(&cx)).filter(|name| !name.is_empty());
+            let icon = icon_name.as_deref().and_then(|name| self.symbols.icon(&resources.icons, name));
+            if text.is_none() && icon.is_none() {
                 continue;
             }
             if feature.geometry(&mut self.geometry).is_err() {
@@ -555,85 +642,84 @@ impl Builder {
 
             let symbols = &mut out.symbols;
             let scratch = &mut self.symbols;
+            let icon = icon.map(|(id, size_dp)| SymbolIcon {
+                id,
+                size_dp,
+                anchor: text_anchor(layout.icon_anchor.eval(&cx)),
+                offset_dp: layout.icon_offset.eval(&cx).map(|v| v as f32),
+                rotate: layout.icon_rotate.eval(&cx) as f32,
+            });
             let transform = text_transform(layout.text_transform.eval(&cx));
             let letter_spacing_em = layout.text_letter_spacing.eval(&cx) as f32;
             let first_symbol = symbols.symbols.len();
-            let (text_kind, anchors_found) = match placement {
+            match placement {
                 SymbolPlacement::Point => {
                     scratch.anchors.clear();
                     point_anchors(&self.geometry, &self.scaled, &self.rings, &mut scratch.anchors);
                     if scratch.anchors.is_empty() {
                         continue;
                     }
-                    let max_width = layout.text_max_width.eval(&cx) as f32;
-                    let mut options = PointLayoutOptions {
-                        max_width_em: (max_width > 0.0).then_some(max_width),
-                        line_height_em: layout.text_line_height.eval(&cx) as f32,
-                        letter_spacing_em,
-                        justify: justify(layout.text_justify.eval(&cx)),
-                        anchor: text_anchor(layout.text_anchor.eval(&cx)),
-                        offset_em: layout.text_offset.eval(&cx).map(|v| v as f32),
-                        transform,
-                    };
-                    let tried: Vec<Anchor> = if variant_anchors.is_empty() {
-                        vec![options.anchor]
-                    } else {
-                        variant_anchors.iter().map(|&a| text_anchor(a)).collect()
-                    };
-                    let first_variant = symbols.variants.len() as u32;
-                    for anchor in tried {
-                        options.anchor = anchor;
-                        scratch.shaper.layout_point_into(fonts, &text, &stack, &options, &mut scratch.layout);
-                        if scratch.layout.glyphs.is_empty() {
-                            break;
-                        }
-                        let start = symbols.glyphs.len() as u32;
-                        for glyph in &scratch.layout.glyphs {
-                            scratch.pending.push(PendingGlyph {
-                                index: symbols.glyphs.len() as u32,
-                                key: GlyphKey::new(glyph.font, glyph.glyph),
-                                origin_em: [glyph.x_em, glyph.y_em],
-                            });
-                            symbols.glyphs.push(SymbolGlyph::default());
-                        }
-                        symbols.variants.push(TextVariant {
-                            anchor,
-                            glyphs: start..symbols.glyphs.len() as u32,
-                            bounds_em: scratch.layout.bounds_em,
-                        });
-                    }
-                    let variants = first_variant..symbols.variants.len() as u32;
-                    if variants.is_empty() {
+                    let point_text = text.as_deref().and_then(|text| {
+                        layout_point_text(scratch, symbols, fonts, text, &stack, layout, &variant_anchors, &cx)
+                    });
+                    if point_text.is_none() && icon.is_none() {
                         continue;
                     }
-                    (Some(SymbolText::Point { variants }), true)
+                    for anchor in &scratch.anchors {
+                        symbols.symbols.push(Symbol {
+                            layer: layer.layer,
+                            key: 0,
+                            anchor: anchor.point.map(|v| v as f32),
+                            sort_key: 0.0,
+                            feature: index as u32,
+                            slant: 0.0,
+                            line: None,
+                            text: point_text.clone(),
+                            icon,
+                            values: None,
+                        });
+                    }
                 }
                 SymbolPlacement::Line | SymbolPlacement::LineCenter => {
-                    let options = ShapeOptions { transform, letter_spacing_em };
-                    scratch.shaper.shape_line_label_into(fonts, &text, &stack, &options, &mut scratch.line_shape);
-                    let shape = &scratch.line_shape;
-                    if shape.glyphs.is_empty() {
+                    let em = layout.text_size.eval(&cx) * units_per_px;
+                    let pending_start = scratch.pending.len();
+                    let glyphs_start = symbols.glyphs.len() as u32;
+                    // The text, shaped along a straight baseline, and the length it needs on the line.
+                    let mut line_text = None;
+                    let mut label_length = 0.0;
+                    if let Some(text) = &text {
+                        let options = ShapeOptions { transform, letter_spacing_em };
+                        scratch.shaper.shape_line_label_into(fonts, text, &stack, &options, &mut scratch.line_shape);
+                        let shape = &scratch.line_shape;
+                        if !shape.glyphs.is_empty() {
+                            let half = shape.width_em / 2.0;
+                            for glyph in &shape.glyphs {
+                                scratch.pending.push(PendingGlyph {
+                                    index: symbols.glyphs.len() as u32,
+                                    key: GlyphKey::new(glyph.font, glyph.glyph),
+                                    origin_em: [
+                                        glyph.x_em + glyph.x_offset_em - half,
+                                        shape.baseline_offset_em + glyph.y_offset_em,
+                                    ],
+                                });
+                                symbols.glyphs.push(SymbolGlyph::default());
+                            }
+                            label_length = f64::from(shape.width_em) * em;
+                            line_text = Some(SymbolText::Line {
+                                glyphs: glyphs_start..symbols.glyphs.len() as u32,
+                                width_em: shape.width_em,
+                            });
+                        }
+                    }
+                    if let Some(icon) = &icon {
+                        let icon_length = f64::from(icon.size_dp[0]) * layout.icon_size.eval(&cx) * units_per_px;
+                        label_length = label_length.max(icon_length);
+                    }
+                    if line_text.is_none() && icon.is_none() {
                         continue;
                     }
-                    let em = layout.text_size.eval(&cx) * units_per_px;
-                    let label_length = f64::from(shape.width_em) * em;
                     let spacing = layout.spacing.eval(&cx) * units_per_px;
                     let max_angle = layout.max_angle.eval(&cx).to_radians();
-                    let glyphs_start = symbols.glyphs.len() as u32;
-                    let pending_start = scratch.pending.len();
-                    let half = shape.width_em / 2.0;
-                    for glyph in &shape.glyphs {
-                        scratch.pending.push(PendingGlyph {
-                            index: symbols.glyphs.len() as u32,
-                            key: GlyphKey::new(glyph.font, glyph.glyph),
-                            origin_em: [
-                                glyph.x_em + glyph.x_offset_em - half,
-                                shape.baseline_offset_em + glyph.y_offset_em,
-                            ],
-                        });
-                        symbols.glyphs.push(SymbolGlyph::default());
-                    }
-                    let glyphs = glyphs_start..symbols.glyphs.len() as u32;
                     let closed = geom_type == GeomType::Polygon;
                     let mut any = false;
                     for ring in &self.rings {
@@ -671,12 +757,9 @@ impl Builder {
                                 sort_key: 0.0,
                                 feature: index as u32,
                                 slant: 0.0,
-                                text: SymbolText::Line {
-                                    glyphs: glyphs.clone(),
-                                    path: path.clone(),
-                                    segment: anchor.segment,
-                                    width_em: shape.width_em,
-                                },
+                                line: Some(SymbolLine { path: path.clone(), segment: anchor.segment }),
+                                text: line_text.clone(),
+                                icon,
                                 values: None,
                             });
                         }
@@ -685,30 +768,15 @@ impl Builder {
                         // No room on any of its lines: its glyphs aren't needed.
                         symbols.glyphs.truncate(glyphs_start as usize);
                         scratch.pending.truncate(pending_start);
+                        continue;
                     }
-                    (None, any)
-                }
-            };
-            if !anchors_found {
-                continue;
-            }
-            if let Some(text) = text_kind {
-                for anchor in &scratch.anchors {
-                    symbols.symbols.push(Symbol {
-                        layer: layer.layer,
-                        key: 0,
-                        anchor: anchor.point.map(|v| v as f32),
-                        sort_key: 0.0,
-                        feature: index as u32,
-                        slant: 0.0,
-                        text: text.clone(),
-                        values: None,
-                    });
                 }
             }
             // What every anchor of the feature shares.
             let mut hasher = FxHasher::default();
-            hasher.write(text.as_bytes());
+            hasher.write(text.as_deref().unwrap_or_default().as_bytes());
+            hasher.write_u8(0xff);
+            hasher.write(icon_name.as_deref().unwrap_or_default().as_bytes());
             let key = hasher.finish();
             let sort_key = layout.sort_key.as_ref().map_or(0.0, |p| p.eval(&cx) as f32);
             let slant = layout.text_slant.eval(&cx) as f32;
@@ -724,7 +792,6 @@ impl Builder {
             }
         }
     }
-
     /// Gives the tile's glyphs their atlas entries and pins them: glyphs already in the atlas under one lock, the
     /// others rasterised outside it and inserted under a second one.
     pub(crate) fn resolve_glyphs(&mut self, spec: &BuildSpec, out: &mut TileSymbols) {
@@ -797,6 +864,59 @@ impl Builder {
         }
         out.pins = GlyphPins { atlas: Some(resources.glyphs.clone()), keys: pinned };
     }
+}
+
+/// Lays out a point label's text once for each anchor it may take, queueing its glyphs; `None` if it has none to draw.
+#[allow(clippy::too_many_arguments)]
+fn layout_point_text(
+    scratch: &mut SymbolScratch,
+    symbols: &mut TileSymbols,
+    fonts: &FontLibrary,
+    text: &str,
+    stack: &[FontId],
+    layout: &level_style::SymbolLayout,
+    variant_anchors: &[StyleAnchor],
+    cx: &EvalContext<'_>,
+) -> Option<SymbolText> {
+    let max_width = layout.text_max_width.eval(cx) as f32;
+    let mut options = PointLayoutOptions {
+        max_width_em: (max_width > 0.0).then_some(max_width),
+        line_height_em: layout.text_line_height.eval(cx) as f32,
+        letter_spacing_em: layout.text_letter_spacing.eval(cx) as f32,
+        justify: justify(layout.text_justify.eval(cx)),
+        anchor: text_anchor(layout.text_anchor.eval(cx)),
+        offset_em: layout.text_offset.eval(cx).map(|v| v as f32),
+        transform: text_transform(layout.text_transform.eval(cx)),
+    };
+    let tried: Vec<Anchor> = if variant_anchors.is_empty() {
+        vec![options.anchor]
+    } else {
+        variant_anchors.iter().map(|&a| text_anchor(a)).collect()
+    };
+    let first_variant = symbols.variants.len() as u32;
+    for anchor in tried {
+        options.anchor = anchor;
+        scratch.shaper.layout_point_into(fonts, text, stack, &options, &mut scratch.layout);
+        if scratch.layout.glyphs.is_empty() {
+            break;
+        }
+        let start = symbols.glyphs.len() as u32;
+        for glyph in &scratch.layout.glyphs {
+            scratch.pending.push(PendingGlyph {
+                index: symbols.glyphs.len() as u32,
+                key: GlyphKey::new(glyph.font, glyph.glyph),
+                origin_em: [glyph.x_em, glyph.y_em],
+            });
+            symbols.glyphs.push(SymbolGlyph::default());
+        }
+        symbols.variants.push(TextVariant {
+            anchor,
+            glyphs: start..symbols.glyphs.len() as u32,
+            bounds_em: scratch.layout.bounds_em,
+        });
+    }
+    let variants = first_variant..symbols.variants.len() as u32;
+    (!variants.is_empty()).then_some(SymbolText::Point { variants })
 }
 
 /// Whether a point is inside the tile.

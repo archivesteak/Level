@@ -7,6 +7,7 @@
 use std::sync::{Arc, OnceLock};
 
 use level_core::bucket::{BuildSpec, LayerBuild, LayerBuildKind};
+use level_core::symbol::SymbolResources;
 use level_render::{Dash, FillPaint, LinePaint};
 use level_style::{
     Color, Diagnostic, EvalContext, LayerKind, LineCap, Palette, Property, PropertyType, Source, Style, StyleError,
@@ -92,6 +93,12 @@ pub(crate) struct CompiledSource {
     pub samples_zoom: bool,
     /// The tiles bake palette colours in (see [`BuildSpec::bakes_palette`]): theme switches rebuild them.
     pub bakes_palette: bool,
+    /// Labels show `localized_name()`: language changes rebuild the tiles.
+    pub uses_language: bool,
+    /// Labels have text: adding fonts rebuilds the tiles.
+    pub uses_fonts: bool,
+    /// Symbols show icons: icon changes rebuild the tiles.
+    pub uses_icons: bool,
 }
 
 /// How a style layer is drawn.
@@ -107,6 +114,10 @@ pub(crate) enum DrawKind {
     Line {
         source: usize,
         per_feature: bool,
+    },
+    /// Placed and drawn with every other symbol layer, after all layers.
+    Symbol {
+        source: usize,
     },
 }
 
@@ -139,9 +150,9 @@ fn per_feature<T: PropertyType>(property: &Property<T>) -> bool {
 }
 
 impl CompiledStyle {
-    /// Prepares `style`. Layers of types the runtime doesn't draw yet (symbols, circles) and GeoJSON sources are
-    /// skipped with a log message.
-    pub fn compile(style: &MapStyle) -> Self {
+    /// Prepares `style`, whose labels build with `symbols` in `language` (`None`: local names). Layers of types the
+    /// runtime doesn't draw yet (circles) and GeoJSON sources are skipped with a log message.
+    pub fn compile(style: &MapStyle, symbols: &Arc<SymbolResources>, language: Option<&str>) -> Self {
         let document = style.document();
         let palette = Arc::new(document.palette(style.theme()));
         let mut source_ids: Vec<&str> = Vec::new();
@@ -161,6 +172,9 @@ impl CompiledStyle {
                         build: Arc::default(),
                         samples_zoom: false,
                         bakes_palette: false,
+                        uses_language: false,
+                        uses_fonts: false,
+                        uses_icons: false,
                     });
                 }
                 other => log::info!("source {id}: {} sources aren't drawn yet", other.type_name()),
@@ -178,7 +192,7 @@ impl CompiledStyle {
             let mut samples_zoom = false;
             let draw = match (&layer.kind, source) {
                 (LayerKind::Background(_), _) => DrawKind::Background,
-                (LayerKind::Fill(_) | LayerKind::Line(_), Some(source)) => {
+                (LayerKind::Fill(_) | LayerKind::Line(_) | LayerKind::Symbol(_), Some(source)) => {
                     let Some(build) = LayerBuild::from_style_layer(index, layer, document.fonts()) else { continue };
                     let draw = match &build.kind {
                         LayerBuildKind::Fill { paint, outline } => DrawKind::Fill {
@@ -187,28 +201,38 @@ impl CompiledStyle {
                             outline: outline.as_ref().map(|o| !o.is_empty()),
                         },
                         LayerBuildKind::Line { paint, .. } => DrawKind::Line { source, per_feature: !paint.is_empty() },
-                        // Fill and line layers only reach here (symbol layers are skipped below).
-                        LayerBuildKind::Symbol(_) => continue,
+                        LayerBuildKind::Symbol(_) => DrawKind::Symbol { source },
                     };
                     samples_zoom = build.samples_zoom();
                     builds[source].push(build);
                     draw
                 }
-                (LayerKind::Fill(_) | LayerKind::Line(_), None) => {
+                (LayerKind::Fill(_) | LayerKind::Line(_) | LayerKind::Symbol(_), None) => {
                     log::info!("layer {}: its source isn't drawn yet", layer.id);
                     continue;
                 }
-                (LayerKind::Symbol(_) | LayerKind::Circle(_), _) => {
-                    log::debug!("layer {}: symbol and circle layers aren't drawn yet", layer.id);
+                (LayerKind::Circle(_), _) => {
+                    log::debug!("layer {}: circle layers aren't drawn yet", layer.id);
                     continue;
                 }
             };
             layers.push(CompiledLayer { index, min_zoom: layer.minzoom, max_zoom: layer.maxzoom, draw, samples_zoom });
         }
         for (source, layers) in sources.iter_mut().zip(builds) {
-            let build = BuildSpec { layers, palette: palette.clone(), ..BuildSpec::default() };
+            let has_symbols = layers.iter().any(|layer| matches!(layer.kind, LayerBuildKind::Symbol(_)));
+            let build = BuildSpec {
+                layers,
+                palette: palette.clone(),
+                symbols: has_symbols.then(|| symbols.clone()),
+                language: language.map(str::to_owned),
+            };
             source.samples_zoom = build.samples_zoom();
             source.bakes_palette = build.bakes_palette();
+            source.uses_language = build.uses_language();
+            source.uses_icons = build.uses_icons();
+            source.uses_fonts = build.layers.iter().any(
+                |layer| matches!(&layer.kind, LayerBuildKind::Symbol(symbol) if symbol.symbol.layout.text.is_some()),
+            );
             source.build = Arc::new(build);
         }
         Self { style: style.clone(), palette, sources, layers }
@@ -362,8 +386,16 @@ mod tests {
       ]
     }"##;
 
+    fn resources() -> Arc<SymbolResources> {
+        Arc::new(SymbolResources::new(Arc::new(level_text::FontLibrary::with_builtin_fonts())))
+    }
+
+    fn compile(style: &MapStyle) -> CompiledStyle {
+        CompiledStyle::compile(style, &resources(), None)
+    }
+
     fn compiled() -> CompiledStyle {
-        CompiledStyle::compile(&MapStyle::from_jsonc(STYLE).unwrap())
+        compile(&MapStyle::from_jsonc(STYLE).unwrap())
     }
 
     #[test]
@@ -419,7 +451,7 @@ mod tests {
 
     #[test]
     fn themes_swap_the_palette() {
-        let dark = CompiledStyle::compile(&MapStyle::from_jsonc(STYLE).unwrap().with_theme(Some("dark")));
+        let dark = compile(&MapStyle::from_jsonc(STYLE).unwrap().with_theme(Some("dark")));
         let LayerUniforms::Background(land) = dark.uniforms(&dark.layers[0], 12.0, 12.0, &dark.palette) else {
             panic!()
         };
@@ -436,9 +468,17 @@ mod tests {
     fn built_in_styles_parse() {
         let light = MapStyle::light();
         assert!(light.warnings().is_empty(), "{:?}", light.warnings());
-        let compiled = CompiledStyle::compile(&light);
+        let compiled = compile(&light);
         assert!(!compiled.sources.is_empty() && compiled.layers.len() > 20);
         assert!(compiled.sources.iter().all(|s| !s.bakes_palette), "Level Light's theme switches never rebuild tiles");
+        // Its labels: drawn as symbol layers, built with the fonts, following the map language.
+        let labels = compiled.layers.iter().filter(|l| matches!(l.draw, DrawKind::Symbol { .. })).count();
+        assert_eq!(labels, 7);
+        let base = &compiled.sources[0];
+        assert!(base.uses_fonts && base.uses_language && !base.uses_icons);
+        assert!(base.build.symbols.is_some());
+        let german = CompiledStyle::compile(&light, &resources(), Some("de"));
+        assert_eq!(german.sources[0].build.language.as_deref(), Some("de"));
         assert_eq!(MapStyle::dark().theme(), Some("dark"));
         assert!(light.document().themes().contains_key("dark"));
     }

@@ -15,11 +15,13 @@ use crate::cache::DiskCache;
 use crate::fetch::Fetcher;
 use crate::gpu_thread::{self, Msg, OwnedTouch};
 use crate::loader::Loader;
+use crate::resources::Resources;
 use crate::style::MapStyle;
 use crate::surface::SurfaceSource;
 use crate::worker::WorkerPool;
 use level_geo::{Camera, DVec2, PlatformGesture, TouchEvent};
 use level_render::{GeometryAllocator, GpuOptions, Image};
+use level_text::{FontError, IconError, IconImage, VectorIcon};
 
 /// Identifies a map within its engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -154,6 +156,7 @@ pub(crate) struct Shared {
     pub(crate) workers: Arc<WorkerPool>,
     pub(crate) cache: Option<Arc<DiskCache>>,
     pub(crate) loader: Loader,
+    pub(crate) resources: Resources,
 }
 
 impl Shared {
@@ -208,6 +211,7 @@ impl Engine {
             workers,
             cache,
             loader,
+            resources: Resources::new(),
         });
         // Worker jobs don't hold `Shared`, so the engine's state is freed on the thread that drops the engine.
         if let Some(cache) = shared.cache.clone() {
@@ -276,6 +280,75 @@ impl Engine {
     pub fn disk_cache(&self) -> Option<&DiskCache> {
         self.shared.cache.as_deref()
     }
+
+    /// Adds a font file (TrueType or OpenType; the first face of a collection) for every map, and returns its full
+    /// name ("Family Style"), which styles name in their `fonts` stacks. A font with the name of one already added
+    /// (the built-in Noto Sans included) replaces it. Labels already shown are laid out again with it.
+    ///
+    /// # Errors
+    ///
+    /// When the data isn't a font Level can use.
+    pub fn add_font(&self, data: impl Into<Arc<[u8]>>) -> Result<String, FontError> {
+        let name = self.shared.resources.add_font(data.into())?;
+        self.shared.send(Msg::ResourcesChanged);
+        Ok(name)
+    }
+
+    /// The full names of the fonts styles can use: the built-in Noto Sans Regular, Medium and Bold, then the fonts
+    /// added.
+    pub fn fonts(&self) -> Vec<String> {
+        self.shared.resources.font_names()
+    }
+
+    /// Registers an image as the icon `name` (replacing any icon of that name), for every map. A style shows it with
+    /// `"icon": "'name'"`. An SDF icon keeps only the image's shape (its alpha), which the style tints with
+    /// `icon_color`.
+    ///
+    /// # Errors
+    ///
+    /// When the pixels don't match the size, the size or pixel ratio is not positive, or the image is too large
+    /// (2046 px a side) or the icon pages are full.
+    pub fn add_icon(&self, name: &str, image: &IconImage<'_>, sdf: bool) -> Result<(), IconError> {
+        self.shared.resources.add_icon(name, image, sdf)?;
+        self.shared.send(Msg::ResourcesChanged);
+        Ok(())
+    }
+
+    /// Registers SVG path data as the icon `name` (replacing any icon of that name), for every map. It is drawn at
+    /// the scale of the densest screen a map has shown on, and drawn again if a map shows on a denser one.
+    ///
+    /// # Errors
+    ///
+    /// When the size or view box is not positive, the path data doesn't parse, or the icon is too large.
+    pub fn add_vector_icon(&self, name: &str, icon: VectorIcon, sdf: bool) -> Result<(), IconError> {
+        self.shared.resources.add_vector_icon(name, icon, sdf)?;
+        self.shared.send(Msg::ResourcesChanged);
+        Ok(())
+    }
+
+    /// Registers an SVG document as the icon `name` (replacing any icon of that name), for every map: anything SVG
+    /// draws (gradients, groups, opacity, clipping, masks, filters) except text, which should be converted to paths,
+    /// and embedded raster images. Its size is `size_dp`, or the document's width and height. Drawn at the scale of
+    /// the densest screen a map has shown on, and again if a map shows on a denser one.
+    ///
+    /// # Errors
+    ///
+    /// When the document can't be read, the size is not positive, or the icon is too large.
+    #[cfg(feature = "svg")]
+    pub fn add_svg_icon(&self, name: &str, svg: &[u8], size_dp: Option<[f32; 2]>, sdf: bool) -> Result<(), IconError> {
+        self.shared.resources.add_svg_icon(name, svg.into(), size_dp, sdf)?;
+        self.shared.send(Msg::ResourcesChanged);
+        Ok(())
+    }
+
+    /// Removes the icon `name`. Returns whether there was one.
+    pub fn remove_icon(&self, name: &str) -> bool {
+        let removed = self.shared.resources.remove_icon(name);
+        if removed {
+            self.shared.send(Msg::ResourcesChanged);
+        }
+        removed
+    }
 }
 
 impl Drop for Engine {
@@ -317,6 +390,13 @@ impl Map {
     /// per-feature colours compute with palette tokens (`docs/STYLE.md` §6).
     pub fn set_theme(&self, theme: Option<&str>, animated: bool) {
         self.shared.send(Msg::SetTheme { map: self.id, theme: theme.map(str::to_owned), animated });
+    }
+
+    /// Shows labels in `language` (a language code such as `"de"` or `"zh-Hant"`; `None`: each place's local name):
+    /// labels that use `localized_name()` pick `name:<language>`, then English, then the Latin-script and local names.
+    pub fn set_language(&self, language: Option<&str>) {
+        let language = language.map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
+        self.shared.send(Msg::SetLanguage { map: self.id, language });
     }
 
     /// The camera as of the last frame drawn (or as last set).

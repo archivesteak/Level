@@ -11,12 +11,18 @@ default = ["builtin-fonts"]
 # Embeds the Noto Sans Regular, Medium and Bold subsets from `assets/fonts/` (about 600 KB) and enables
 # `FontLibrary::with_builtin_fonts`.
 builtin-fonts = []
+# Full SVG documents as icons (`IconBitmap::from_svg`), with resvg: gradients, groups, opacity, clip paths, masks and
+# filters. Without it, icons come from RGBA images or SVG path data.
+svg = ["dep:resvg"]
 
 [dependencies]
 harfrust.workspace = true
 skrifa.workspace = true
 ab_glyph_rasterizer.workspace = true
 etagere.workspace = true
+kurbo.workspace = true
+tiny-skia.workspace = true
+resvg = { workspace = true, optional = true }
 icu_segmenter.workspace = true
 unicode-bidi.workspace = true
 rustc-hash.workspace = true
@@ -30,6 +36,8 @@ log.workspace = true
 sdf_glyph_renderer.workspace = true
 proptest.workspace = true
 criterion.workspace = true
+# Icon tests save what they draw, for review.
+png.workspace = true
 
 [[bench]]
 name = "text"

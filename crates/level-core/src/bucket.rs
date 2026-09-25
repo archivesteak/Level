@@ -310,6 +310,11 @@ impl BuildSpec {
         self.layers.iter().any(|layer| matches!(&layer.kind, LayerBuildKind::Symbol(symbol) if symbol.uses_language()))
     }
 
+    /// Whether the tiles show icons, so registering, replacing or removing icons must lay them out again.
+    pub fn uses_icons(&self) -> bool {
+        self.layers.iter().any(|layer| matches!(&layer.kind, LayerBuildKind::Symbol(symbol) if symbol.uses_icons()))
+    }
+
     /// Whether nothing would be built.
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()

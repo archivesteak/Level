@@ -16,10 +16,16 @@ step "rustfmt"
 cargo fmt --all --check
 step "clippy (host)"
 cargo clippy --workspace --all-targets --locked -- -D warnings
+step "clippy (optional features)"
+cargo clippy -p level-text -p level --all-targets --features level-text/svg,level/svg --locked -- -D warnings
 step "clippy (Android)"
 cargo ndk -t arm64-v8a -P 24 clippy -p level-ffi --locked -- -D warnings
 step "tests (unit + render)"
 cargo test --workspace --locked
+step "tests (optional features)"
+cargo test -p level-text --features svg --locked --test icon
+cargo test -p level --features svg --locked --lib
+cargo test -p level-ffi --features svg --locked
 step "C header is up to date"
 ./scripts/gen_header.sh 2>/dev/null
 git diff --exit-code crates/level-ffi/include/level.h

@@ -17,12 +17,15 @@ dx12 = ["wgpu/dx12", "level-render/dx12"]
 winit = ["dep:winit"]
 # A built-in HTTP fetcher (desktop tools; mobile hosts fetch through the platform).
 http = ["dep:ureq"]
+# Full SVG documents as icons (`Engine::add_svg_icon`), with resvg.
+svg = ["level-text/svg"]
 
 [dependencies]
 level-render = { workspace = true, features = [] }
 level-core.workspace = true
 level-geo.workspace = true
 level-style.workspace = true
+level-text.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true

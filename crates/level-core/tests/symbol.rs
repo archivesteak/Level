@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use level_core::bucket::{BuildSpec, Builder, EXTENT, TileBuckets};
-use level_core::symbol::{SymbolResources, SymbolText, TILE_PX, lock_atlas};
+use level_core::symbol::{SymbolLine, SymbolResources, SymbolText, TILE_PX, lock_atlas};
 use level_style::Style;
-use level_text::{Anchor, FontLibrary, GlyphAtlas, SDF_BUFFER, SDF_PX_PER_EM};
+use level_text::{Anchor, FontLibrary, IconBitmap, IconId, SDF_BUFFER, SDF_PX_PER_EM, VectorIcon, VectorPath};
 
 fn tile(z: u8, x: u32, y: u32) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../fixtures/openmaptiles/{z}/{x}/{y}.pbf.gz"));
@@ -25,10 +25,7 @@ fn downtown() -> Vec<u8> {
 }
 
 fn resources() -> Arc<SymbolResources> {
-    Arc::new(SymbolResources {
-        fonts: Arc::new(FontLibrary::with_builtin_fonts()),
-        glyphs: Arc::new(Mutex::new(GlyphAtlas::default())),
-    })
+    Arc::new(SymbolResources::new(Arc::new(FontLibrary::with_builtin_fonts())))
 }
 
 /// A style of `layers` over the fixtures' source, built with `resources`.
@@ -75,7 +72,9 @@ fn street_names_follow_their_streets() {
     let spacing = 250.0 * f32::from(EXTENT as u16) / TILE_PX as f32;
     let mut by_path: HashMap<(u32, u32), Vec<[f32; 2]>> = HashMap::new();
     for symbol in &symbols.symbols {
-        let SymbolText::Line { glyphs, path, segment, width_em } = &symbol.text else { panic!("{symbol:?}") };
+        let Some(SymbolText::Line { glyphs, width_em }) = &symbol.text else { panic!("{symbol:?}") };
+        let Some(SymbolLine { path, segment }) = &symbol.line else { panic!("{symbol:?}") };
+        assert_eq!(symbol.icon, None);
         let [x, y] = symbol.anchor;
         assert!((0.0..EXTENT as f32).contains(&x) && (0.0..EXTENT as f32).contains(&y), "{:?}", symbol.anchor);
         // The anchor is on its segment of its path.
@@ -111,7 +110,8 @@ fn point_labels_take_each_variable_anchor() {
     assert!(symbols.symbols.len() > 20, "{} POI labels", symbols.symbols.len());
     let (mut flush, mut labels) = (0, 0);
     for symbol in &symbols.symbols {
-        let SymbolText::Point { variants } = &symbol.text else { panic!("{symbol:?}") };
+        let Some(SymbolText::Point { variants }) = &symbol.text else { panic!("{symbol:?}") };
+        assert_eq!(symbol.line, None);
         let variants = &symbols.variants[variants.start as usize..variants.end as usize];
         let anchors: Vec<Anchor> = variants.iter().map(|v| v.anchor).collect();
         assert_eq!(anchors, [Anchor::Top, Anchor::Bottom, Anchor::Left, Anchor::Right]);
@@ -252,7 +252,141 @@ fn labels_nothing_can_draw_are_dropped() {
     let buckets = build(&spec, &tile(10, 162, 366), 10, 10.0);
     assert!(buckets.symbols.symbols.len() < all);
     for symbol in &buckets.symbols.symbols {
-        let SymbolText::Point { variants } = &symbol.text else { panic!() };
+        let Some(SymbolText::Point { variants }) = &symbol.text else { panic!() };
         assert!(!buckets.symbols.variants[variants.start as usize].glyphs.is_empty());
     }
+}
+
+/// Registers a `size_dp` square icon called `name`.
+fn register_icon(resources: &SymbolResources, name: &str, size_dp: f32) -> IconId {
+    let icon = VectorIcon {
+        size_dp: [size_dp, size_dp],
+        view_box: [0.0, 0.0, 1.0, 1.0],
+        paths: vec![VectorPath::filled("M 0 0 H 1 V 1 H 0 Z", [255, 255, 255, 255])],
+    };
+    let bitmap = IconBitmap::from_vector(&icon, 2.0, true).unwrap();
+    let mut atlas = lock_atlas(&resources.icons);
+    atlas.insert(name, &bitmap).unwrap();
+    atlas.find(name).unwrap()
+}
+
+#[test]
+fn icons_show_with_text_and_alone() {
+    let resources = resources();
+    let dot = register_icon(&resources, "dot", 12.0);
+    let with_text = r#"{ "id": "pois", "type": "symbol", "source": "omt", "source_layer": "poi", "text": "name",
+        "icon": "'dot'", "icon_anchor": "bottom", "icon_offset": [0, -2], "icon_rotate": 45 }"#;
+    let spec_with_text = spec(with_text, &resources);
+    assert!(spec_with_text.uses_icons());
+    let buckets = build(&spec_with_text, &downtown(), 14, 14.0);
+    let symbols = &buckets.symbols.symbols;
+    assert!(symbols.len() > 20);
+    for symbol in symbols {
+        let icon = symbol.icon.expect("every POI shows the icon");
+        assert_eq!((icon.id, icon.size_dp, icon.anchor), (dot, [12.0, 12.0], Anchor::Bottom));
+        assert_eq!((icon.offset_dp, icon.rotate), ([0.0, -2.0], 45.0));
+    }
+    let named = symbols.iter().filter(|s| s.text.is_some()).count();
+
+    // Without text, every POI gets its icon, named or not; the key tells icons apart from the labels.
+    let alone = r#"{ "id": "pois", "type": "symbol", "source": "omt", "source_layer": "poi", "icon": "'dot'" }"#;
+    let icons = build(&spec(alone, &resources), &downtown(), 14, 14.0);
+    let icons = &icons.symbols;
+    assert!(icons.symbols.len() >= named);
+    assert!(icons.symbols.iter().all(|s| s.text.is_none() && s.icon.is_some_and(|i| i.id == dot)));
+    assert!(icons.glyphs.is_empty() && icons.pins.keys().is_empty());
+    assert!(icons.symbols.iter().all(|s| s.key == icons.symbols[0].key), "one icon, one key");
+    // Unnamed POIs are the icon alone there too.
+    assert!(symbols.iter().all(|s| (s.key == icons.symbols[0].key) == s.text.is_none()));
+
+    // An icon that isn't registered: the text shows alone, and an icon-only layer shows nothing.
+    let missing = with_text.replace("'dot'", "'nowhere'");
+    let buckets = build(&spec(&missing, &resources), &downtown(), 14, 14.0);
+    assert_eq!(buckets.symbols.symbols.len(), named);
+    assert!(buckets.symbols.symbols.iter().all(|s| s.icon.is_none()));
+    let missing = alone.replace("'dot'", "'nowhere'");
+    assert!(build(&spec(&missing, &resources), &downtown(), 14, 14.0).symbols.is_empty());
+}
+
+#[test]
+fn data_driven_icon_names_pick_each_features_icon() {
+    let resources = resources();
+    let icons: HashMap<IconId, &str> =
+        ["cafe", "restaurant"].into_iter().map(|class| (register_icon(&resources, class, 10.0), class)).collect();
+    let layer = r#"{ "id": "pois", "type": "symbol", "source": "omt", "source_layer": "poi", "icon": "class" }"#;
+    let buckets = build(&spec(layer, &resources), &downtown(), 14, 14.0);
+    let shown: Vec<&str> = buckets.symbols.symbols.iter().map(|s| icons[&s.icon.unwrap().id]).collect();
+    assert!(shown.contains(&"cafe") && shown.contains(&"restaurant"), "{shown:?}");
+    // Other classes have no icon registered, so they show nothing.
+    let all = build(
+        &spec(
+            r#"{ "id": "pois", "type": "symbol", "source": "omt", "source_layer": "poi",
+        "icon": "'x'", "text": "name" }"#,
+            &resources,
+        ),
+        &downtown(),
+        14,
+        14.0,
+    );
+    assert!(shown.len() < all.symbols.symbols.len());
+}
+
+#[test]
+fn icons_repeat_along_lines() {
+    let resources = resources();
+    register_icon(&resources, "arrow", 12.0);
+    let arrows = r#"{ "id": "oneway", "type": "symbol", "source": "omt", "source_layer": "transportation",
+        "placement": "line", "spacing": 100, "icon": "'arrow'" }"#;
+    let buckets = build(&spec(arrows, &resources), &downtown(), 14, 14.0);
+    let symbols = &buckets.symbols;
+    assert!(symbols.symbols.len() > 100, "{} arrows", symbols.symbols.len());
+    let spacing = 100.0 * f32::from(EXTENT as u16) / TILE_PX as f32;
+    // Where each arrow is along its line.
+    let mut by_path: HashMap<(u32, u32), Vec<f32>> = HashMap::new();
+    for symbol in &symbols.symbols {
+        assert!(symbol.text.is_none() && symbol.icon.is_some());
+        let line = symbol.line.as_ref().expect("placed along its line");
+        let points = &symbols.paths[line.path.start as usize..line.path.end as usize];
+        let segment = line.segment as usize;
+        let (a, b) = (points[segment], points[segment + 1]);
+        assert!(distance_to_segment(symbol.anchor, a, b) < 0.01);
+        let along =
+            points[..=segment].windows(2).map(|s| distance(s[0], s[1])).sum::<f32>() + distance(a, symbol.anchor);
+        by_path.entry((line.path.start, line.path.end)).or_default().push(along);
+    }
+    // Spaced exactly along each line: whole spacings apart, more than one where a place was outside the tile or on too
+    // sharp a bend.
+    for along in by_path.values() {
+        for pair in along.windows(2) {
+            let spacings = (pair[1] - pair[0]) / spacing;
+            assert!(spacings > 0.99 && (spacings - spacings.round()).abs() < 0.01, "{pair:?}");
+        }
+    }
+    // A larger icon needs longer lines: some short streets lose theirs.
+    register_icon(&resources, "arrow", 200.0);
+    let larger = build(&spec(arrows, &resources), &downtown(), 14, 14.0);
+    assert!(larger.symbols.symbols.len() < symbols.symbols.len());
+}
+
+#[test]
+fn per_feature_icon_values_are_sampled() {
+    let resources = resources();
+    register_icon(&resources, "dot", 10.0);
+    let layer = r#"{ "id": "pois", "type": "symbol", "source": "omt", "source_layer": "poi", "icon": "'dot'",
+        "icon_size": "class == 'cafe' ? interpolate(linear, zoom, 14 => 1, 15 => 2) : 1",
+        "icon_color": "class == 'cafe' ? @water : @ink", "icon_opacity": 0.5 }"#;
+    let spec = spec(layer, &resources);
+    assert!(spec.samples_zoom());
+    let buckets = build(&spec, &downtown(), 14, 14.0);
+    let symbols = &buckets.symbols;
+    let mut cafes = 0;
+    for symbol in &symbols.symbols {
+        let values = &symbols.values[symbol.values.expect("per-feature values") as usize];
+        let size = values.icon_size.expect("sampled");
+        cafes += usize::from(size == [1.0, 2.0]);
+        assert!(size == [1.0, 2.0] || size == [1.0, 1.0], "{size:?}");
+        assert!(matches!(values.icon_color.expect("per feature")[0], level_style::PaletteColor::Token(_)));
+        assert!(values.icon_opacity.is_none(), "the same for every feature: per frame");
+    }
+    assert!(cafes > 0);
 }

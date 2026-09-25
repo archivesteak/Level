@@ -7,6 +7,8 @@
 //! - [`GlyphRasterizer`] renders glyph signed distance fields at 32 texels per em.
 //! - [`GlyphAtlas`] packs them into R8 texture pages, with LRU eviction, pinning and an upload queue for the GPU
 //!   thread.
+//! - [`IconAtlas`] holds the icons an app registers, from RGBA images or SVG path data ([`IconBitmap`]), as colour
+//!   icons or as SDF icons a style can tint.
 //!
 //! # Units
 //!
@@ -47,6 +49,7 @@ mod atlas;
 mod distance;
 mod error;
 mod font;
+mod icon;
 mod layout;
 mod script;
 mod sdf;
@@ -55,6 +58,10 @@ mod shape;
 pub use atlas::{AtlasConfig, AtlasEntry, AtlasUpload, GlyphAtlas, GlyphKey, MAX_PAGE_SIZE, MIN_PAGE_SIZE, PageInfo};
 pub use error::{AtlasError, FontError, RasterError};
 pub use font::{FontId, FontLibrary, FontMetrics, builtin};
+pub use icon::{
+    IconAtlas, IconBitmap, IconEntry, IconError, IconId, IconImage, IconKind, IconUpload, VectorIcon, VectorPath,
+    VectorStroke,
+};
 pub use layout::{Anchor, Justify, LineGlyph, LineLabelShape, PointLayoutOptions, PositionedGlyph, TextLayout};
 pub use sdf::{
     GlyphBitmap, GlyphRasterizer, MAX_GLYPH_SIZE, SDF_BUFFER, SDF_CUTOFF, SDF_EDGE, SDF_PX_PER_EM, SDF_RADIUS,

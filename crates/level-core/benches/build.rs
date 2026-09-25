@@ -5,13 +5,13 @@
 use std::hint::black_box;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use level_core::bucket::{BuildSpec, Builder, LayerBuildKind};
 use level_core::symbol::SymbolResources;
 use level_style::Style;
-use level_text::{FontLibrary, GlyphAtlas};
+use level_text::FontLibrary;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/openmaptiles")
@@ -50,8 +50,7 @@ fn level_light(theme: Option<&str>, fonts: &Arc<FontLibrary>) -> BuildSpec {
         .expect("Level Light");
     let style = Style::from_jsonc(&text).expect("valid style");
     let mut spec = BuildSpec::for_source(&style, "openmaptiles", Arc::new(style.palette(theme)));
-    spec.symbols =
-        Some(Arc::new(SymbolResources { fonts: fonts.clone(), glyphs: Arc::new(Mutex::new(GlyphAtlas::default())) }));
+    spec.symbols = Some(Arc::new(SymbolResources::new(fonts.clone())));
     spec
 }
 

@@ -56,6 +56,8 @@ unicode-bidi = "0.3.18"
 # Icons
 kurbo = "0.13.1"
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+# Full SVG documents as icons (optional): no text (convert it to paths), no embedded raster formats.
+resvg = { version = "0.48.1", default-features = false }
 
 # Style
 serde = { version = "1.0.229", features = ["derive"] }

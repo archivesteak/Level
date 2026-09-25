@@ -9,6 +9,7 @@ mod engine;
 pub mod fetch;
 mod gpu_thread;
 mod loader;
+mod resources;
 mod source;
 mod style;
 mod surface;
@@ -22,6 +23,7 @@ pub use level_geo::{
 };
 pub use level_render::{BackendChoice, FirstInstance, GpuOptions, Image};
 pub use level_style::{Diagnostic, Severity, StyleError};
+pub use level_text::{FontError, IconError, IconImage, VectorIcon, VectorPath, VectorStroke};
 pub use style::MapStyle;
 pub use surface::{MetalLayer, RawSurface, SurfaceSource, WindowSurface};
 

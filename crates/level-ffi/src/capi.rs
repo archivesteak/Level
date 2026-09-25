@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use level::{
     BackendChoice, Camera, DVec2, EdgeInsets, Engine, EngineConfig, Event, FetchCompletion, FetchRequest, FetchResult,
-    Fetcher, FrameClock, GesturePhase, GpuOptions, LngLat, Map, MapStyle, PlatformGesture, Pointer, RequestId,
-    SurfaceSource, TouchEvent, TouchKind, VsyncRequester,
+    Fetcher, FrameClock, GesturePhase, GpuOptions, IconImage, LngLat, Map, MapStyle, PlatformGesture, Pointer,
+    RequestId, SurfaceSource, TouchEvent, TouchKind, VectorIcon, VectorPath, VectorStroke, VsyncRequester,
 };
 use parking_lot::Mutex;
 
@@ -319,6 +319,271 @@ pub unsafe extern "C" fn lvl_string_free(s: *mut c_char) {
     }
 }
 
+/// Reports `result` through `error` (when it isn't null): null on success, the message (free it with
+/// `lvl_string_free`) on failure. Returns whether it succeeded.
+///
+/// # Safety
+/// `error` must be null or writable.
+unsafe fn report<E: std::fmt::Display>(result: Result<(), E>, error: *mut *mut c_char) -> bool {
+    // SAFETY: guaranteed by the caller.
+    let slot = unsafe { error.as_mut() };
+    match result {
+        Ok(()) => {
+            if let Some(slot) = slot {
+                *slot = null_mut();
+            }
+            true
+        }
+        Err(e) => {
+            if let Some(slot) = slot {
+                *slot = c_string(&e.to_string());
+            }
+            false
+        }
+    }
+}
+
+/// # Safety
+/// `data` must be null (only with `len` 0) or point to `len` readable bytes.
+unsafe fn bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
+    if data.is_null() || len == 0 {
+        &[]
+    } else {
+        // SAFETY: guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts(data, len) }
+    }
+}
+
+/// `0xRRGGBBAA` as RGBA bytes.
+fn rgba(color: u32) -> [u8; 4] {
+    color.to_be_bytes()
+}
+
+/// Adds a font file (TrueType or OpenType; the first face of a collection) for every map, and returns its full name
+/// ("Family Style"; free it with `lvl_string_free`), which styles name in their `fonts` stacks. A font with the name
+/// of one already added, the built-in Noto Sans included, replaces it. Returns null when the data isn't a usable font,
+/// with the reason in `*error` (if `error` isn't null). The bytes are copied.
+///
+/// # Safety
+/// `engine` must be a live engine; `data` must point to `len` readable bytes; `error` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_engine_add_font(
+    engine: *const LvlEngine,
+    data: *const u8,
+    len: usize,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    guard(null_mut(), || {
+        // SAFETY: guaranteed by the caller.
+        let (engine, data) = (unsafe { &*engine }, unsafe { bytes(data, len) });
+        let mut name = None;
+        let result = engine.engine.add_font(data.to_vec()).map(|added| name = Some(added));
+        // SAFETY: guaranteed by the caller.
+        unsafe { report(result, error) };
+        name.map_or(null_mut(), |name| c_string(&name))
+    })
+}
+
+/// The full names of the fonts styles can use, one per line: the built-in Noto Sans Regular, Medium and Bold, then
+/// the fonts added. Free it with `lvl_string_free`.
+///
+/// # Safety
+/// `engine` must be a live engine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_engine_fonts(engine: *const LvlEngine) -> *mut c_char {
+    // SAFETY: guaranteed by the caller.
+    guard(null_mut(), || c_string(&unsafe { &*engine }.engine.fonts().join("\n")))
+}
+
+/// An image for an icon.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LvlIconImage {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// `width × height` RGBA8 pixels, row by row from the top.
+    pub pixels: *const u8,
+    /// Whether the colours are already multiplied by alpha (`CGImage`s drawn into a premultiplied context are).
+    pub premultiplied: bool,
+    /// Image pixels per point: 2 for an image made for a 2× screen.
+    pub pixel_ratio: f32,
+}
+
+/// Registers an image as the icon `name` (UTF-8), replacing any icon of that name, for every map; a style shows it
+/// with `"icon": "'name'"`. An SDF icon keeps only the image's shape (its alpha), which the style tints with
+/// `icon_color`. The pixels are copied. Returns false with the reason in `*error` (if `error` isn't null) when the
+/// image is invalid or too large.
+///
+/// # Safety
+/// `engine` must be a live engine; `name` a valid NUL-terminated string; `image` valid, with `pixels` pointing to
+/// `width × height × 4` readable bytes; `error` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_engine_add_icon(
+    engine: *const LvlEngine,
+    name: *const c_char,
+    image: *const LvlIconImage,
+    sdf: bool,
+    error: *mut *mut c_char,
+) -> bool {
+    guard(false, || {
+        // SAFETY: guaranteed by the caller.
+        let (engine, name, image) = (unsafe { &*engine }, unsafe { string(name) }, unsafe { image.as_ref() });
+        let result = match (name, image) {
+            (Some(name), Some(image)) => {
+                let len = (image.width as usize).saturating_mul(image.height as usize).saturating_mul(4);
+                let icon = IconImage {
+                    width: image.width,
+                    height: image.height,
+                    // SAFETY: guaranteed by the caller.
+                    pixels: unsafe { bytes(image.pixels, len) },
+                    premultiplied: image.premultiplied,
+                    pixel_ratio: image.pixel_ratio,
+                };
+                engine.engine.add_icon(&name, &icon, sdf).map_err(|e| e.to_string())
+            }
+            _ => Err("no icon name or image (null)".to_owned()),
+        };
+        // SAFETY: guaranteed by the caller.
+        unsafe { report(result, error) }
+    })
+}
+
+/// One path of a vector icon.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LvlIconPath {
+    /// SVG path data (`d`, UTF-8), in view box coordinates.
+    pub data: *const c_char,
+    /// Fill colour, `0xRRGGBBAA`; ignored unless `filled`.
+    pub fill: u32,
+    pub filled: bool,
+    /// Fill with the even-odd rule instead of non-zero.
+    pub even_odd: bool,
+    /// Outline colour, `0xRRGGBBAA`.
+    pub stroke: u32,
+    /// Outline width in view box units; 0 draws no outline.
+    pub stroke_width: f32,
+    /// Round outline caps and joins, instead of butt caps and miter joins.
+    pub stroke_round: bool,
+}
+
+/// Registers SVG path data as the icon `name` (UTF-8), replacing any icon of that name, for every map: `count`
+/// `paths`, bottom to top, in the view box `view_box` (`[min_x, min_y, width, height]`) stretched over `width` ×
+/// `height` points. It's drawn at the scale of the densest screen a map has shown on, and again when a map shows on a
+/// denser one. Returns false with the reason in `*error` (if `error` isn't null) when a size is not positive, path data
+/// doesn't parse, or the icon is too large.
+///
+/// # Safety
+/// `engine` must be a live engine; `name` a valid NUL-terminated string; `view_box` 4 readable floats; `paths` `count`
+/// valid paths whose `data` are valid NUL-terminated strings; `error` null or writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lvl_engine_add_vector_icon(
+    engine: *const LvlEngine,
+    name: *const c_char,
+    width: f32,
+    height: f32,
+    view_box: *const f32,
+    paths: *const LvlIconPath,
+    count: usize,
+    sdf: bool,
+    error: *mut *mut c_char,
+) -> bool {
+    guard(false, || {
+        // SAFETY: guaranteed by the caller.
+        let (engine, name) = (unsafe { &*engine }, unsafe { string(name) });
+        let paths: &[LvlIconPath] = if paths.is_null() || count == 0 {
+            &[]
+        } else {
+            // SAFETY: guaranteed by the caller.
+            unsafe { std::slice::from_raw_parts(paths, count) }
+        };
+        let result = match (name, view_box.is_null()) {
+            (Some(name), false) => {
+                // SAFETY: guaranteed by the caller.
+                let view_box = unsafe { std::slice::from_raw_parts(view_box, 4) };
+                let icon = VectorIcon {
+                    size_dp: [width, height],
+                    view_box: [view_box[0], view_box[1], view_box[2], view_box[3]],
+                    paths: paths
+                        .iter()
+                        .map(|path| VectorPath {
+                            // SAFETY: guaranteed by the caller.
+                            data: unsafe { string(path.data) }.unwrap_or_default(),
+                            fill: path.filled.then(|| rgba(path.fill)),
+                            even_odd: path.even_odd,
+                            stroke: (path.stroke_width > 0.0).then(|| VectorStroke {
+                                color: rgba(path.stroke),
+                                width: path.stroke_width,
+                                round: path.stroke_round,
+                            }),
+                        })
+                        .collect(),
+                };
+                engine.engine.add_vector_icon(&name, icon, sdf).map_err(|e| e.to_string())
+            }
+            _ => Err("no icon name or view box (null)".to_owned()),
+        };
+        // SAFETY: guaranteed by the caller.
+        unsafe { report(result, error) }
+    })
+}
+
+/// Registers an SVG document (`len` bytes of UTF-8) as the icon `name`, replacing any icon of that name, for every map:
+/// anything SVG draws except text (convert it to paths) and embedded raster images. Its size is `width` × `height`
+/// points, or the document's own size when both are 0. Drawn at the scale of the densest screen a map has shown on.
+/// Returns false with the reason in `*error` (if `error` isn't null) when the document can't be read, or Level was
+/// built without SVG support (the `svg` feature).
+///
+/// # Safety
+/// `engine` must be a live engine; `name` a valid NUL-terminated string; `svg` `len` readable bytes; `error` null or
+/// writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lvl_engine_add_svg_icon(
+    engine: *const LvlEngine,
+    name: *const c_char,
+    svg: *const u8,
+    len: usize,
+    width: f32,
+    height: f32,
+    sdf: bool,
+    error: *mut *mut c_char,
+) -> bool {
+    guard(false, || {
+        // SAFETY: guaranteed by the caller.
+        let (engine, name, svg) = (unsafe { &*engine }, unsafe { string(name) }, unsafe { bytes(svg, len) });
+        let size = (width != 0.0 || height != 0.0).then_some([width, height]);
+        let result = match name {
+            #[cfg(feature = "svg")]
+            Some(name) => engine.engine.add_svg_icon(&name, svg, size, sdf).map_err(|e| e.to_string()),
+            #[cfg(not(feature = "svg"))]
+            Some(_) => {
+                let _ = (engine, svg, size, sdf);
+                Err("this build of Level has no SVG support (the `svg` feature)".to_owned())
+            }
+            None => Err("no icon name (null)".to_owned()),
+        };
+        // SAFETY: guaranteed by the caller.
+        unsafe { report(result, error) }
+    })
+}
+
+/// Removes the icon `name` (UTF-8). Returns whether there was one.
+///
+/// # Safety
+/// `engine` must be a live engine; `name` null or a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_engine_remove_icon(engine: *const LvlEngine, name: *const c_char) -> bool {
+    guard(false, || {
+        // SAFETY: guaranteed by the caller.
+        let (engine, name) = (unsafe { &*engine }, unsafe { string(name) });
+        name.is_some_and(|name| engine.engine.remove_icon(&name))
+    })
+}
+
 /// Where a map looks.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -563,6 +828,21 @@ pub unsafe extern "C" fn lvl_map_set_theme(map: *const LvlMap, theme: *const c_c
         let theme = unsafe { string(theme) };
         // SAFETY: guaranteed by the caller.
         unsafe { &*map }.map.set_theme(theme.as_deref(), animated);
+    });
+}
+
+/// Shows labels in `language` (UTF-8 language code such as `de` or `zh-Hant`; null: each place's local name): labels
+/// using `localized_name()` pick `name:<language>`, then English, then the Latin-script and local names.
+///
+/// # Safety
+/// `map` must be a live map; `language` null or a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_map_set_language(map: *const LvlMap, language: *const c_char) {
+    guard((), || {
+        // SAFETY: guaranteed by the caller.
+        let language = unsafe { string(language) };
+        // SAFETY: guaranteed by the caller.
+        unsafe { &*map }.map.set_language(language.as_deref());
     });
 }
 
@@ -917,6 +1197,81 @@ mod tests {
             assert!(error.is_null());
             lvl_map_set_theme(map, c"dark".as_ptr(), true);
             lvl_map_set_theme(map, std::ptr::null(), false);
+            lvl_map_set_language(map, c"de".as_ptr());
+            lvl_map_set_language(map, std::ptr::null());
+
+            // Fonts: one added, then listed; bad data reports why.
+            let font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSans-Bold.ttf"));
+            let font = font.expect("font file");
+            let name = lvl_engine_add_font(engine, font.as_ptr(), font.len(), &mut error);
+            assert!(error.is_null());
+            assert_eq!(CStr::from_ptr(name).to_str().unwrap(), "Noto Sans Bold");
+            lvl_string_free(name);
+            assert!(lvl_engine_add_font(engine, b"nope".as_ptr(), 4, &mut error).is_null());
+            assert!(!error.is_null());
+            lvl_string_free(error);
+            let fonts = lvl_engine_fonts(engine);
+            let list = CStr::from_ptr(fonts).to_str().unwrap().to_owned();
+            lvl_string_free(fonts);
+            assert_eq!(list.lines().count(), 4, "{list}");
+
+            // Icons: an image, SVG path data, an SVG document; replaced and removed.
+            let pixels = [255u8; 2 * 2 * 4];
+            let image =
+                LvlIconImage { width: 2, height: 2, pixels: pixels.as_ptr(), premultiplied: false, pixel_ratio: 2.0 };
+            assert!(lvl_engine_add_icon(engine, c"dot".as_ptr(), &image, false, &mut error));
+            assert!(error.is_null());
+            let wrong = LvlIconImage { width: 0, ..image };
+            assert!(!lvl_engine_add_icon(engine, c"dot".as_ptr(), &wrong, false, &mut error));
+            assert!(CStr::from_ptr(error).to_str().unwrap().contains("positive"));
+            lvl_string_free(error);
+            assert!(!lvl_engine_add_icon(engine, std::ptr::null(), &image, false, null_mut()));
+            let path = LvlIconPath {
+                data: c"M 0 0 H 24 V 24 Z".as_ptr(),
+                fill: 0xff0000ff,
+                filled: true,
+                even_odd: false,
+                stroke: 0x000000ff,
+                stroke_width: 2.0,
+                stroke_round: true,
+            };
+            let view_box = [0.0f32, 0.0, 24.0, 24.0];
+            assert!(lvl_engine_add_vector_icon(
+                engine,
+                c"pin".as_ptr(),
+                12.0,
+                12.0,
+                view_box.as_ptr(),
+                &path,
+                1,
+                true,
+                &mut error
+            ));
+            let broken = LvlIconPath { data: c"M 0 0 L x".as_ptr(), ..path };
+            assert!(!lvl_engine_add_vector_icon(
+                engine,
+                c"pin".as_ptr(),
+                12.0,
+                12.0,
+                view_box.as_ptr(),
+                &broken,
+                1,
+                false,
+                &mut error
+            ));
+            lvl_string_free(error);
+            let svg =
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>"#;
+            let added =
+                lvl_engine_add_svg_icon(engine, c"svg".as_ptr(), svg.as_ptr(), svg.len(), 0.0, 0.0, false, &mut error);
+            assert_eq!(added, cfg!(feature = "svg"));
+            if !added {
+                assert!(CStr::from_ptr(error).to_str().unwrap().contains("SVG"));
+                lvl_string_free(error);
+            }
+            assert!(lvl_engine_remove_icon(engine, c"dot".as_ptr()));
+            assert!(!lvl_engine_remove_icon(engine, c"dot".as_ptr()));
+            assert!(!lvl_engine_remove_icon(engine, std::ptr::null()));
             lvl_map_set_style_builtin(map, LvlStyle::Light);
             lvl_map_surface_resize(map, 64, 48, 2.0);
             let moved = LvlCamera { padding_bottom: 10.0, ..start };
