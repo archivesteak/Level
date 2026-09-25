@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#f4f4f2" },
+    { "id": "roads", "type": "line", "source": "fixtures", "source_layer": "transportation", "color": "#ffffff", "width": 6 },
+    { "id": "stops", "type": "symbol", "source": "fixtures", "source_layer": "poi", "filter": "class == 'bus'",
+      "icon": "'target'" },
+    { "id": "pois", "type": "symbol", "source": "fixtures", "source_layer": "poi", "filter": "class != 'bus'",
+      "icon": "'pin'", "icon_anchor": "bottom",
+      "icon_color": "match(class, ['cafe', 'restaurant', 'fast_food', 'bar'] => #c0392b, _ => #2b6cb0)",
+      "text": "name", "text_size": 11, "text_anchor": "top", "text_max_width": 8, "optional": true,
+      "text_color": "#303030", "halo_color": "#ffffff", "halo_width": 1 }
+  ]
+}

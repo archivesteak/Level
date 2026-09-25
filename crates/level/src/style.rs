@@ -99,6 +99,9 @@ pub(crate) struct CompiledSource {
     pub uses_fonts: bool,
     /// Symbols show icons: icon changes rebuild the tiles.
     pub uses_icons: bool,
+    /// Symbol layers build from it. Tiles shown beyond the source's maximum zoom are laid out again for each zoom level,
+    /// so labels keep their spacing on screen.
+    pub has_symbols: bool,
 }
 
 /// How a style layer is drawn.
@@ -175,6 +178,7 @@ impl CompiledStyle {
                         uses_language: false,
                         uses_fonts: false,
                         uses_icons: false,
+                        has_symbols: false,
                     });
                 }
                 other => log::info!("source {id}: {} sources aren't drawn yet", other.type_name()),
@@ -230,6 +234,7 @@ impl CompiledStyle {
             source.bakes_palette = build.bakes_palette();
             source.uses_language = build.uses_language();
             source.uses_icons = build.uses_icons();
+            source.has_symbols = has_symbols;
             source.uses_fonts = build.layers.iter().any(
                 |layer| matches!(&layer.kind, LayerBuildKind::Symbol(symbol) if symbol.symbol.layout.text.is_some()),
             );

@@ -1,0 +1,6 @@
+{
+  "description": "Pill labels: park names on a rounded box (radius larger than half the height makes a pill) with a soft shadow below; the box's padding counts in collisions.",
+  "tile_corner": [15, 5218, 11720],
+  "zoom": 15.4,
+  "size": [384, 384]
+}

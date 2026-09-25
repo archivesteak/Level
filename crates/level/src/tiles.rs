@@ -60,6 +60,14 @@ pub(crate) struct BuiltTile {
     pub symbols: Option<Box<TileSymbols>>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
+    /// Unique for every build, so a rebuilt tile's labels are told from the old ones.
+    pub build: u64,
+}
+
+/// A number no other tile build has.
+pub(crate) fn next_build() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A tile on the GPU.
@@ -72,6 +80,8 @@ pub(crate) struct ReadyTile {
     pub symbols: Option<Box<TileSymbols>>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
+    /// Which build this is ([`BuiltTile::build`]).
+    pub build: u64,
 }
 
 impl ReadyTile {
@@ -617,7 +627,13 @@ fn upload_tiles(
             built
         };
         let meshes = uploader.upload(*built.meshes);
-        let ready = ReadyTile { meshes, layers: built.layers, symbols: built.symbols, eval_zoom: built.eval_zoom };
+        let ready = ReadyTile {
+            meshes,
+            layers: built.layers,
+            symbols: built.symbols,
+            eval_zoom: built.eval_zoom,
+            build: built.build,
+        };
         *ready_bytes += ready.bytes();
         if let Slot::Ready(old) = std::mem::replace(&mut entry.slot, Slot::Ready(ready)) {
             *ready_bytes -= old.bytes();
@@ -672,8 +688,13 @@ mod tests {
 
     /// A tile's build, with nothing to draw.
     fn built(eval_zoom: u8) -> Loaded<BuiltTile> {
-        let value =
-            BuiltTile { meshes: Box::new([None, None, None, None]), layers: Vec::new(), symbols: None, eval_zoom };
+        let value = BuiltTile {
+            meshes: Box::new([None, None, None, None]),
+            layers: Vec::new(),
+            symbols: None,
+            eval_zoom,
+            build: next_build(),
+        };
         Loaded::Data { value, stale: false }
     }
 

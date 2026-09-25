@@ -15,8 +15,8 @@ use jni::objects::{
 use jni::sys::{jboolean, jdouble, jfloat, jint, jlong};
 use jni::{EnvUnowned, JavaVM};
 use level::{
-    BackendChoice, Camera, Engine, EngineConfig, Event, FetchResult, FrameClock, GpuOptions, LngLat, Map, MapStyle,
-    Pointer, SurfaceSource, TouchEvent, TouchKind,
+    BackendChoice, Camera, Engine, EngineConfig, Event, FetchResult, FrameClock, GpuOptions, IconImage, LngLat, Map,
+    MapStyle, Pointer, SurfaceSource, TouchEvent, TouchKind, VectorIcon, VectorPath, VectorStroke,
 };
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -189,6 +189,201 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_pollEvents<'caller
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// A Java string for an error message, or null.
+fn error_string<'caller, E: std::fmt::Display>(
+    env: &mut jni::Env<'caller>,
+    result: Result<(), E>,
+) -> jni::errors::Result<JString<'caller>> {
+    match result {
+        Ok(()) => Ok(JString::null()),
+        Err(e) => env.new_string(e.to_string()),
+    }
+}
+
+/// An Android colour int (`0xAARRGGBB`) as RGBA bytes.
+fn argb(color: jint) -> [u8; 4] {
+    let [a, r, g, b] = color.to_be_bytes();
+    [r, g, b, a]
+}
+
+/// `engineAddFont(engine, data)`: `[name, null]`, or `[null, error]` when the data isn't a usable font.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineAddFont<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    data: JByteArray<'caller>,
+) -> JObjectArray<'caller, JString<'caller>> {
+    env.with_env(|env| -> jni::errors::Result<_> {
+        let data = env.convert_byte_array(&data)?;
+        // SAFETY: live handle from engineNew.
+        let added = unsafe { engine(handle) }.engine.add_font(data);
+        let out = JObjectArray::<JString>::new(env, 2, JString::null())?;
+        let (index, text) = match added {
+            Ok(name) => (0, name),
+            Err(error) => (1, error.to_string()),
+        };
+        let text = env.new_string(text)?;
+        out.set_element(env, index, &text)?;
+        Ok(out)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `engineFonts(engine)`: the full names of the fonts styles can use.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineFonts<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JObjectArray<'caller, JString<'caller>> {
+    env.with_env(|env| -> jni::errors::Result<_> {
+        // SAFETY: live handle from engineNew.
+        let fonts = unsafe { engine(handle) }.engine.fonts();
+        let out = JObjectArray::<JString>::new(env, fonts.len(), JString::null())?;
+        for (i, name) in fonts.iter().enumerate() {
+            let name = env.new_string(name)?;
+            out.set_element(env, i, &name)?;
+        }
+        Ok(out)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `engineAddIcon(engine, name, width, height, rgba, premultiplied, pixelRatio, sdf)`: null, or why the image was
+/// refused.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineAddIcon<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    name: JString<'caller>,
+    width: jint,
+    height: jint,
+    rgba: JByteArray<'caller>,
+    premultiplied: jboolean,
+    pixel_ratio: jfloat,
+    sdf: jboolean,
+) -> JString<'caller> {
+    env.with_env(|env| -> jni::errors::Result<JString<'caller>> {
+        let name = name.try_to_string(env)?;
+        let pixels = env.convert_byte_array(&rgba)?;
+        let image = IconImage {
+            width: width.max(0) as u32,
+            height: height.max(0) as u32,
+            pixels: &pixels,
+            premultiplied,
+            pixel_ratio,
+        };
+        // SAFETY: live handle from engineNew.
+        let result = unsafe { engine(handle) }.engine.add_icon(&name, &image, sdf);
+        error_string(env, result)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `engineAddVectorIcon(engine, name, widthDp, heightDp, viewBox, paths, fills, strokes, strokeWidths, flags, sdf)`:
+/// one entry per path in each array. Colours are Android colour ints; `flags` bits: 1 filled, 2 even-odd fill, 4 round
+/// stroke. Returns null, or why the icon was refused.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineAddVectorIcon<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    name: JString<'caller>,
+    width_dp: jfloat,
+    height_dp: jfloat,
+    view_box: JFloatArray<'caller>,
+    paths: JObjectArray<'caller, JString<'caller>>,
+    fills: JIntArray<'caller>,
+    strokes: JIntArray<'caller>,
+    stroke_widths: JFloatArray<'caller>,
+    flags: JIntArray<'caller>,
+    sdf: jboolean,
+) -> JString<'caller> {
+    env.with_env(|env| -> jni::errors::Result<JString<'caller>> {
+        let name = name.try_to_string(env)?;
+        let mut rect = [0.0f32; 4];
+        view_box.get_region(env, 0, &mut rect)?;
+        let count = paths.len(env)?;
+        let (mut fill, mut stroke, mut width, mut flag) =
+            (vec![0; count], vec![0; count], vec![0.0f32; count], vec![0; count]);
+        fills.get_region(env, 0, &mut fill)?;
+        strokes.get_region(env, 0, &mut stroke)?;
+        stroke_widths.get_region(env, 0, &mut width)?;
+        flags.get_region(env, 0, &mut flag)?;
+        let mut vector_paths = Vec::with_capacity(count);
+        for i in 0..count {
+            let data = paths.get_element(env, i)?.try_to_string(env)?;
+            vector_paths.push(VectorPath {
+                data,
+                fill: (flag[i] & 1 != 0).then(|| argb(fill[i])),
+                even_odd: flag[i] & 2 != 0,
+                stroke: (width[i] > 0.0).then(|| VectorStroke {
+                    color: argb(stroke[i]),
+                    width: width[i],
+                    round: flag[i] & 4 != 0,
+                }),
+            });
+        }
+        let icon = VectorIcon { size_dp: [width_dp, height_dp], view_box: rect, paths: vector_paths };
+        // SAFETY: live handle from engineNew.
+        let result = unsafe { engine(handle) }.engine.add_vector_icon(&name, icon, sdf);
+        error_string(env, result)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `engineAddSvgIcon(engine, name, svg, widthDp, heightDp, sdf)`: a size of 0 × 0 uses the document's. Returns null, or
+/// why the document was refused (also when Level was built without SVG support).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineAddSvgIcon<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    name: JString<'caller>,
+    svg: JByteArray<'caller>,
+    width_dp: jfloat,
+    height_dp: jfloat,
+    sdf: jboolean,
+) -> JString<'caller> {
+    env.with_env(|env| -> jni::errors::Result<JString<'caller>> {
+        let name = name.try_to_string(env)?;
+        let svg = env.convert_byte_array(&svg)?;
+        let size = (width_dp != 0.0 || height_dp != 0.0).then_some([width_dp, height_dp]);
+        // SAFETY: live handle from engineNew.
+        let engine = &unsafe { engine(handle) }.engine;
+        #[cfg(feature = "svg")]
+        let result = engine.add_svg_icon(&name, &svg, size, sdf).map_err(|e| e.to_string());
+        #[cfg(not(feature = "svg"))]
+        let result: Result<(), String> = {
+            let _ = (engine, name, svg, size, sdf);
+            Err("this build of Level has no SVG support (the `svg` feature)".into())
+        };
+        error_string(env, result)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `engineRemoveIcon(engine, name)`: whether there was one.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineRemoveIcon<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    name: JString<'caller>,
+) -> jboolean {
+    env.with_env(|env| -> jni::errors::Result<jboolean> {
+        let name = name.try_to_string(env)?;
+        // SAFETY: live handle from engineNew.
+        Ok(unsafe { engine(handle) }.engine.remove_icon(&name))
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// `mapNew(engine, lng, lat, zoom, bearing, pitch)`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monogon_level_internal_Native_mapNew(
@@ -350,6 +545,23 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_mapSetTheme<'calle
         let theme = if theme.is_null() { None } else { Some(theme.try_to_string(env)?) };
         // SAFETY: live map handle.
         unsafe { map(handle) }.map.set_theme(theme.as_deref(), animated);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// `mapSetLanguage(map, language)`: a BCP 47 tag, or null for no preference (English first).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapSetLanguage<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    language: JString<'caller>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let language = if language.is_null() { None } else { Some(language.try_to_string(env)?) };
+        // SAFETY: live map handle.
+        unsafe { map(handle) }.map.set_language(language.as_deref());
         Ok(())
     })
     .resolve::<ThrowRuntimeExAndDefault>();

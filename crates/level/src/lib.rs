@@ -13,6 +13,7 @@ mod resources;
 mod source;
 mod style;
 mod surface;
+mod symbols;
 mod tiles;
 pub mod worker;
 

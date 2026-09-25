@@ -527,6 +527,24 @@ Text and icons, placed at points or along lines, with collision detection. The p
 | `icon_offset` | [number, number] | `[0, 0]` | dp, `[x, y]`, y down | layout | Z F |
 | `icon_rotate` | number | `0` | degrees clockwise | layout | Z F |
 
+**Icons come from the app.** Level has no built-in markers: an app registers each icon under a name, and styles pick
+names, per feature if they like (`"icon": "'pin-' + severity"`). Anything the app can draw can be a marker:
+
+- an image: RGBA pixels at a pixel ratio (`Engine::add_icon`; a `Bitmap` on Android, a `UIImage` on iOS);
+- SVG path data, filled and stroked, drawn at the screen's exact density (`Engine::add_vector_icon`; `VectorIcon` on
+  Android, `LevelVectorIcon` on iOS);
+- a whole SVG document, with gradients, groups, opacity, clipping, masks and filters (`Engine::add_svg_icon`; needs
+  the `svg` build feature).
+
+Registering a name again replaces the icon everywhere, and labels are laid out again with its new size. Each can be a
+**colour icon**, drawn as it is (`icon_color` doesn't apply; `icon_opacity` does), or an **SDF icon**, which keeps only
+the shape and takes `icon_color`, like text. A name nothing is registered under draws nothing; a symbol with text
+still shows its text.
+
+Icons turn with `text_rotation_alignment` too: along the line for line placement (`auto`), upright otherwise. With
+`"text_rotation_alignment": "viewport"`, line labels are drawn straight and upright on their anchor instead of along
+the line, and can have a `text_background` (route shields); backgrounds show only on straight text.
+
 `text` and `icon` are **string properties**, and string properties are **always expressions**: `"text": "name"` shows
 each feature's `name`, and literal text is quoted inside the expression: `"text": "'Hello'"`, `"icon": "'pin'"`.
 This is deliberate:

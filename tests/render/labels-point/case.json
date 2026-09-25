@@ -1,0 +1,6 @@
+{
+  "description": "Point labels: POI names with a white halo, trying four anchors around each point (the first that fits wins), wrapped to 7 em; colour by class. Labels never overlap, and dropped ones leave no trace.",
+  "tile_corner": [16, 10437, 23441],
+  "zoom": 16.3,
+  "size": [384, 384]
+}

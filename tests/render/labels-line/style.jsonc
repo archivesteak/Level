@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "fonts": { "default": ["Noto Sans Medium"] },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#f2efe9" },
+    { "id": "roads", "type": "line", "source": "fixtures", "source_layer": "transportation", "color": "#ffffff",
+      "width": 9, "join": "round", "cap": "round" },
+    { "id": "streets", "type": "symbol", "source": "fixtures", "source_layer": "transportation_name",
+      "placement": "line", "spacing": 200, "text": "name", "text_size": 13, "text_color": "#303030",
+      "halo_color": "#ffffff", "halo_width": 1 }
+  ]
+}

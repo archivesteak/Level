@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#e8ecef" },
+    { "id": "parks", "type": "fill", "source": "fixtures", "source_layer": "park", "color": "#c8e6c0" },
+    { "id": "roads", "type": "line", "source": "fixtures", "source_layer": "transportation", "color": "#ffffff", "width": 3 },
+    { "id": "pois", "type": "symbol", "source": "fixtures", "source_layer": "poi", "text": "name", "text_size": 12,
+      "text_max_width": 8, "text_color": "#ffffff",
+      "text_background": { "color": "#2b6cb0", "padding": [8, 4], "radius": 99,
+        "shadow": { "color": "#00000066", "blur": 6, "offset": [0, 2] } } }
+  ]
+}

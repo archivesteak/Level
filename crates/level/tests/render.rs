@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use level::{Camera, Image, LngLat, MapStyle};
+use level::{Camera, Image, LngLat, MapStyle, VectorIcon, VectorPath, VectorStroke};
 use serde::Deserialize;
 use support::{Fixtures, builtin_style, engine, repo, save_png};
 
@@ -41,6 +41,12 @@ struct Case {
     /// The theme to show the style in.
     #[serde(default)]
     theme: Option<String>,
+    /// The language labels show (`localized_name()`).
+    #[serde(default)]
+    language: Option<String>,
+    /// Icons the case registers, by name.
+    #[serde(default)]
+    icons: std::collections::BTreeMap<String, CaseIcon>,
     /// The camera looks at `[lng, lat]`, or at the north-west corner of tile `[z, x, y]`.
     #[serde(default)]
     center: Option<[f64; 2]>,
@@ -65,6 +71,61 @@ struct Case {
     /// The share of pixels that may differ.
     #[serde(default = "Case::default_allowed")]
     allowed: f64,
+}
+
+/// An icon a case registers: SVG path data, as `Engine::add_vector_icon` takes it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaseIcon {
+    /// `[width, height]` in dp.
+    size: [f32; 2],
+    /// `[min_x, min_y, width, height]`.
+    view_box: [f32; 4],
+    paths: Vec<CasePath>,
+    /// An SDF icon (tinted by the style).
+    #[serde(default)]
+    sdf: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CasePath {
+    d: String,
+    /// `#rrggbb` or `#rrggbbaa`.
+    #[serde(default)]
+    fill: Option<String>,
+    #[serde(default)]
+    stroke: Option<String>,
+    #[serde(default)]
+    stroke_width: f32,
+}
+
+/// `#rrggbb` or `#rrggbbaa` as RGBA bytes.
+fn hex(color: &str) -> Result<[u8; 4], String> {
+    let digits = color.strip_prefix('#').filter(|d| d.len() == 6 || d.len() == 8).ok_or(format!("bad colour {color}"))?;
+    let byte = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).map_err(|e| format!("bad colour {color}: {e}"));
+    Ok([byte(0)?, byte(2)?, byte(4)?, if digits.len() == 8 { byte(6)? } else { 255 }])
+}
+
+impl CaseIcon {
+    fn vector(&self) -> Result<VectorIcon, String> {
+        let paths = self
+            .paths
+            .iter()
+            .map(|p| {
+                Ok(VectorPath {
+                    data: p.d.clone(),
+                    fill: p.fill.as_deref().map(hex).transpose()?,
+                    even_odd: false,
+                    stroke: match &p.stroke {
+                        Some(color) => Some(VectorStroke { color: hex(color)?, width: p.stroke_width, round: true }),
+                        None => None,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(VectorIcon { size_dp: self.size, view_box: self.view_box, paths })
+    }
 }
 
 impl Case {
@@ -157,8 +218,12 @@ fn check(case: &Case, dir: &Path, out: &Path, bless: bool) -> Result<String, Str
     };
 
     let engine = engine(Arc::new(Fixtures { failing: case.failing.clone() }));
+    for (name, icon) in &case.icons {
+        engine.add_vector_icon(name, icon.vector()?, icon.sdf).map_err(|e| format!("icon {name}: {e}"))?;
+    }
     let map = engine.create_map(case.camera()?);
     map.resize(case.size[0], case.size[1], case.pixel_ratio);
+    map.set_language(case.language.as_deref());
     map.set_style(style.with_theme(case.theme.as_deref()));
     let partial = !case.failing.is_empty();
     let snapshot = map.snapshot(if partial { SETTLE } else { TIMEOUT })?;

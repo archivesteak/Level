@@ -831,8 +831,9 @@ pub unsafe extern "C" fn lvl_map_set_theme(map: *const LvlMap, theme: *const c_c
     });
 }
 
-/// Shows labels in `language` (UTF-8 language code such as `de` or `zh-Hant`; null: each place's local name): labels
-/// using `localized_name()` pick `name:<language>`, then English, then the Latin-script and local names.
+/// Shows labels in `language` (UTF-8 BCP 47 tag such as `de`, `pt-BR` or `zh-Hant`): labels using `localized_name()`
+/// pick `name:<language>` (then its primary language), else English, else the Latin-script name, else the local name.
+/// Null goes straight to English.
 ///
 /// # Safety
 /// `map` must be a live map; `language` null or a valid NUL-terminated string.

@@ -2,8 +2,12 @@ package com.monogon.level
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.AssetManager
+import android.graphics.Bitmap
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.DisplayMetrics
 import android.util.Log
 import com.monogon.level.internal.Native
 import com.monogon.level.internal.TileFetcher
@@ -34,6 +38,101 @@ class LevelEngine private constructor(context: Context) {
         fetcher.engine = handle
     }
 
+    /**
+     * Adds a font file (TrueType or OpenType) for every map, and returns its full name ("Family Style"), which styles
+     * name in their `fonts` stacks. A font with the name of one already added, the built-in Noto Sans included,
+     * replaces it. Labels already shown are laid out again with it.
+     *
+     * @throws IllegalArgumentException when the data isn't a font Level can use.
+     */
+    fun addFont(data: ByteArray): String {
+        val (name, error) = Native.engineAddFont(handle, data)
+        require(error == null) { error.orEmpty() }
+        return checkNotNull(name)
+    }
+
+    /** Adds a font file from the app's assets; see [addFont]. */
+    fun addFont(assets: AssetManager, path: String): String = addFont(assets.open(path).use { it.readBytes() })
+
+    /** The full names of the fonts styles can use: the built-in Noto Sans Regular, Medium and Bold, then those added. */
+    val fonts: List<String> get() = Native.engineFonts(handle).toList()
+
+    /**
+     * Registers [bitmap] as the icon [name], replacing any icon of that name, for every map. A style shows it with
+     * `"icon": "'name'"` (or an expression picking names per feature). Anything the app can draw into a bitmap works as
+     * a marker. Its size in dp is its size in pixels over [pixelRatio], which defaults to the bitmap's density.
+     *
+     * An [sdf] icon keeps only the bitmap's shape (its alpha), which the style tints with `icon_color` and can outline
+     * with a halo.
+     *
+     * @throws IllegalArgumentException when the bitmap is empty or too large (2046 px a side).
+     */
+    @JvmOverloads
+    fun addIcon(name: String, bitmap: Bitmap, pixelRatio: Float = defaultRatio(bitmap), sdf: Boolean = false) {
+        val (width, height) = bitmap.width to bitmap.height
+        // Hardware bitmaps live on the GPU: read through a software copy.
+        val hardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bitmap.config == Bitmap.Config.HARDWARE
+        val readable = if (hardware) bitmap.copy(Bitmap.Config.ARGB_8888, false) else bitmap
+        val argb = IntArray(width * height)
+        // Straight (not premultiplied) ARGB, whatever the bitmap's config.
+        readable.getPixels(argb, 0, width, 0, 0, width, height)
+        if (readable !== bitmap) readable.recycle()
+        val rgba = ByteArray(argb.size * 4)
+        for ((i, color) in argb.withIndex()) {
+            rgba[4 * i] = (color shr 16).toByte()
+            rgba[4 * i + 1] = (color shr 8).toByte()
+            rgba[4 * i + 2] = color.toByte()
+            rgba[4 * i + 3] = (color ushr 24).toByte()
+        }
+        val error = Native.engineAddIcon(handle, name, width, height, rgba, false, pixelRatio, sdf)
+        require(error == null) { error.orEmpty() }
+    }
+
+    /**
+     * Registers SVG path data as the icon [name], replacing any icon of that name, for every map. It's drawn at the
+     * screen's exact density. An [sdf] icon keeps only the shape, which the style tints with `icon_color`.
+     *
+     * @throws IllegalArgumentException when a size isn't positive, path data doesn't parse, or the icon is too large.
+     */
+    @JvmOverloads
+    fun addIcon(name: String, icon: VectorIcon, sdf: Boolean = false) {
+        val paths = icon.paths
+        val flags = IntArray(paths.size) { i ->
+            val path = paths[i]
+            (if (path.fill != null) 1 else 0) or (if (path.evenOdd) 2 else 0) or (if (path.roundStroke) 4 else 0)
+        }
+        val error = Native.engineAddVectorIcon(
+            handle,
+            name,
+            icon.widthDp,
+            icon.heightDp,
+            icon.viewBox,
+            Array(paths.size) { paths[it].data },
+            IntArray(paths.size) { paths[it].fill ?: 0 },
+            IntArray(paths.size) { paths[it].stroke ?: 0 },
+            FloatArray(paths.size) { if (paths[it].stroke != null) paths[it].strokeWidth else 0f },
+            flags,
+            sdf,
+        )
+        require(error == null) { error.orEmpty() }
+    }
+
+    /**
+     * Registers an SVG document as the icon [name], replacing any icon of that name, for every map: gradients, groups,
+     * opacity, clipping, masks and filters, but not text (convert it to paths). Its size is [widthDp] × [heightDp], or
+     * the document's own size when both are 0. Needs a Level built with SVG support (the `svg` feature).
+     *
+     * @throws IllegalArgumentException when the document can't be read, or this build has no SVG support.
+     */
+    @JvmOverloads
+    fun addSvgIcon(name: String, svg: ByteArray, widthDp: Float = 0f, heightDp: Float = 0f, sdf: Boolean = false) {
+        val error = Native.engineAddSvgIcon(handle, name, svg, widthDp, heightDp, sdf)
+        require(error == null) { error.orEmpty() }
+    }
+
+    /** Removes the icon [name]. Returns whether there was one. */
+    fun removeIcon(name: String): Boolean = Native.engineRemoveIcon(handle, name)
+
     private fun dispatchEvents() {
         for (event in Native.pollEvents(handle)) {
             val parts = event.split('\t')
@@ -52,6 +151,10 @@ class LevelEngine private constructor(context: Context) {
     companion object {
         private const val TAG = "Level"
         private const val CACHE_BYTES = 250L * 1024 * 1024
+
+        /** A bitmap's pixels per dp: its density over the baseline 160 dpi (1 when it has none). */
+        private fun defaultRatio(bitmap: Bitmap): Float =
+            if (bitmap.density == Bitmap.DENSITY_NONE) 1f else bitmap.density / DisplayMetrics.DENSITY_DEFAULT.toFloat()
 
         // Holds only the application context (see the constructor).
         @SuppressLint("StaticFieldLeak")

@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import com.monogon.level.internal.Native
@@ -25,6 +26,9 @@ import com.monogon.level.internal.levelInput
  * `if (isSystemInDarkTheme()) "dark" else null`. Changing it cross-fades every colour. A style with errors isn't shown:
  * [onStyleError] gets every problem found, and the map keeps its previous style. [background] overrides the style's
  * background colour when specified.
+ *
+ * Labels show place names in [language] (a BCP 47 tag; the app's language by default) where the map data has them,
+ * else in English, else in the local script; null has no preference (English first).
  */
 @Composable
 fun LevelMap(
@@ -32,6 +36,7 @@ fun LevelMap(
     state: LevelMapState = rememberLevelMapState(),
     style: LevelStyle = LevelStyle.Light,
     theme: String? = null,
+    language: String? = LocalConfiguration.current.locales[0].toLanguageTag(),
     background: Color = Color.Unspecified,
     onStyleError: (String) -> Unit = { Log.e("Level", "style not shown:\n$it") },
 ) {
@@ -51,6 +56,11 @@ fun LevelMap(
             state.handle = 0L
             Native.mapFree(map)
         }
+    }
+    // Before the style, so its first tiles are built in the right language.
+    DisposableEffect(map, language) {
+        Native.mapSetLanguage(map, language)
+        onDispose { }
     }
     // A new style starts in the current theme, at once.
     DisposableEffect(map, style) {

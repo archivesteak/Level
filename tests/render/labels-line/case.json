@@ -1,0 +1,7 @@
+{
+  "description": "Line labels: street names following their streets on a map turned 140°, so every name must be turned over to read left to right; medium weight, 13 px, with a halo, 200 dp apart.",
+  "tile_corner": [16, 10437, 23441],
+  "zoom": 16.2,
+  "bearing": 140,
+  "size": [384, 384]
+}

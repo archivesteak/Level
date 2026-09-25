@@ -106,6 +106,15 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
     /// Receives every problem of a style that couldn't be shown. By default they're logged.
     public var onStyleError: ((String) -> Void)?
 
+    /// The language labels show place names in (a BCP 47 tag such as `"de"` or `"zh-Hant"`) where the map data has
+    /// them, else English, else the local script. nil has no preference (English first). Defaults to the user's
+    /// preferred language.
+    public var language: String? {
+        didSet {
+            if language != oldValue { applyLanguage() }
+        }
+    }
+
     private var shownTheme: String?
 
     /// The camera as of the last frame drawn.
@@ -119,16 +128,20 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
     public var onTap: ((CGPoint) -> Void)?
 
     public init(frame: CGRect = .zero, camera: LevelCamera = .world, style: LevelStyle = .light,
-                theme: String? = nil, engine: LevelEngine = .shared) {
+                theme: String? = nil, language: String? = Locale.preferredLanguages.first,
+                engine: LevelEngine = .shared) {
         handle = MapHandle(engine: engine.handle, camera: camera)
         self.style = style
         shownTheme = theme
+        self.language = language
         super.init(frame: frame)
         isOpaque = true
         isMultipleTouchEnabled = true
         let layer = self.layer as! CAMetalLayer
         layer.isOpaque = true
         layer.framebufferOnly = true
+        // Before the style, so its first tiles are built in the right language.
+        applyLanguage()
         applyStyle()
         applyBackground()
         installGestures()
@@ -161,6 +174,14 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
             }
         }
         applyTheme(animated: false)
+    }
+
+    private func applyLanguage() {
+        if let language {
+            language.withCString { lvl_map_set_language(handle.pointer, $0) }
+        } else {
+            lvl_map_set_language(handle.pointer, nil)
+        }
     }
 
     private func applyTheme(animated: Bool) {

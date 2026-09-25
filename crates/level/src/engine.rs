@@ -392,8 +392,9 @@ impl Map {
         self.shared.send(Msg::SetTheme { map: self.id, theme: theme.map(str::to_owned), animated });
     }
 
-    /// Shows labels in `language` (a language code such as `"de"` or `"zh-Hant"`; `None`: each place's local name):
-    /// labels that use `localized_name()` pick `name:<language>`, then English, then the Latin-script and local names.
+    /// Shows labels in `language`, a BCP 47 tag such as `"de"`, `"pt-BR"` or `"zh-Hant"`: labels that use
+    /// `localized_name()` pick `name:<language>` (then its primary language, `name:pt`), else English, else the
+    /// Latin-script name, else the local name. `None` (the default) goes straight to English.
     pub fn set_language(&self, language: Option<&str>) {
         let language = language.map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
         self.shared.send(Msg::SetLanguage { map: self.id, language });

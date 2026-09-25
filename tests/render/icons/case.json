@@ -1,0 +1,23 @@
+{
+  "description": "Icons: an SDF pin tinted by class (red for food, blue otherwise) with the name below it, and a colour icon (a red and white target) for bus stops. Icon and text collide together; the name is optional, so an icon may show alone.",
+  "tile_corner": [16, 10437, 23441],
+  "zoom": 16.3,
+  "size": [384, 384],
+  "pixel_ratio": 1,
+  "icons": {
+    "pin": {
+      "size": [18, 24],
+      "view_box": [0, 0, 18, 24],
+      "sdf": true,
+      "paths": [{ "d": "M 9 0 C 4 0 0 4 0 9 C 0 15 9 24 9 24 C 9 24 18 15 18 9 C 18 4 14 0 9 0 Z M 9 5 A 4 4 0 1 0 9 13 A 4 4 0 1 0 9 5 Z", "fill": "#000000" }]
+    },
+    "target": {
+      "size": [14, 14],
+      "view_box": [0, 0, 14, 14],
+      "paths": [
+        { "d": "M 1 7 A 6 6 0 1 0 13 7 A 6 6 0 1 0 1 7 Z", "fill": "#d02020", "stroke": "#ffffff", "stroke_width": 1.5 },
+        { "d": "M 4.5 7 A 2.5 2.5 0 1 0 9.5 7 A 2.5 2.5 0 1 0 4.5 7 Z", "fill": "#ffffff" }
+      ]
+    }
+  }
+}

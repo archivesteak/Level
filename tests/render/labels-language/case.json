@@ -1,0 +1,7 @@
+{
+  "description": "Map language: place names in Russian (Cyrillic, from the built-in fonts) where OpenStreetMap has them, else English; city names larger and bold.",
+  "center": [-122.66, 45.52],
+  "zoom": 11.2,
+  "size": [384, 384],
+  "language": "ru"
+}

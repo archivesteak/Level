@@ -22,10 +22,13 @@ use level_geo::{
     Camera, CameraController, CubicBezier, DVec2, Easing, PlatformGesture, Pointer, TileCoverOptions, TileId,
     TouchEvent, TouchKind, Transform, Viewport,
 };
+use level_core::symbol::{SymbolResources, lock_atlas};
 use level_render::{
-    Acquired, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image, LayerDraw,
-    MapRenderer, MeshKind as RenderMesh, OffscreenTarget, Pipelines, SurfaceTarget, TILE_EXTENT, TileDraw,
+    Acquired, AtlasPage, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image,
+    LayerDraw, MapRenderer, MeshKind as RenderMesh, OffscreenTarget, PageWrite, Pipelines, SurfaceTarget, SymbolAtlases,
+    SymbolFrame, TILE_EXTENT, TileDraw,
 };
+use level_text::IconKind;
 use level_style::Palette;
 use parking_lot::Mutex;
 
@@ -36,6 +39,7 @@ use crate::resources::Resources;
 use crate::source::{self, Resolved};
 use crate::style::{CompiledSource, CompiledStyle, DrawKind, LayerUniforms, MapStyle, SourceTiles};
 use crate::surface::SurfaceSource;
+use crate::symbols::{DrawnTile, FrameInput, MapSymbols};
 use crate::tiles::{BuiltTile, GpuUploader, ReadyTile, TileSet, UploadBudget, View};
 
 /// The background before a style says otherwise: Level Light's land colour.
@@ -246,6 +250,10 @@ struct MapState {
     presented_complete: bool,
     /// The earliest timer: a tap confirmation, a tile or source retry.
     deadline_ns: Option<u64>,
+    /// Labels and icons: placement state and the last frame's quads.
+    symbols: MapSymbols,
+    /// Labels are still settling (a placement pass is due, or they're fading).
+    symbols_settling: bool,
 }
 
 impl MapState {
@@ -274,6 +282,8 @@ impl MapState {
             moving: false,
             presented_complete: false,
             deadline_ns: None,
+            symbols: MapSymbols::default(),
+            symbols_settling: false,
         }
     }
 
@@ -290,9 +300,12 @@ impl MapState {
         (self.dirty || self.moving) && (self.target.is_some() || !self.snapshots.is_empty())
     }
 
-    /// Every source is resolved, every tile the view wants has arrived, and no theme switch is fading.
+    /// Every source is resolved, every tile the view wants has arrived, no theme switch is fading and labels have
+    /// settled.
     fn is_complete(&self) -> bool {
-        self.palette_fade.is_none() && self.sources.iter().all(|s| s.resolved.is_some() && s.complete)
+        self.palette_fade.is_none()
+            && !self.symbols_settling
+            && self.sources.iter().all(|s| s.resolved.is_some() && s.complete)
     }
 
     /// A new generation for a source's loads.
@@ -317,6 +330,8 @@ struct GpuThread {
     arena: GeometryArena,
     pipelines: HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
     maps: BTreeMap<MapId, MapState>,
+    /// The glyph and icon pages on the GPU, shared by every map.
+    atlases: Option<SymbolAtlases>,
     paused: bool,
     vsync_requested: bool,
 }
@@ -339,6 +354,7 @@ pub(crate) fn spawn(
                 arena: GeometryArena::new(allocator),
                 pipelines: HashMap::new(),
                 maps: BTreeMap::new(),
+                atlases: None,
                 paused: false,
                 vsync_requested: false,
             };
@@ -361,6 +377,7 @@ impl GpuThread {
                     backend: format!("{:?}", ctx.info.backend),
                     adapter: ctx.info.name.clone(),
                 });
+                self.atlases = Some(SymbolAtlases::new(&ctx));
                 self.ctx = Some(ctx);
             }
             Ok(Err(e)) => self.fail(e.to_string()),
@@ -618,9 +635,15 @@ impl GpuThread {
             return;
         }
         let Some(ctx) = &self.ctx else { return };
+        let Some(atlases) = &mut self.atlases else { return };
         let now_ns = clock::now_ns();
         let mut budget = UploadBudget::per_frame();
         let mut skipped = false;
+        // Glyphs and icons that workers and the host added since the last frame go up first: tiles only arrive once
+        // their glyphs are in the atlas.
+        let resources = self.shared.resources.symbols();
+        upload_atlases(ctx, atlases, &resources);
+        let atlases = &*atlases;
         let ids: Vec<MapId> = self.maps.keys().copied().collect();
         for id in ids {
             let Some(state) = self.maps.get_mut(&id) else { continue };
@@ -633,9 +656,13 @@ impl GpuThread {
             let arena = &mut self.arena;
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 prepare(state, id, frame_time_ns, now_ns, loader, sender, ctx, arena, &mut budget);
-                let outcome =
-                    if state.target.is_some() { draw(ctx, arena, pipelines, state) } else { DrawOutcome::Headless };
-                serve_snapshots(ctx, arena, pipelines, state, now_ns);
+                place_symbols(state, &resources, frame_time_ns);
+                let outcome = if state.target.is_some() {
+                    draw(ctx, arena, pipelines, atlases, state)
+                } else {
+                    DrawOutcome::Headless
+                };
+                serve_snapshots(ctx, arena, pipelines, atlases, state, now_ns);
                 outcome
             }));
             match outcome {
@@ -663,12 +690,77 @@ impl GpuThread {
                 }
             }
         }
+        // Glyphs this frame used stay put until the next; the rest may be evicted (unless tiles pin them).
+        lock_atlas(&resources.glyphs).next_epoch();
         if skipped && matches!(self.clock, FrameClock::SelfPaced) {
             // Occluded or minimised windows: don't spin.
             std::thread::sleep(Duration::from_millis(16));
         }
         self.schedule_frame();
     }
+}
+
+/// Writes the glyphs and icons queued since the last frame into the GPU's atlas pages.
+fn upload_atlases(ctx: &GpuContext, atlases: &mut SymbolAtlases, resources: &SymbolResources) {
+    let (page_size, glyphs) = {
+        let mut atlas = lock_atlas(&resources.glyphs);
+        (atlas.config().page_size, atlas.take_uploads())
+    };
+    if !glyphs.is_empty() {
+        atlases.upload_glyphs(ctx, page_size, &glyphs);
+    }
+    let (page_size, icons) = {
+        let mut atlas = lock_atlas(&resources.icons);
+        (atlas.page_size(), atlas.take_uploads())
+    };
+    for upload in &icons {
+        let page = match upload.kind {
+            IconKind::Color => AtlasPage::ColorIcon(upload.page),
+            IconKind::Sdf => AtlasPage::SdfIcon(upload.page),
+        };
+        let write = PageWrite {
+            page,
+            page_size,
+            x: upload.x,
+            y: upload.y,
+            width: upload.width,
+            height: upload.height,
+            data: &upload.data,
+        };
+        if let Err(e) = atlases.write(ctx, &write) {
+            log::warn!("an icon couldn't be uploaded: {e}");
+        }
+    }
+}
+
+/// Indexes, places and lays out the map's labels and icons for this frame (see [`MapSymbols`]).
+fn place_symbols(state: &mut MapState, resources: &SymbolResources, frame_time_ns: u64) {
+    let Some(style) = &state.style else {
+        state.symbols_settling = false;
+        return;
+    };
+    let tiles: Vec<DrawnTile<'_>> = state
+        .sources
+        .iter()
+        .enumerate()
+        .flat_map(|(source, s)| {
+            s.tiles.draw_list().map(move |(tile, ready)| DrawnTile { source: source as u32, tile, ready })
+        })
+        .collect();
+    let icons = lock_atlas(&resources.icons);
+    let input = FrameInput {
+        transform: state.controller.transform(),
+        style,
+        palette: &state.palette,
+        tiles,
+        icons: &icons,
+        now_ns: frame_time_ns,
+        moving: state.controller.is_animating() || state.controller.is_gesture_active(),
+    };
+    let fading = state.symbols.update(&input);
+    drop(icons);
+    state.symbols_settling = state.symbols.is_settling(frame_time_ns);
+    state.moving |= fading;
 }
 
 fn source_failed(source: &mut SourceState, message: &str) {
@@ -693,12 +785,13 @@ fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, tile_zoom: u8,
             allocator.prepare(RenderMesh::Line, buckets.line.vertices, buckets.line.indices),
             allocator.prepare(RenderMesh::LinePaint, buckets.line_paint.vertices, buckets.line_paint.indices),
         ]);
-        Ok(BuiltTile { meshes, layers: buckets.layers, symbols, eval_zoom })
+        Ok(BuiltTile { meshes, layers: buckets.layers, symbols, eval_zoom, build: crate::tiles::next_build() })
     })
 }
 
 fn set_style(state: &mut MapState, style: &MapStyle, resources: &Resources) {
     state.sources.clear(); // cancels every load of the old style
+    state.symbols.clear();
     state.fonts_seen = resources.fonts_generation();
     state.icons_seen = resources.icons_generation();
     let compiled = CompiledStyle::compile(style, &resources.symbols(), state.language.as_deref());
@@ -889,7 +982,8 @@ fn prepare(
             transform: &transform,
             predicted: predicted.as_ref(),
             options: &options,
-            overzoom_eval: spec.samples_zoom.then_some(data_zoom),
+            // Labels keep their spacing on screen: over-zoomed tiles are laid out again for each zoom level.
+            overzoom_eval: (spec.samples_zoom || spec.has_symbols).then_some(data_zoom),
         };
         let update = source.tiles.update(&view, now_ns, &mut load, &mut uploader);
         source.complete = update.complete;
@@ -930,6 +1024,9 @@ struct Scene<'a> {
     sources: &'a [SourceState],
     background: Option<[f32; 4]>,
     pixel_ratio: f32,
+    /// The frame's labels and icons, and the atlas pages they sample.
+    symbols: &'a MapSymbols,
+    atlases: &'a SymbolAtlases,
 }
 
 /// The renderer in `slot`, (re)created for `format`.
@@ -950,10 +1047,12 @@ fn draw(
     ctx: &GpuContext,
     arena: &mut GeometryArena,
     pipelines: &mut HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
+    atlases: &SymbolAtlases,
     state: &mut MapState,
 ) -> DrawOutcome {
     let complete = state.is_complete();
-    let MapState { target, renderer, pixel_ratio, background, controller, style, palette, sources, .. } = state;
+    let MapState { target, renderer, pixel_ratio, background, controller, style, palette, sources, symbols, .. } =
+        state;
     let Some(target) = target else { return DrawOutcome::Skipped };
     let surface_frame = match target.acquire(ctx) {
         Acquired::Frame(frame) => frame,
@@ -969,6 +1068,8 @@ fn draw(
         sources,
         background: *background,
         pixel_ratio: *pixel_ratio,
+        symbols,
+        atlases,
     };
     let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("level frame") });
     encode(ctx, arena, renderer, &scene, &target.views(&surface_frame), &mut encoder);
@@ -982,6 +1083,7 @@ fn serve_snapshots(
     ctx: &GpuContext,
     arena: &mut GeometryArena,
     pipelines: &mut HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
+    atlases: &SymbolAtlases,
     state: &mut MapState,
     now_ns: u64,
 ) {
@@ -989,7 +1091,7 @@ fn serve_snapshots(
     if state.snapshots.is_empty() || (!complete && state.snapshots.iter().all(|s| now_ns < s.deadline_ns)) {
         return;
     }
-    let image = render_snapshot(ctx, arena, pipelines, state);
+    let image = render_snapshot(ctx, arena, pipelines, atlases, state);
     let (due, waiting): (Vec<_>, Vec<_>) =
         std::mem::take(&mut state.snapshots).into_iter().partition(|s| complete || now_ns >= s.deadline_ns);
     state.snapshots = waiting;
@@ -1002,9 +1104,12 @@ fn render_snapshot(
     ctx: &GpuContext,
     arena: &mut GeometryArena,
     pipelines: &mut HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
+    atlases: &SymbolAtlases,
     state: &mut MapState,
 ) -> Result<Image, String> {
-    let MapState { snapshot_renderer, size, pixel_ratio, background, controller, style, palette, sources, .. } = state;
+    let MapState {
+        snapshot_renderer, size, pixel_ratio, background, controller, style, palette, sources, symbols, ..
+    } = state;
     let target = OffscreenTarget::new(ctx, size.0, size.1);
     let renderer = renderer_for(ctx, pipelines, snapshot_renderer, target.format());
     let scene = Scene {
@@ -1014,6 +1119,8 @@ fn render_snapshot(
         sources,
         background: *background,
         pixel_ratio: *pixel_ratio,
+        symbols,
+        atlases,
     };
     let mut encoder =
         ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("level snapshot") });
@@ -1031,7 +1138,7 @@ fn encode(
     views: &FrameViews<'_>,
     encoder: &mut wgpu::CommandEncoder,
 ) {
-    let Scene { controller, style, palette, sources, background, pixel_ratio } = *scene;
+    let Scene { controller, style, palette, sources, background, pixel_ratio, symbols, atlases } = *scene;
     let transform = controller.transform();
     let zoom = transform.camera().zoom;
     // Frame tiles, one clip group per source.
@@ -1112,7 +1219,13 @@ fn encode(
         tiles: &tiles,
         groups: &groups,
         layers: &layers,
-        symbols: None,
+        symbols: (!symbols.batches.is_empty() || !symbols.boxes.is_empty()).then(|| SymbolFrame {
+            atlases,
+            viewport: [transform.viewport().width as f32, transform.viewport().height as f32],
+            boxes: &symbols.boxes,
+            quads: &symbols.quads,
+            batches: &symbols.batches,
+        }),
     };
     renderer.render(ctx, arena, encoder, views, &frame);
 }

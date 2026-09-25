@@ -29,6 +29,54 @@ internal object Native {
     /** Pending events as `kind\tdetail…` strings. */
     @JvmStatic external fun pollEvents(engine: Long): Array<String>
 
+    /** Adds a font file: `[name, null]`, or `[null, error]`. */
+    @JvmStatic external fun engineAddFont(engine: Long, data: ByteArray): Array<String?>
+
+    /** The full names of the fonts styles can use. */
+    @JvmStatic external fun engineFonts(engine: Long): Array<String>
+
+    /** Registers RGBA pixels as an icon. Returns null, or why they were refused. */
+    @JvmStatic external fun engineAddIcon(
+        engine: Long,
+        name: String,
+        width: Int,
+        height: Int,
+        rgba: ByteArray,
+        premultiplied: Boolean,
+        pixelRatio: Float,
+        sdf: Boolean,
+    ): String?
+
+    /**
+     * Registers SVG path data as an icon, one array entry per path. Colours are colour ints; [flags] bits: 1 filled,
+     * 2 even-odd fill, 4 round stroke. Returns null, or why it was refused.
+     */
+    @JvmStatic external fun engineAddVectorIcon(
+        engine: Long,
+        name: String,
+        widthDp: Float,
+        heightDp: Float,
+        viewBox: FloatArray,
+        paths: Array<String>,
+        fills: IntArray,
+        strokes: IntArray,
+        strokeWidths: FloatArray,
+        flags: IntArray,
+        sdf: Boolean,
+    ): String?
+
+    /** Registers an SVG document as an icon (0 × 0: its own size). Returns null, or why it was refused. */
+    @JvmStatic external fun engineAddSvgIcon(
+        engine: Long,
+        name: String,
+        svg: ByteArray,
+        widthDp: Float,
+        heightDp: Float,
+        sdf: Boolean,
+    ): String?
+
+    @JvmStatic external fun engineRemoveIcon(engine: Long, name: String): Boolean
+
     @JvmStatic external fun mapNew(engine: Long, lng: Double, lat: Double, zoom: Double, bearing: Double, pitch: Double): Long
     @JvmStatic external fun mapFree(map: Long)
     @JvmStatic external fun mapAttachSurface(map: Long, surface: Surface, width: Int, height: Int, density: Float)
@@ -46,6 +94,9 @@ internal object Native {
 
     /** Shows the style in [theme] (null: its base palette), cross-fading when [animated]. */
     @JvmStatic external fun mapSetTheme(map: Long, theme: String?, animated: Boolean)
+
+    /** Shows labels in [language] (a BCP 47 tag; null: no preference, English first). */
+    @JvmStatic external fun mapSetLanguage(map: Long, language: String?)
 
     /** Writes `[lng, lat, zoom, bearing, pitch]` into [out] (size ≥ 5). */
     @JvmStatic external fun mapCamera(map: Long, out: DoubleArray)

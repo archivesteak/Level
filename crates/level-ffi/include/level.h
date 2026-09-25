@@ -105,6 +105,37 @@ typedef struct LvlEngineConfig {
   struct LvlHost host;
 } LvlEngineConfig;
 
+// An image for an icon.
+typedef struct LvlIconImage {
+  // Width in pixels.
+  uint32_t width;
+  // Height in pixels.
+  uint32_t height;
+  // `width × height` RGBA8 pixels, row by row from the top.
+  const uint8_t *pixels;
+  // Whether the colours are already multiplied by alpha (`CGImage`s drawn into a premultiplied context are).
+  bool premultiplied;
+  // Image pixels per point: 2 for an image made for a 2× screen.
+  float pixel_ratio;
+} LvlIconImage;
+
+// One path of a vector icon.
+typedef struct LvlIconPath {
+  // SVG path data (`d`, UTF-8), in view box coordinates.
+  const char *data;
+  // Fill colour, `0xRRGGBBAA`; ignored unless `filled`.
+  uint32_t fill;
+  bool filled;
+  // Fill with the even-odd rule instead of non-zero.
+  bool even_odd;
+  // Outline colour, `0xRRGGBBAA`.
+  uint32_t stroke;
+  // Outline width in view box units; 0 draws no outline.
+  float stroke_width;
+  // Round outline caps and joins, instead of butt caps and miter joins.
+  bool stroke_round;
+} LvlIconPath;
+
 // Where a map looks.
 typedef struct LvlCamera {
   // The centre's longitude, degrees east.
@@ -224,6 +255,82 @@ char *lvl_engine_poll_event(const struct LvlEngine *engine);
 // `s` must be null or a string returned by Level, freed once.
 void lvl_string_free(char *s);
 
+// Adds a font file (TrueType or OpenType; the first face of a collection) for every map, and returns its full name
+// ("Family Style"; free it with `lvl_string_free`), which styles name in their `fonts` stacks. A font with the name
+// of one already added, the built-in Noto Sans included, replaces it. Returns null when the data isn't a usable font,
+// with the reason in `*error` (if `error` isn't null). The bytes are copied.
+//
+// # Safety
+// `engine` must be a live engine; `data` must point to `len` readable bytes; `error` null or writable.
+char *lvl_engine_add_font(const struct LvlEngine *engine,
+                          const uint8_t *data,
+                          size_t len,
+                          char **error);
+
+// The full names of the fonts styles can use, one per line: the built-in Noto Sans Regular, Medium and Bold, then
+// the fonts added. Free it with `lvl_string_free`.
+//
+// # Safety
+// `engine` must be a live engine.
+char *lvl_engine_fonts(const struct LvlEngine *engine);
+
+// Registers an image as the icon `name` (UTF-8), replacing any icon of that name, for every map; a style shows it
+// with `"icon": "'name'"`. An SDF icon keeps only the image's shape (its alpha), which the style tints with
+// `icon_color`. The pixels are copied. Returns false with the reason in `*error` (if `error` isn't null) when the
+// image is invalid or too large.
+//
+// # Safety
+// `engine` must be a live engine; `name` a valid NUL-terminated string; `image` valid, with `pixels` pointing to
+// `width × height × 4` readable bytes; `error` null or writable.
+bool lvl_engine_add_icon(const struct LvlEngine *engine,
+                         const char *name,
+                         const struct LvlIconImage *image,
+                         bool sdf,
+                         char **error);
+
+// Registers SVG path data as the icon `name` (UTF-8), replacing any icon of that name, for every map: `count`
+// `paths`, bottom to top, in the view box `view_box` (`[min_x, min_y, width, height]`) stretched over `width` ×
+// `height` points. It's drawn at the scale of the densest screen a map has shown on, and again when a map shows on a
+// denser one. Returns false with the reason in `*error` (if `error` isn't null) when a size is not positive, path data
+// doesn't parse, or the icon is too large.
+//
+// # Safety
+// `engine` must be a live engine; `name` a valid NUL-terminated string; `view_box` 4 readable floats; `paths` `count`
+// valid paths whose `data` are valid NUL-terminated strings; `error` null or writable.
+bool lvl_engine_add_vector_icon(const struct LvlEngine *engine,
+                                const char *name,
+                                float width,
+                                float height,
+                                const float *view_box,
+                                const struct LvlIconPath *paths,
+                                size_t count,
+                                bool sdf,
+                                char **error);
+
+// Registers an SVG document (`len` bytes of UTF-8) as the icon `name`, replacing any icon of that name, for every map:
+// anything SVG draws except text (convert it to paths) and embedded raster images. Its size is `width` × `height`
+// points, or the document's own size when both are 0. Drawn at the scale of the densest screen a map has shown on.
+// Returns false with the reason in `*error` (if `error` isn't null) when the document can't be read, or Level was
+// built without SVG support (the `svg` feature).
+//
+// # Safety
+// `engine` must be a live engine; `name` a valid NUL-terminated string; `svg` `len` readable bytes; `error` null or
+// writable.
+bool lvl_engine_add_svg_icon(const struct LvlEngine *engine,
+                             const char *name,
+                             const uint8_t *svg,
+                             size_t len,
+                             float width,
+                             float height,
+                             bool sdf,
+                             char **error);
+
+// Removes the icon `name` (UTF-8). Returns whether there was one.
+//
+// # Safety
+// `engine` must be a live engine; `name` null or a valid NUL-terminated string.
+bool lvl_engine_remove_icon(const struct LvlEngine *engine, const char *name);
+
 // Creates a map looking at `camera` (null: the whole world). It draws nothing until a surface is attached, and only
 // its background until a style is set.
 //
@@ -298,6 +405,15 @@ bool lvl_map_set_style_json(const struct LvlMap *map,
 void lvl_map_set_theme(const struct LvlMap *map,
                        const char *theme,
                        bool animated);
+
+// Shows labels in `language` (UTF-8 BCP 47 tag such as `de`, `pt-BR` or `zh-Hant`): labels using `localized_name()`
+// pick `name:<language>` (then its primary language), else English, else the Latin-script name, else the local name.
+// Null goes straight to English.
+//
+// # Safety
+// `map` must be a live map; `language` null or a valid NUL-terminated string.
+void lvl_map_set_language(const struct LvlMap *map,
+                          const char *language);
 
 // Writes the camera as of the last frame to `out`. Returns false (and leaves `out` alone) if `out` is null.
 //

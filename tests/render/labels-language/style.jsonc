@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "fonts": { "bold": ["Noto Sans Bold"] },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#f0f0f0" },
+    { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "#b8cfe0" },
+    { "id": "places", "type": "symbol", "source": "fixtures", "source_layer": "place", "filter": "class != 'city'",
+      "text": "localized_name()", "text_size": 12, "text_color": "#404040", "halo_color": "#ffffff", "halo_width": 1.5 },
+    { "id": "cities", "type": "symbol", "source": "fixtures", "source_layer": "place", "filter": "class == 'city'",
+      "font": "bold", "text": "localized_name()", "text_size": 18, "text_color": "#202020",
+      "halo_color": "#ffffff", "halo_width": 2 }
+  ]
+}
