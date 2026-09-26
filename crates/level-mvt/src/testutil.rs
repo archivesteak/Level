@@ -1,13 +1,7 @@
-//! A tiny protobuf and MVT writer for building test inputs by hand.
+//! A tiny protobuf and MVT writer for building test inputs by hand, malformed ones included (the real encoder,
+//! [`LayerWriter`](crate::LayerWriter), only writes valid tiles).
 
-/// Appends `v` as a varint.
-pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
+pub(crate) use crate::writer::put_varint;
 
 /// A protobuf message under construction.
 #[derive(Debug, Clone, Default)]
@@ -76,7 +70,7 @@ pub(crate) fn string_value(s: &str) -> Msg {
 
 /// Zigzag-encodes a geometry parameter.
 pub(crate) const fn zz(v: i32) -> u32 {
-    ((v << 1) ^ (v >> 31)) as u32
+    crate::writer::encode_zigzag32(v)
 }
 
 /// A command integer.
