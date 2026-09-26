@@ -34,5 +34,9 @@ harness = false
 name = "placement"
 harness = false
 
+[[bench]]
+name = "geojson"
+harness = false
+
 [lints]
 workspace = true

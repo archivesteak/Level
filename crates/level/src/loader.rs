@@ -229,15 +229,49 @@ impl Loader {
 
     /// Starts loading `request`; `done` receives the outcome unless the load is cancelled first.
     pub fn load<T: Send + 'static>(&self, request: LoadRequest, build: Build<T>, done: Done<T>) -> LoadHandle {
-        let state = Arc::new(LoadState {
+        let state = self.new_state();
+        let task = Task { request, build, done, state: state.clone(), loader: self.clone() };
+        task.on_worker(Task::start);
+        LoadHandle(state)
+    }
+
+    /// Starts a load whose data is made on a worker instead of fetched (tiles cut from GeoJSON, say): `job` runs at
+    /// `priority` and `done` receives its outcome, unless the load is cancelled first.
+    pub fn run<T: Send + 'static>(
+        &self,
+        priority: i32,
+        job: impl FnOnce() -> Loaded<T> + Send + 'static,
+        done: Done<T>,
+    ) -> LoadHandle {
+        let state = self.new_state();
+        let task_state = state.clone();
+        let mut slot = state.job.lock();
+        *slot = Some(self.workers.submit(i64::from(priority), move || {
+            let cancelled = || task_state.cancelled.load(Ordering::Acquire);
+            if cancelled() {
+                return;
+            }
+            let loaded = job();
+            if !cancelled() {
+                done(loaded);
+            }
+        }));
+        drop(slot);
+        LoadHandle(state)
+    }
+
+    /// This loader without the disk cache: every load fetches, for data whose URL doesn't change when it does.
+    pub fn uncached(&self) -> Self {
+        Self { cache: None, ..self.clone() }
+    }
+
+    fn new_state(&self) -> Arc<LoadState> {
+        Arc::new(LoadState {
             cancelled: AtomicBool::new(false),
             job: Mutex::new(None),
             fetch: AtomicU64::new(0),
             fetcher: self.fetcher.clone(),
-        });
-        let task = Task { request, build, done, state: state.clone(), loader: self.clone() };
-        task.on_worker(Task::start);
-        LoadHandle(state)
+        })
     }
 }
 
@@ -435,6 +469,52 @@ mod tests {
         s.fetcher.respond(id, FetchResult::Ok(b"late".to_vec()));
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "a cancelled load delivers nothing");
         assert!(s.cache.get(&key("v1")).is_none(), "a cancelled load writes nothing");
+    }
+
+    #[test]
+    fn jobs_deliver_what_they_make_unless_cancelled() {
+        let s = setup("run");
+        let (done, rx) = channel();
+        let _handle = s.loader.run(1, || Loaded::Data { value: "made".to_string(), stale: false }, done.clone());
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), Loaded::Data { value: "made".into(), stale: false });
+        let _handle = s.loader.run(1, || Loaded::Empty, done.clone());
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), Loaded::Empty);
+
+        // Cancelled while queued: the job never runs.
+        let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
+        for _ in 0..2 {
+            let gate = gate_rx.clone();
+            s.loader.workers.submit(i64::MAX, move || {
+                let _ = gate.recv();
+            });
+        }
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let handle = s.loader.run(
+            1,
+            move || {
+                flag.store(true, Ordering::SeqCst);
+                Loaded::Empty
+            },
+            done,
+        );
+        handle.cancel();
+        drop(gate_tx);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(s.fetcher.requests.load(Ordering::SeqCst), 0, "nothing is fetched");
+    }
+
+    #[test]
+    fn uncached_loads_always_fetch_and_write_nothing() {
+        let s = setup("uncached");
+        s.cache.put(&key("v1"), b"cached").unwrap();
+        let (done, rx) = channel();
+        let _handle = s.loader.uncached().load(request("v1"), build(), done);
+        let (id, _) = s.fetcher.wait_for_request();
+        s.fetcher.respond(id, FetchResult::Ok(b"fresh".to_vec()));
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), Loaded::Data { value: "fresh".into(), stale: false });
+        assert_eq!(s.cache.get(&key("v1")).as_deref(), Some(&b"cached"[..]), "the cache is untouched");
     }
 
     #[test]

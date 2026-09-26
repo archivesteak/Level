@@ -298,6 +298,8 @@ pub unsafe extern "C" fn lvl_fetch_complete(
 /// - `camera_changed`: `map`, `reason` (`gesture`, `animation` or `api`); at most one per map per frame
 /// - `camera_idle`: `map`
 /// - `click`, `long_press`: `map`, `x`, `y` (logical px), and `lng`, `lat` unless above the horizon
+/// - `marker_click`: `map`, `marker` (the id from `lvl_map_add_marker`)
+/// - `source_error`: `map`, `source` (the source's id), `message`
 ///
 /// # Safety
 /// `engine` must be a live engine.

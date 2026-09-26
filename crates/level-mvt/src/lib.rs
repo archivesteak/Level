@@ -1,4 +1,4 @@
-//! Level's zero-copy Mapbox Vector Tile (MVT 2.1) decoder.
+//! Level's zero-copy Mapbox Vector Tile (MVT 2.1) decoder, and an encoder.
 //!
 //! The decoder reads only what it is asked for:
 //!
@@ -50,6 +50,11 @@
 //! - The packed `tags` and `geometry` fields must each appear once (as every encoder writes them): if one appears
 //!   more than once, the last occurrence is used instead of the concatenation. Their unpacked encoding, which MVT
 //!   forbids, is ignored like an unknown field.
+//!
+//! # Writing tiles
+//!
+//! [`LayerWriter`] and [`TileWriter`] encode tiles, with deduplicated key and value tables and the winding MVT
+//! requires; the decoder reads them back exactly. Level uses them for tiles it makes itself, such as tiled GeoJSON.
 
 mod error;
 mod feature;
@@ -60,6 +65,7 @@ mod reader;
 mod testutil;
 mod tile;
 mod value;
+mod writer;
 
 pub use error::{Error, GeometryError};
 pub use feature::{Feature, Properties};
@@ -67,6 +73,7 @@ pub use geometry::{GeomType, Geometry, Parts, Polygon, Polygons};
 pub use layer::{DEFAULT_EXTENT, Features, Layer};
 pub use tile::{Layers, Tile};
 pub use value::Value;
+pub use writer::{FeatureWriter, LayerWriter, TileWriter};
 
 /// The result type of this crate.
 pub type Result<T, E = Error> = core::result::Result<T, E>;

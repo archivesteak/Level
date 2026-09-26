@@ -11,6 +11,7 @@
 //! | `camera_idle` | `map` |
 //! | `click`, `long_press` | `map`, `x`, `y` (logical px), and `lng`, `lat` unless above the horizon |
 //! | `marker_click` | `map`, `marker` (the id from `lvl_map_add_marker`) |
+//! | `source_error` | `map`, `source` (the source's id), `message` |
 
 use level::{ChangeReason, Event, MapTap};
 use serde_json::{Value, json};
@@ -28,6 +29,9 @@ pub(crate) fn event(event: &Event) -> String {
         Event::Click(tap) => tap_json("click", tap),
         Event::LongPress(tap) => tap_json("long_press", tap),
         Event::MarkerClick { map, marker } => json!({ "type": "marker_click", "map": map.0, "marker": marker.0 }),
+        Event::SourceError { map, source, message } => {
+            json!({ "type": "source_error", "map": map.0, "source": source, "message": message })
+        }
     };
     value.to_string()
 }
@@ -71,12 +75,26 @@ mod tests {
             Event::CameraIdle(MapId(3)),
             Event::Click(tap.clone()),
             Event::LongPress(MapTap { coordinate: None, ..tap }),
+            Event::SourceError { map: MapId(3), source: "places".into(), message: "bad GeoJSON".into() },
         ];
         let types: Vec<Value> = events.iter().map(|e| parsed(e)["type"].clone()).collect();
         assert_eq!(
             types,
-            ["gpu_ready", "failed", "first_frame", "camera_changed", "camera_idle", "click", "long_press"]
-                .map(Value::from)
+            [
+                "gpu_ready",
+                "failed",
+                "first_frame",
+                "camera_changed",
+                "camera_idle",
+                "click",
+                "long_press",
+                "source_error"
+            ]
+            .map(Value::from)
+        );
+        assert_eq!(
+            (parsed(&events[7])["source"].as_str(), parsed(&events[7])["message"].as_str()),
+            (Some("places"), Some("bad GeoJSON"))
         );
         assert_eq!(parsed(&events[0])["adapter"], "Mali \"G715\"\t", "escaped, not mangled");
         assert_eq!(parsed(&events[3])["reason"], "gesture");

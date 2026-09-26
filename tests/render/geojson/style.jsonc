@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "sources": {
+    "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 },
+    // Around the corner where z14 tiles 2608–2609 × 5859–5860 meet: every feature but the café crosses a tile
+    // border, and the kiosk sits exactly on one.
+    "places": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          { "type": "Feature", "id": 1, "properties": { "kind": "park", "name": "Riverside Park" },
+            "geometry": { "type": "Polygon", "coordinates": [
+              [[-122.67684, 45.518944], [-122.67154, 45.518944], [-122.67094, 45.519744], [-122.67094, 45.522944],
+               [-122.67684, 45.522944], [-122.67684, 45.518944]],
+              [[-122.67544, 45.520044], [-122.67544, 45.521044], [-122.67424, 45.521044], [-122.67424, 45.520044],
+               [-122.67544, 45.520044]]
+            ] } },
+          { "type": "Feature", "id": 2, "properties": { "kind": "building", "name": "Market Hall" },
+            "geometry": { "type": "Polygon", "coordinates": [
+              [[-122.67194, 45.523544], [-122.66974, 45.523544], [-122.66974, 45.524844], [-122.67194, 45.524844],
+               [-122.67194, 45.523544]]
+            ] } },
+          { "type": "Feature", "id": "tram-4", "properties": { "kind": "tram", "name": "Tram 4" },
+            "geometry": { "type": "LineString", "coordinates": [
+              [-122.67934, 45.525344], [-122.67454, 45.522344], [-122.67174, 45.521344], [-122.66734, 45.518344]
+            ] } },
+          { "type": "Feature", "id": "quay", "properties": { "kind": "quay", "name": "Quay" },
+            "geometry": { "type": "LineString", "coordinates": [[-122.67984, 45.518144], [-122.66684, 45.518144]] } },
+          { "type": "Feature", "id": 10, "properties": { "name": "Central Station" },
+            "geometry": { "type": "Point", "coordinates": [-122.67244, 45.522844] } },
+          { "type": "Feature", "id": 11, "properties": { "name": "Café Rosa" },
+            "geometry": { "type": "Point", "coordinates": [-122.67754, 45.524144] } },
+          { "type": "Feature", "id": 12, "properties": { "name": "Ferry" },
+            "geometry": { "type": "Point", "coordinates": [-122.66934, 45.519344] } },
+          { "type": "Feature", "id": 13, "properties": { "name": "Kiosk" },
+            "geometry": { "type": "Point", "coordinates": [-122.67333984375, 45.520444] } }
+        ]
+      }
+    }
+  },
+  "fonts": { "default": ["Noto Sans Medium"] },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#f2efe9" },
+    { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "#d6e2ee" },
+    { "id": "roads", "type": "line", "source": "fixtures", "source_layer": "transportation", "color": "#ffffff",
+      "width": 5, "join": "round", "cap": "round" },
+    { "id": "parks", "type": "fill", "source": "places", "filter": "kind == 'park'", "color": "#b8dca0",
+      "outline_color": "#5d8a46", "outline_width": 1.5 },
+    { "id": "buildings", "type": "fill", "source": "places", "filter": "kind == 'building'", "color": "#d9c7a8",
+      "outline_color": "#8a7250", "outline_width": 1 },
+    { "id": "quay", "type": "line", "source": "places", "filter": "kind == 'quay'", "color": "#4a6fa5", "width": 2,
+      "dasharray": [3, 2] },
+    { "id": "tram", "type": "line", "source": "places", "filter": "kind == 'tram'", "color": "#c0392b", "width": 4,
+      "join": "round", "cap": "round" },
+    { "id": "tram-label", "type": "symbol", "source": "places", "filter": "kind == 'tram'", "placement": "line",
+      "spacing": 100, "text": "name", "text_size": 12, "text_color": "#7a1f14", "halo_color": "#ffffff",
+      "halo_width": 1.5 },
+    { "id": "places", "type": "symbol", "source": "places", "filter": "geometry_type() == 'point'",
+      "icon": "'dot'", "text": "name", "text_size": 13, "text_anchor": "top", "text_offset": [0, 0.5],
+      "text_color": "#222222", "halo_color": "#ffffff", "halo_width": 1.5 }
+  ]
+}

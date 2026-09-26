@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use crate::cache::DiskCache;
 use crate::control::{Control, SharedControl};
 use crate::fetch::Fetcher;
+use crate::gpu_thread::geojson::GeoJson;
 use crate::gpu_thread::{self, Msg};
 use crate::loader::Loader;
 use crate::markers::{Marker, MarkerId, MarkerPlace};
@@ -159,6 +160,16 @@ pub enum Event {
         map: MapId,
         /// The topmost clickable icon marker under the tap.
         marker: MarkerId,
+    },
+    /// A source's data is bad: GeoJSON that can't be read (the source keeps what it showed before, or shows
+    /// nothing), features that were skipped, or [`Map::set_geojson`] for a source the style doesn't have.
+    SourceError {
+        /// The map.
+        map: MapId,
+        /// The source's id.
+        source: String,
+        /// What's wrong.
+        message: String,
     },
 }
 
@@ -434,6 +445,14 @@ impl Map {
     pub fn set_language(&self, language: Option<&str>) {
         let language = language.map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
         self.shared.send(Msg::SetLanguage { map: self.id, language });
+    }
+
+    /// Replaces the data of the style's GeoJSON source `source` (until the next [`set_style`](Self::set_style)).
+    /// Returns at once: the data is fetched (for a URL) and indexed on a worker, and the map keeps showing the old
+    /// data until the new data's tiles are ready. Bad data, or a source the style doesn't have, is reported as
+    /// [`Event::SourceError`].
+    pub fn set_geojson(&self, source: &str, data: impl Into<GeoJson>) {
+        self.shared.send(Msg::SetGeoJson { map: self.id, source: source.to_owned(), data: data.into() });
     }
 
     /// Runs `f` on the camera controller, then has the map drawn.

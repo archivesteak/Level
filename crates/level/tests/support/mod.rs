@@ -14,7 +14,8 @@ pub fn repo() -> PathBuf {
 }
 
 /// Serves `fixture://z/x/y` from `fixtures/openmaptiles`, gzipped as a server would send it: tiles that aren't there are
-/// 404s, and tiles listed in `failing` (as `z/x/y`) fail as if the network were down.
+/// 404s, and tiles listed in `failing` (as `z/x/y`) fail as if the network were down. `fixture://geojson/<file>` serves
+/// `fixtures/geojson/<file>` as it is.
 #[derive(Default)]
 pub struct Fixtures {
     pub failing: Vec<String>,
@@ -27,6 +28,10 @@ impl Fetcher for Fixtures {
         std::thread::spawn(move || {
             let result = match request.url.strip_prefix("fixture://") {
                 Some(path) if failing.iter().any(|f| f == path) => FetchResult::Failed(format!("{path}: offline")),
+                Some(path) if path.starts_with("geojson/") => match std::fs::read(repo().join("fixtures").join(path)) {
+                    Ok(bytes) => FetchResult::Ok(bytes),
+                    Err(_) => FetchResult::NoContent,
+                },
                 Some(path) => match std::fs::read(repo().join(format!("fixtures/openmaptiles/{path}.pbf.gz"))) {
                     Ok(bytes) => FetchResult::Ok(bytes),
                     Err(_) => FetchResult::NoContent,

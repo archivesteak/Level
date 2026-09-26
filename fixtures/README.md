@@ -5,3 +5,6 @@ served by OpenFreeMap (gzip bytes). `scripts/fetch_fixtures.py` downloads them; 
 came from.
 
 Map data © OpenStreetMap contributors (ODbL). Schema © OpenMapTiles (CC-BY 4.0). Tiles by OpenFreeMap.
+
+`geojson/` holds made-up GeoJSON for the render tests, served as `fixture://geojson/<file>`. `clusters.geojson`: named
+points, a group of 40 and a group of 12 points around Portland, and a MultiPoint of 1050 on a grid.

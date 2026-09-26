@@ -21,6 +21,7 @@ pub mod worker;
 
 pub use engine::{Engine, EngineConfig, Event, FrameClock, Map, MapId, MapTap, Snapshot, VsyncRequester, VsyncSink};
 pub use fetch::{FetchCompletion, FetchRequest, FetchResult, Fetcher, RequestId};
+pub use gpu_thread::geojson::GeoJson;
 pub use level_geo::{
     Camera, CameraConstraints, ChangeReason, CubicBezier, DVec2, EaseOptions, Easing, EdgeInsets, FlyOptions,
     GestureConfig, GestureFlags, GesturePhase, LngLat, LngLatBounds, PlatformGesture, Pointer, Spring, TouchEvent,
