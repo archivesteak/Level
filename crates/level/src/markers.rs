@@ -130,8 +130,8 @@ pub struct MarkerPlace {
     pub x: f32,
     /// See [`x`](Self::x).
     pub y: f32,
-    /// Degrees clockwise on screen, around the marker's position (which is at `x + anchor.x × width`,
-    /// `y + anchor.y × height`, plus the offset).
+    /// Degrees clockwise on screen, around the marker's position (which is at `x + anchor.x × width − offset.x`,
+    /// `y + anchor.y × height − offset.y`).
     pub rotation: f32,
     /// 0–1: the marker's opacity, times its fade when collisions hide it. 0 when it's hidden or behind the camera.
     pub opacity: f32,

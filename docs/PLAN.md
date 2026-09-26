@@ -612,6 +612,11 @@ a lock.
   camera the engine draws frame T with.
 - On the devices, we measure any remaining offset between the map's layer (SurfaceView, `CAMetalLayer`) and the UI
   layer, and correct it by presentation time if it shows.
+  - Android emulator (2026-09-26), a view marker next to an icon marker at the same point: exact at rest. In a
+    normal fling it's about 3 dp behind (under a frame of motion). In an extreme fling it's about one frame behind.
+    This is the SurfaceView buffer reaching the screen apart from the app window. The fix to try on the Pixel is
+    syncing the two with `SurfaceSyncGroup` / `SurfaceView.applyTransactionToFrame` (API 34+). Icon markers are
+    drawn in the map's frame, so they're always exact.
 
 **Runtime API.**
 

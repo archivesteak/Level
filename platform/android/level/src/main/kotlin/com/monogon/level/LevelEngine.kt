@@ -12,6 +12,7 @@ import android.util.Log
 import com.monogon.level.internal.Native
 import com.monogon.level.internal.TileFetcher
 import java.io.File
+import java.util.IdentityHashMap
 import org.json.JSONObject
 
 /**
@@ -134,9 +135,53 @@ class LevelEngine private constructor(context: Context) {
     /** Removes the icon [name]. Returns whether there was one. */
     fun removeIcon(name: String): Boolean = Native.engineRemoveIcon(handle, name)
 
+    /** An icon registered for markers from a bitmap or vector icon, and how many markers use it. */
+    private class SharedIcon(val name: String) {
+        var users = 0
+    }
+
+    /** Marker icons, by the [MarkerIcon] they were made from. Main thread only. */
+    private val sharedIcons = IdentityHashMap<Any, SharedIcon>()
+    private var nextIcon = 0L
+
+    /** A fresh name for an icon the SDK registers. */
+    internal fun newIconName(): String = "level.marker.${nextIcon++}"
+
+    /** The icon for [source], [register]ing it under a fresh name if no marker uses it yet. */
+    internal fun acquireIcon(source: Any, register: (String) -> Unit): String {
+        val icon = sharedIcons.getOrPut(source) { SharedIcon(newIconName()).also { register(it.name) } }
+        icon.users++
+        return icon.name
+    }
+
+    /** One marker fewer uses [source]'s icon: the last one removes it. */
+    internal fun releaseIcon(source: Any) {
+        val icon = sharedIcons[source] ?: return
+        if (--icon.users == 0) {
+            sharedIcons.remove(source)
+            removeIcon(icon.name)
+        }
+    }
+
+    /** Each live map's event listener, by map id. Main thread only. */
+    private val mapListeners = HashMap<Long, (JSONObject) -> Unit>()
+
+    /** Sends the events of map [mapId] to [listener] (on the main thread) until [unlisten]. */
+    internal fun listen(mapId: Long, listener: (JSONObject) -> Unit) {
+        mapListeners[mapId] = listener
+    }
+
+    internal fun unlisten(mapId: Long) {
+        mapListeners.remove(mapId)
+    }
+
     private fun dispatchEvents() {
         for (text in Native.pollEvents(handle)) {
             val event = JSONObject(text)
+            if (event.has("map")) {
+                mapListeners[event.getLong("map")]?.invoke(event)
+                continue
+            }
             when (event.getString("type")) {
                 "gpu_ready" -> {
                     val name = event.getString("backend")

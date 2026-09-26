@@ -120,4 +120,96 @@ internal object Native {
 
     /** Zooms by [delta] levels around ([x], [y]) in dp: a mouse wheel ([animated]) or a trackpad. */
     @JvmStatic external fun mapScrollZoom(map: Long, delta: Double, x: Double, y: Double, animated: Boolean)
+
+    /** The id events carry for this map. */
+    @JvmStatic external fun mapId(map: Long): Long
+
+    /** Eases to the camera over [durationMs] (0: the platform's default), keeping the padding. */
+    @JvmStatic external fun mapEaseTo(
+        map: Long, lng: Double, lat: Double, zoom: Double, bearing: Double, pitch: Double, durationMs: Int,
+    )
+
+    /** Flies to the camera over [durationMs] (0: by the distance), keeping the padding. */
+    @JvmStatic external fun mapFlyTo(
+        map: Long, lng: Double, lat: Double, zoom: Double, bearing: Double, pitch: Double, durationMs: Int,
+    )
+
+    /** Fits the bounds inside the padding plus [top]…[left] dp. [transition]: 0 jump, 1 ease, 2 fly. */
+    @JvmStatic external fun mapFitBounds(
+        map: Long,
+        west: Double,
+        south: Double,
+        east: Double,
+        north: Double,
+        top: Double,
+        right: Double,
+        bottom: Double,
+        left: Double,
+        transition: Int,
+        durationMs: Int,
+    )
+
+    /** Fits the points ([lngLat]: longitude, latitude in turn); false if none is finite. See [mapFitBounds]. */
+    @JvmStatic external fun mapFitPoints(
+        map: Long,
+        lngLat: DoubleArray,
+        top: Double,
+        right: Double,
+        bottom: Double,
+        left: Double,
+        transition: Int,
+        durationMs: Int,
+    ): Boolean
+
+    /** The space the app's UI covers, in dp. */
+    @JvmStatic external fun mapSetPadding(map: Long, top: Double, right: Double, bottom: Double, left: Double)
+    @JvmStatic external fun mapCancelTransitions(map: Long)
+    @JvmStatic external fun mapSetConstraints(
+        map: Long,
+        minZoom: Double,
+        maxZoom: Double,
+        minPitch: Double,
+        maxPitch: Double,
+        hasBounds: Boolean,
+        west: Double,
+        south: Double,
+        east: Double,
+        north: Double,
+    )
+
+    /** [flags]: pan 1, zoom 2, rotate 4, pitch 8, double-tap zoom 16, two-finger-tap zoom 32, one-finger zoom 64. */
+    @JvmStatic external fun mapSetGestures(map: Long, flags: Int)
+
+    /** Writes the point's screen position in dp into [out] (size ≥ 2); false behind the camera. */
+    @JvmStatic external fun mapProject(map: Long, lng: Double, lat: Double, out: DoubleArray): Boolean
+
+    /** Writes the map point at ([x], [y]) dp into [out] as lng, lat; false above the horizon. */
+    @JvmStatic external fun mapUnproject(map: Long, x: Double, y: Double, out: DoubleArray): Boolean
+
+    /** Writes west, south, east, north of what's in view into [out] (size ≥ 4). */
+    @JvmStatic external fun mapVisibleBounds(map: Long, out: DoubleArray)
+
+    /**
+     * Adds a marker; returns its id, or 0 for an icon marker without an icon. [kind]: 0 icon ([icon] names it), 1 view.
+     * [floats]: icon scale, tint r g b a, view width and height (dp), anchor x y, offset x y (dp), rotation, opacity,
+     * collision priority. [ints]: z-index, flags (1 rotate with map, 2 visible, 4 blocks labels, 8 collides,
+     * 16 clickable).
+     */
+    @JvmStatic external fun mapAddMarker(
+        map: Long, kind: Int, lng: Double, lat: Double, icon: String?, floats: FloatArray, ints: IntArray,
+    ): Long
+
+    /** Replaces marker [id] (see [mapAddMarker]); false if there's no such marker. */
+    @JvmStatic external fun mapUpdateMarker(
+        map: Long, id: Long, kind: Int, lng: Double, lat: Double, icon: String?, floats: FloatArray, ints: IntArray,
+    ): Boolean
+
+    @JvmStatic external fun mapRemoveMarker(map: Long, id: Long): Boolean
+
+    /**
+     * Where the view markers are in the frame at [frameTimeNanos] (Choreographer's frame time), bottom first: ids into
+     * [ids], and x, y (dp), rotation (degrees), opacity into [values], as far as they have room. Returns how many
+     * there are.
+     */
+    @JvmStatic external fun mapMarkerLayout(map: Long, frameTimeNanos: Long, ids: LongArray, values: FloatArray): Int
 }

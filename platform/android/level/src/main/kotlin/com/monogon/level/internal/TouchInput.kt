@@ -23,30 +23,56 @@ private const val WHEEL_NOTCH_ZOOM = 0.5
  * Hands the map's pointer input to the engine's gesture recogniser, as the `MotionEvent` stream it was built from:
  * every pointer that's down, with ids, batched history and uptime timestamps. The engine does all gesture work, so
  * pans, pinches, rotation, double taps and flings behave exactly as on every other platform.
+ *
+ * It sits on the box holding the map and its marker views, which see touches first. A gesture a view takes is the
+ * view's: a lift it consumed (a click) or a move it consumed (its own drag) cancels the gesture for the map, so a tap on
+ * a marker isn't also a tap on the map. Presses always reach the map, so a drag that starts on a marker and that the
+ * marker doesn't take pans the map. [onInput] hears of every event.
  */
-internal fun Modifier.levelInput(map: () -> Long, density: () -> Float): Modifier = pointerInput(Unit) {
-    val down = LinkedHashMap<Long, Offset>()
-    try {
-        awaitPointerEventScope {
-            while (true) {
-                val event = awaitPointerEvent()
-                val handle = map()
-                if (handle == 0L) continue
-                val scale = density()
-                if (event.type == PointerEventType.Scroll) {
-                    scroll(handle, event, scale)
-                    continue
+internal fun Modifier.levelInput(map: () -> Long, density: () -> Float, onInput: () -> Unit): Modifier =
+    pointerInput(Unit) {
+        val down = LinkedHashMap<Long, Offset>()
+        try {
+            awaitPointerEventScope {
+                // A view took the gesture: the map ignores it until every finger is up.
+                var taken = false
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val handle = map()
+                    if (handle == 0L) continue
+                    val scale = density()
+                    if (event.type == PointerEventType.Scroll) {
+                        onInput()
+                        scroll(handle, event, scale)
+                        continue
+                    }
+                    // A mouse hovering moves nothing.
+                    if (event.changes.none { it.pressed || it.previousPressed }) continue
+                    onInput()
+                    if (!taken && down.isNotEmpty() && takenByView(event, down)) {
+                        taken = true
+                        send(handle, CANCEL, System.nanoTime(), down.keys.first(), down, scale, null, null)
+                        down.clear()
+                    }
+                    if (taken) {
+                        if (event.changes.none { it.pressed }) taken = false
+                        continue
+                    }
+                    touches(handle, event, down, scale)
                 }
-                touches(handle, event, down, scale)
+            }
+        } finally {
+            // The gesture was taken away (the map left the screen, or a parent took over).
+            val handle = map()
+            if (down.isNotEmpty() && handle != 0L) {
+                send(handle, CANCEL, System.nanoTime(), down.keys.first(), down, density(), null, null)
             }
         }
-    } finally {
-        // The gesture was taken away (the map left the screen, or a parent took over).
-        val handle = map()
-        if (down.isNotEmpty() && handle != 0L) {
-            send(handle, CANCEL, System.nanoTime(), down.keys.first(), down, density(), null, null)
-        }
     }
+
+/** A view on the map consumed a move or a lift of a pointer the map follows: the gesture is the view's. */
+private fun takenByView(event: PointerEvent, down: Map<Long, Offset>): Boolean = event.changes.any { change ->
+    down.containsKey(change.id.value) && change.isConsumed && (!change.pressed || change.position != change.previousPosition)
 }
 
 private fun scroll(handle: Long, event: PointerEvent, density: Float) {

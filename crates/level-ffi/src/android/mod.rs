@@ -3,6 +3,7 @@
 //! Engines and maps cross into Kotlin as opaque `long` handles (boxed Rust objects). Every entry point catches panics
 //! (`with_env(..).resolve::<ThrowRuntimeExAndDefault>()` turns them into a Java `RuntimeException`).
 
+mod control;
 mod host;
 mod vsync;
 

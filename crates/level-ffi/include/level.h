@@ -9,6 +9,21 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+// Gestures, as bits of `lvl_map_set_gestures`.
+#define LVL_GESTURE_PAN 1
+
+#define LVL_GESTURE_ZOOM (1 << 1)
+
+#define LVL_GESTURE_ROTATE (1 << 2)
+
+#define LVL_GESTURE_PITCH (1 << 3)
+
+#define LVL_GESTURE_DOUBLE_TAP_ZOOM (1 << 4)
+
+#define LVL_GESTURE_TWO_FINGER_TAP_ZOOM (1 << 5)
+
+#define LVL_GESTURE_QUICK_ZOOM (1 << 6)
+
 // Which graphics API to use.
 typedef enum LvlBackend {
   // The platform's best: Metal on Apple platforms, Vulkan (else OpenGL ES) on Android.
@@ -69,6 +84,24 @@ typedef enum LvlGesturePhase {
   // Cancelled or failed; no momentum.
   LVL_GESTURE_PHASE_CANCELLED = 3,
 } LvlGesturePhase;
+
+// How a camera move gets there.
+typedef enum LvlTransition {
+  // At once.
+  LVL_TRANSITION_JUMP = 0,
+  // Eased, with the platform's curve.
+  LVL_TRANSITION_EASE = 1,
+  // Zooming out and back in on the way for long distances (van Wijk–Nuij).
+  LVL_TRANSITION_FLY = 2,
+} LvlTransition;
+
+// What a marker shows.
+typedef enum LvlMarkerKind {
+  // An icon the engine draws (`icon`, `icon_scale`, `icon_color`).
+  LVL_MARKER_KIND_ICON = 0,
+  // A view the app draws (`view_width` × `view_height` points); the engine places it.
+  LVL_MARKER_KIND_VIEW = 1,
+} LvlMarkerKind;
 
 // A map engine. One per process; see `lvl_engine_new`.
 typedef struct LvlEngine LvlEngine;
@@ -187,6 +220,84 @@ typedef struct LvlImage {
   // Everything in view had loaded (false: the timeout came first).
   bool complete;
 } LvlImage;
+
+// Space the app's UI covers on each side of a map, in points: fits keep clear of it, and the camera's centre is the
+// centre of the rest.
+typedef struct LvlInsets {
+  double top;
+  double right;
+  double bottom;
+  double left;
+} LvlInsets;
+
+// Limits for the camera.
+typedef struct LvlConstraints {
+  double min_zoom;
+  double max_zoom;
+  // Degrees.
+  double min_pitch;
+  double max_pitch;
+  // When set, the camera's centre stays inside `west`, `south`, `east`, `north` (degrees).
+  bool has_bounds;
+  double west;
+  double south;
+  double east;
+  double north;
+} LvlConstraints;
+
+// A marker. Start from `lvl_marker_icon` or `lvl_marker_view`, which fill in the defaults.
+typedef struct LvlMarker {
+  // Where it is, degrees.
+  double lng;
+  double lat;
+  enum LvlMarkerKind kind;
+  // Icon markers: the icon's name (UTF-8), as registered with `lvl_engine_add_icon` and friends. Until an icon of
+  // that name is registered the marker isn't drawn.
+  const char *icon;
+  // Icon markers: multiplies the icon's own size.
+  float icon_scale;
+  // Icon markers: tints an SDF icon (sRGB 0–1, straight alpha); colour icons show as they are.
+  float icon_color[4];
+  // View markers: the view's size, points.
+  float view_width;
+  float view_height;
+  // Which point of the content sits on the position, as fractions of its size from the top-left (0.5, 1 is the
+  // bottom centre, a pin's tip).
+  float anchor_x;
+  float anchor_y;
+  // Points added on screen after anchoring, y down.
+  float offset_x;
+  float offset_y;
+  // Degrees clockwise, around the position: from the top of the screen, or from north with `rotate_with_map`.
+  float rotation;
+  bool rotate_with_map;
+  // Drawing order among markers: higher on top; equal ones in the order added.
+  int32_t z_index;
+  // 0–1.
+  float opacity;
+  bool visible;
+  // Labels keep clear of it.
+  bool blocks_labels;
+  // Hides where it would overlap a colliding marker of higher `collision_priority` (then higher `z_index`, then
+  // older). A colliding marker always blocks labels.
+  bool collides;
+  float collision_priority;
+  // Taps on it are `marker_click` events (icon markers; views take their own touches).
+  bool clickable;
+} LvlMarker;
+
+// Where a view marker is for a frame (see `lvl_map_marker_layout`).
+typedef struct LvlMarkerPlace {
+  // The marker, from `lvl_map_add_marker`.
+  uint64_t id;
+  // The view's top-left corner, points from the map's top-left, before rotation.
+  float x;
+  float y;
+  // Degrees clockwise on screen, around the marker's position.
+  float rotation;
+  // 0–1: the marker's opacity, times its fade when collisions hide it; 0 when hidden or behind the camera.
+  float opacity;
+} LvlMarkerPlace;
 
 #ifdef __cplusplus
 extern "C" {
@@ -491,6 +602,168 @@ bool lvl_map_snapshot(const struct LvlMap *map,
 // # Safety
 // `image` must be null or an image filled by `lvl_map_snapshot`, freed once.
 void lvl_image_free(struct LvlImage *image);
+
+// Eases to `camera` over `duration_ms` (0: the platform's default), with the platform's curve. Stops other animations
+// and momentum; a touch stops it.
+//
+// # Safety
+// `map` must be a live map; `camera` null (ignored) or valid.
+void lvl_map_ease_to(const struct LvlMap *map,
+                     const struct LvlCamera *camera,
+                     uint32_t duration_ms);
+
+// Flies to `camera`, zooming out and back in on the way for long distances, over `duration_ms` (0: by distance).
+// Stops other animations and momentum; a touch stops it.
+//
+// # Safety
+// `map` must be a live map; `camera` null (ignored) or valid.
+void lvl_map_fly_to(const struct LvlMap *map,
+                    const struct LvlCamera *camera,
+                    uint32_t duration_ms);
+
+// Moves so that the bounds `west`, `south`, `east`, `north` (degrees; `west` > `east` crosses the antimeridian) fit
+// the view inside the camera's padding plus `padding` (null: none), keeping the bearing, without pitch.
+//
+// # Safety
+// `map` must be a live map; `padding` null or valid.
+void lvl_map_fit_bounds(const struct LvlMap *map,
+                        double west,
+                        double south,
+                        double east,
+                        double north,
+                        const struct LvlInsets *padding,
+                        enum LvlTransition kind,
+                        uint32_t duration_ms);
+
+// Like `lvl_map_fit_bounds` around `count` points, `lng_lat` holding longitude and latitude in turn. Returns false,
+// and does nothing, if none is finite.
+//
+// # Safety
+// `map` must be a live map; `lng_lat` valid for `2 × count` doubles (or null with `count` 0); `padding` null or
+// valid.
+bool lvl_map_fit_points(const struct LvlMap *map,
+                        const double *lng_lat,
+                        size_t count,
+                        const struct LvlInsets *padding,
+                        enum LvlTransition kind,
+                        uint32_t duration_ms);
+
+// Sets the space the app's UI covers (null: none). The camera stays, so the map shifts by the change. Stops
+// animations and momentum.
+//
+// # Safety
+// `map` must be a live map; `padding` null or valid.
+void lvl_map_set_padding(const struct LvlMap *map,
+                         const struct LvlInsets *padding);
+
+// Stops any animation, momentum or spring where it is.
+//
+// # Safety
+// `map` must be a live map.
+void lvl_map_cancel_transitions(const struct LvlMap *map);
+
+// Limits the camera (out-of-range and reversed limits are fixed); it moves inside them at once.
+//
+// # Safety
+// `map` must be a live map; `constraints` null (ignored) or valid.
+void lvl_map_set_constraints(const struct LvlMap *map, const struct LvlConstraints *constraints);
+
+// Writes the camera's limits to `out`. Returns false (and leaves `out` alone) if `out` is null.
+//
+// # Safety
+// `map` must be a live map; `out` null or writable.
+bool lvl_map_constraints(const struct LvlMap *map, struct LvlConstraints *out);
+
+// Turns gestures on and off: `flags` is the `LVL_GESTURE_*` bits of those on (the default is every one but pitch).
+// Taps and long presses are always reported.
+//
+// # Safety
+// `map` must be a live map.
+void lvl_map_set_gestures(const struct LvlMap *map,
+                          uint32_t flags);
+
+// The `LVL_GESTURE_*` bits of the gestures that are on.
+//
+// # Safety
+// `map` must be a live map.
+uint32_t lvl_map_gestures(const struct LvlMap *map);
+
+// Where `lng`, `lat` is on screen now, in points from the map's top-left, into `x`, `y`. Returns false (and leaves them
+// alone) when the point is behind the camera or an output is null.
+//
+// # Safety
+// `map` must be a live map; `x` and `y` null or writable.
+bool lvl_map_project(const struct LvlMap *map,
+                     double lng,
+                     double lat,
+                     double *x,
+                     double *y);
+
+// The point on the map at `x`, `y` (points from the map's top-left), into `lng`, `lat`. Returns false (and leaves them
+// alone) above the horizon or when an output is null.
+//
+// # Safety
+// `map` must be a live map; `lng` and `lat` null or writable.
+bool lvl_map_unproject(const struct LvlMap *map,
+                       double x,
+                       double y,
+                       double *lng,
+                       double *lat);
+
+// Writes the smallest bounds holding everything in view to `out`: west, south, east, north (degrees). Returns false
+// if `out` is null.
+//
+// # Safety
+// `map` must be a live map; `out` null or writable for 4 doubles.
+bool lvl_map_visible_bounds(const struct LvlMap *map,
+                            double *out);
+
+// An icon marker at `lng`, `lat` showing `icon` (the pointer is kept, not copied: it must stay valid while the struct
+// is used), centred, at its own size, visible, clickable, blocking labels, without collisions.
+struct LvlMarker lvl_marker_icon(double lng,
+                                 double lat,
+                                 const char *icon);
+
+// A view marker at `lng`, `lat` for a view of `width` × `height` points, with the same defaults as `lvl_marker_icon`.
+struct LvlMarker lvl_marker_view(double lng,
+                                 double lat,
+                                 float width,
+                                 float height);
+
+// Adds a marker and returns its id (never 0), or 0 if `marker` is null or an icon marker has no icon name.
+//
+// # Safety
+// `map` must be a live map; `marker` null or valid, its `icon` null or a valid NUL-terminated string.
+uint64_t lvl_map_add_marker(const struct LvlMap *map,
+                            const struct LvlMarker *marker);
+
+// Replaces marker `id` (to move, restyle, show or hide it). Returns false if there's no such marker, `marker` is null
+// or an icon marker has no icon name.
+//
+// # Safety
+// `map` must be a live map; `marker` null or valid, its `icon` null or a valid NUL-terminated string.
+bool lvl_map_update_marker(const struct LvlMap *map,
+                           uint64_t id,
+                           const struct LvlMarker *marker);
+
+// Removes marker `id`. Returns false if there was no such marker.
+//
+// # Safety
+// `map` must be a live map.
+bool lvl_map_remove_marker(const struct LvlMap *map, uint64_t id);
+
+// Where the view markers are in the frame shown at `frame_time_ns` (the display link's timestamp for the frame,
+// `CADisplayLink.targetTimestamp` or Choreographer's frame time, on `lvl_clock_now_ns`'s clock): the same camera the
+// map draws that frame with. Call it as you lay out each frame and move your views there. Writes up to `capacity`
+// places to `out`, bottom first, and returns how many view markers there are (call again with more room if that's
+// more than `capacity`).
+//
+// # Safety
+// `map` must be a live map; `out` null (with `capacity` 0) or writable for `capacity` places.
+size_t lvl_map_marker_layout(const struct LvlMap *map,
+                             uint64_t frame_time_ns,
+                             struct LvlMarkerPlace *out,
+                             size_t capacity);
 
 #ifdef __cplusplus
 }  // extern "C"

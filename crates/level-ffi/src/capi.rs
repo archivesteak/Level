@@ -18,6 +18,12 @@ use level::{
 };
 use parking_lot::Mutex;
 
+mod camera;
+mod markers;
+
+pub use camera::*;
+pub use markers::*;
+
 /// A map engine. One per process; see `lvl_engine_new`.
 pub struct LvlEngine {
     engine: Engine,
@@ -1150,6 +1156,133 @@ mod tests {
 
     unsafe extern "C" fn release(_ctx: *mut c_void) {
         RELEASED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    /// Every camera and marker call (`capi/camera.rs`, `capi/markers.rs`), with what it does, without a GPU surface.
+    #[test]
+    fn camera_and_markers() {
+        let host =
+            LvlHost { ctx: null_mut(), fetch: None, cancel: None, wake: None, request_vsync: None, release: None };
+        let config = LvlEngineConfig { cache_dir: null_mut(), cache_max_bytes: 0, backend: LvlBackend::Auto, host };
+        // SAFETY: valid config; every handle below is live when used and freed once; outputs are writable.
+        unsafe {
+            let engine = lvl_engine_new(&config);
+            let start = LvlCamera { lng: -122.68, lat: 45.52, zoom: 14.0, ..LvlCamera::default() };
+            let map = lvl_map_new(engine, &start);
+            // 200 × 150 points.
+            lvl_map_surface_resize(map, 400, 300, 2.0);
+            let mut camera = LvlCamera::default();
+            let (mut x, mut y, mut lng, mut lat) = (0.0, 0.0, 0.0, 0.0);
+            assert!(lvl_map_project(map, start.lng, start.lat, &mut x, &mut y));
+            assert!(near(x, 100.0) && near(y, 75.0), "{x}, {y}");
+            assert!(lvl_map_unproject(map, 100.0, 75.0, &mut lng, &mut lat));
+            assert!(near(lng, start.lng) && near(lat, start.lat));
+            assert!(!lvl_map_project(map, 0.0, 0.0, null_mut(), &mut y));
+            assert!(!lvl_map_unproject(map, 0.0, 0.0, &mut lng, null_mut()));
+            let mut bounds = [0.0; 4];
+            assert!(lvl_map_visible_bounds(map, bounds.as_mut_ptr()));
+            assert!(bounds[0] < start.lng && start.lng < bounds[2] && bounds[1] < start.lat && start.lat < bounds[3]);
+            assert!(!lvl_map_visible_bounds(map, null_mut()));
+
+            // Animations start from where the camera is (nothing moves before a frame); cancelled, it stays.
+            let there = LvlCamera { zoom: 15.0, ..start };
+            lvl_map_ease_to(map, &there, 300);
+            lvl_map_fly_to(map, &there, 0);
+            lvl_map_ease_to(map, std::ptr::null(), 0);
+            lvl_map_fly_to(map, std::ptr::null(), 0);
+            lvl_map_cancel_transitions(map);
+            assert!(lvl_map_camera(map, &mut camera));
+            assert_eq!(camera, start);
+
+            // Fits apply at once with a jump, clear of the padding.
+            let points = [-122.70, 45.50, -122.66, 45.54];
+            let padding = LvlInsets { top: 10.0, right: 10.0, bottom: 40.0, left: 10.0 };
+            assert!(lvl_map_fit_points(map, points.as_ptr(), 2, &padding, LvlTransition::Jump, 0));
+            for p in points.chunks_exact(2) {
+                assert!(lvl_map_project(map, p[0], p[1], &mut x, &mut y));
+                assert!((10.0 - 1e-6..=190.0 + 1e-6).contains(&x) && (10.0 - 1e-6..=110.0 + 1e-6).contains(&y));
+            }
+            assert!(!lvl_map_fit_points(map, std::ptr::null(), 0, std::ptr::null(), LvlTransition::Ease, 0));
+            lvl_map_fit_bounds(map, -122.70, 45.50, -122.66, 45.54, std::ptr::null(), LvlTransition::Jump, 0);
+            assert!(lvl_map_camera(map, &mut camera));
+            assert!((camera.lng + 122.68).abs() < 1e-9, "{camera:?}");
+            lvl_map_set_padding(map, &padding);
+            assert!(lvl_map_camera(map, &mut camera));
+            assert_eq!((camera.padding_top, camera.padding_bottom), (10.0, 40.0));
+            lvl_map_set_padding(map, std::ptr::null());
+            assert!(lvl_map_camera(map, &mut camera));
+            assert_eq!(camera.padding_bottom, 0.0);
+
+            // Constraints: read back as set, and the camera moves inside them at once.
+            let mut limits = LvlConstraints {
+                min_zoom: 0.0,
+                max_zoom: 0.0,
+                min_pitch: 0.0,
+                max_pitch: 0.0,
+                has_bounds: true,
+                west: 0.0,
+                south: 0.0,
+                east: 0.0,
+                north: 0.0,
+            };
+            assert!(lvl_map_constraints(map, &mut limits));
+            assert!(!limits.has_bounds && limits.max_zoom > 20.0);
+            assert!(!lvl_map_constraints(map, null_mut()));
+            assert!(lvl_map_camera(map, &mut camera));
+            assert!(camera.zoom > 10.0, "{camera:?}");
+            let set = LvlConstraints { min_zoom: 5.0, max_zoom: 10.0, ..limits };
+            lvl_map_set_constraints(map, &set);
+            lvl_map_set_constraints(map, std::ptr::null());
+            assert!(lvl_map_constraints(map, &mut limits));
+            assert_eq!(limits, set);
+            assert!(lvl_map_camera(map, &mut camera));
+            assert_eq!(camera.zoom, 10.0);
+
+            // Gestures: every one but pitch at first.
+            let all = LVL_GESTURE_PAN
+                | LVL_GESTURE_ZOOM
+                | LVL_GESTURE_ROTATE
+                | LVL_GESTURE_DOUBLE_TAP_ZOOM
+                | LVL_GESTURE_TWO_FINGER_TAP_ZOOM
+                | LVL_GESTURE_QUICK_ZOOM;
+            assert_eq!(lvl_map_gestures(map), all);
+            lvl_map_set_gestures(map, LVL_GESTURE_PAN | LVL_GESTURE_PITCH);
+            assert_eq!(lvl_map_gestures(map), LVL_GESTURE_PAN | LVL_GESTURE_PITCH);
+
+            // Markers.
+            assert!(lvl_map_camera(map, &mut camera));
+            let pin = lvl_marker_icon(camera.lng, camera.lat, c"pin".as_ptr());
+            assert_eq!((pin.kind, pin.anchor_x, pin.opacity, pin.visible), (LvlMarkerKind::Icon, 0.5, 1.0, true));
+            assert!(pin.blocks_labels && pin.clickable && !pin.collides);
+            let pin_id = lvl_map_add_marker(map, &pin);
+            assert_ne!(pin_id, 0);
+            assert_eq!(lvl_map_add_marker(map, &lvl_marker_icon(0.0, 0.0, std::ptr::null())), 0, "no icon");
+            assert_eq!(lvl_map_add_marker(map, std::ptr::null()), 0);
+            let mut view = LvlMarker { anchor_y: 1.0, ..lvl_marker_view(camera.lng, camera.lat, 40.0, 60.0) };
+            let view_id = lvl_map_add_marker(map, &view);
+            assert!(lvl_map_project(map, camera.lng, camera.lat, &mut x, &mut y));
+            let mut places = [LvlMarkerPlace::default(); 2];
+            assert_eq!(lvl_map_marker_layout(map, lvl_clock_now_ns(), places.as_mut_ptr(), places.len()), 1);
+            let place = places[0];
+            assert_eq!((place.id, place.rotation, place.opacity), (view_id, 0.0, 1.0));
+            assert!(near(f64::from(place.x), x - 20.0) && near(f64::from(place.y), y - 60.0), "{place:?}");
+            assert_eq!(lvl_map_marker_layout(map, lvl_clock_now_ns(), null_mut(), 0), 1);
+            view.visible = false;
+            assert!(lvl_map_update_marker(map, view_id, &view));
+            assert!(!lvl_map_update_marker(map, 999, &view));
+            assert!(!lvl_map_update_marker(map, view_id, std::ptr::null()));
+            assert_eq!(lvl_map_marker_layout(map, lvl_clock_now_ns(), places.as_mut_ptr(), 1), 1);
+            assert_eq!(places[0].opacity, 0.0, "hidden");
+            assert!(lvl_map_remove_marker(map, pin_id));
+            assert!(!lvl_map_remove_marker(map, pin_id));
+
+            lvl_map_free(map);
+            lvl_engine_free(engine);
+        }
     }
 
     /// Calls every function once (the plan's per-platform smoke test), without a GPU surface.
