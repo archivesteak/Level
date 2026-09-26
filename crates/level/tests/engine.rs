@@ -12,8 +12,8 @@ mod support;
 
 use level::{
     Camera, ChangeReason, DVec2, EaseOptions, EdgeInsets, Engine, Event, FetchCompletion, FetchRequest, Fetcher,
-    GesturePhase, Image, LngLat, Map, MapStyle, MapTap, PlatformGesture, Pointer, RequestId, TouchEvent, TouchKind,
-    Transition,
+    GesturePhase, IconImage, Image, LngLat, Map, MapStyle, MapTap, Marker, MarkerContent, PlatformGesture, Pointer,
+    RequestId, TouchEvent, TouchKind, Transition,
 };
 use parking_lot::Mutex;
 use support::{Fixtures, builtin_style, engine, save_png};
@@ -232,6 +232,7 @@ fn map_events(engine: &Engine, map: &Map) -> Vec<Event> {
             Event::CameraChanged { map, .. } => *map == id,
             Event::CameraIdle(map) => *map == id,
             Event::Click(tap) | Event::LongPress(tap) => tap.map == id,
+            Event::MarkerClick { map, .. } => *map == id,
             _ => false,
         })
         .collect()
@@ -314,6 +315,72 @@ fn a_tap_is_a_click_where_it_was() {
     let expected = MapTap { map: map.id(), position: at, coordinate: map.unproject(at) };
     assert_eq!(events, [Event::Click(expected)]);
     assert_eq!(map.camera(), downtown(), "a single tap doesn't move the map");
+}
+
+const MAGENTA: [u8; 3] = [255, 0, 255];
+
+/// Taps at `at` and waits out the double-tap timeout, drawing frames: the map's events meanwhile.
+fn tap(engine: &Engine, map: &Map, at: DVec2) -> Vec<Event> {
+    let touch = |kind| map.touch(&TouchEvent::new(kind, level::clock::now_ns(), 0, &[Pointer::new(0, at.x, at.y)]));
+    touch(TouchKind::Down);
+    std::thread::sleep(Duration::from_millis(40));
+    touch(TouchKind::Up);
+    let mut events = Vec::new();
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    frames_until(map, || {
+        events.extend(map_events(engine, map));
+        std::time::Instant::now() >= until
+    });
+    events
+}
+
+#[test]
+fn icon_markers_draw_above_the_map_and_take_taps() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    // A 16 × 16 magenta square.
+    let pixels: Vec<u8> = [255, 0, 255, 255].repeat(16 * 16);
+    let square = IconImage { width: 16, height: 16, pixels: &pixels, premultiplied: false, pixel_ratio: 1.0 };
+    engine.add_icon("square", &square, false).expect("icon");
+    let map = headless_map(&engine, downtown());
+    let center = DVec2::new(64.0, 64.0);
+    let at = map.unproject(center).expect("on the map");
+    let id = map.add_marker(Marker::new(at, MarkerContent::icon("square")));
+    let image = snapshot(&map, "marker");
+    // Centred on its point, 16 px: [56, 72) both ways, whatever the map draws there.
+    for (x, y) in [(56, 56), (71, 56), (56, 71), (71, 71), (64, 64)] {
+        assert_eq!(pixel(&image, x, y), MAGENTA, "({x}, {y})");
+    }
+    for (x, y) in [(54, 64), (74, 64), (64, 54), (64, 74)] {
+        assert_ne!(pixel(&image, x, y), MAGENTA, "({x}, {y})");
+    }
+    map_events(&engine, &map);
+
+    // A tap on it is a marker click, not a map click; one beside it is a map click.
+    assert_eq!(tap(&engine, &map, DVec2::new(60.0, 68.0)), [Event::MarkerClick { map: map.id(), marker: id }]);
+    let beside = DVec2::new(100.0, 64.0);
+    let expected = MapTap { map: map.id(), position: beside, coordinate: map.unproject(beside) };
+    assert_eq!(tap(&engine, &map, beside), [Event::Click(expected)]);
+    // Not clickable: taps go to the map.
+    let unclickable = Marker { clickable: false, ..map.marker(id).expect("marker") };
+    assert!(map.update_marker(id, unclickable));
+    assert!(matches!(tap(&engine, &map, center)[..], [Event::Click(_)]));
+
+    // A view marker isn't drawn; the host places its view where the layout says: tip on the point, 4 px up.
+    let view = Marker { anchor: [0.5, 1.0], offset: [0.0, -4.0], ..Marker::new(at, MarkerContent::view(40.0, 60.0)) };
+    let view = map.add_marker(view);
+    let mut layout = Vec::new();
+    map.marker_layout(level::clock::now_ns(), &mut layout);
+    assert_eq!(layout.len(), 1);
+    let place = layout[0];
+    assert_eq!(place.id, view);
+    assert!((place.x - 44.0).abs() < 1e-3 && (place.y - 0.0).abs() < 1e-3, "{place:?}");
+    assert_eq!((place.rotation, place.opacity), (0.0, 1.0));
+
+    // Removed: gone from the picture.
+    assert!(map.remove_marker(id));
+    assert!(!map.remove_marker(id));
+    let image = snapshot(&map, "marker-removed");
+    assert_ne!(pixel(&image, 64, 64), MAGENTA);
 }
 
 #[test]

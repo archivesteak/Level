@@ -577,7 +577,8 @@ impl ApplicationHandler<EngineWake> for App {
                 | Event::CameraChanged { .. }
                 | Event::CameraIdle(_)
                 | Event::Click(_)
-                | Event::LongPress(_) => {}
+                | Event::LongPress(_)
+                | Event::MarkerClick { .. } => {}
             }
         }
         if let Some(inspector) = &self.inspector {

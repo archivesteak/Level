@@ -34,6 +34,7 @@ struct Sym {
     allow_overlap: bool,
     ignore_placement: bool,
     optional: bool,
+    obstacle: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -44,7 +45,15 @@ enum Text {
 
 impl Sym {
     fn new(id: u32) -> Self {
-        Self { id, text: None, icon: None, allow_overlap: false, ignore_placement: false, optional: false }
+        Self {
+            id,
+            text: None,
+            icon: None,
+            allow_overlap: false,
+            ignore_placement: false,
+            optional: false,
+            obstacle: false,
+        }
     }
 
     fn text(id: u32, b: CollisionBox) -> Self {
@@ -78,6 +87,7 @@ impl Sym {
             allow_overlap: self.allow_overlap,
             ignore_placement: self.ignore_placement,
             optional: self.optional,
+            obstacle: self.obstacle,
         }
     }
 
@@ -161,7 +171,8 @@ fn remember(last: &mut HashMap<u32, Prev>, syms: &[&Sym], results: &[SymbolPlace
     }
 }
 
-/// Checks a pass's results against a brute-force model of the rules: candidates committed to come first, text and icon
+/// Checks a pass's results against a brute-force model of the rules: obstacles, then candidates committed to, come
+/// first, text and icon
 /// go together (or the icon alone, for optional text), variants are tried previous first then in order, everything
 /// placed is in range and overlaps nothing placed before it (unless allowed), a hidden optional text is retried after
 /// every candidate, only the first of a repeated id counts, and nothing that fits is left out.
@@ -201,9 +212,11 @@ fn check_pass(syms: &[&Sym], results: &[SymbolPlacement], view: [f32; 2], prev: 
             None => (false, None),
         }
     };
-    // The order the pass takes them in: committed candidates first, each group in the caller's order.
-    let (committed, rest): (Vec<usize>, Vec<usize>) = (0..syms.len()).partition(|&i| results[i].committed);
-    for i in committed.into_iter().chain(rest) {
+    // The order the pass takes them in: obstacles, then candidates committed to, each group in the caller's order.
+    let (obstacles, others): (Vec<usize>, Vec<usize>) = (0..syms.len()).partition(|&i| syms[i].obstacle);
+    let (committed, rest): (Vec<usize>, Vec<usize>) = others.into_iter().partition(|&i| results[i].committed);
+    assert!(obstacles.iter().all(|&i| !results[i].committed), "obstacles aren't committed to");
+    for i in obstacles.into_iter().chain(committed).chain(rest) {
         let (s, r) = (syms[i], &results[i]);
         if !seen.insert(s.id) {
             assert!(r.duplicate && !r.text && !r.icon, "{s:?}");
@@ -681,6 +694,23 @@ fn a_label_shown_lately_is_not_displaced_until_it_has_been_shown_500_ms() {
         assert_eq!(r[0].committed, (800 * MS..1_300 * MS).contains(&now), "{now}");
     }
     assert_eq!((p.opacity(2, 1_000 * MS).text, p.opacity(1, 1_000 * MS).text), (0.0, 1.0));
+}
+
+#[test]
+fn obstacles_come_before_labels_committed_to() {
+    let mut p = Placement::new();
+    let label = Sym::text(2, bx(10.0, 10.0, 60.0, 30.0));
+    place(&mut p, std::slice::from_ref(&label), 0);
+    // The label is shown from 150 ms, so it is committed to until 650 ms. A marker comes down on it at 200 ms, given
+    // after it even: obstacles go first all the same.
+    let marker = Sym { obstacle: true, allow_overlap: true, ..Sym::icon(1, bx(40.0, 5.0, 70.0, 35.0)) };
+    let r = place(&mut p, &[label.clone(), marker.clone()], 200 * MS);
+    assert!(r[1].icon, "the marker is placed");
+    assert!(!r[0].text, "the label makes way at once, though committed to");
+    // Obstacles keep the caller's order among themselves: the first placed blocks what comes after, as usual.
+    let late = Sym { obstacle: true, ..Sym::icon(3, bx(45.0, 5.0, 75.0, 35.0)) };
+    let r = place(&mut p, &[label, marker, late], 300 * MS);
+    assert!(r[1].icon && !r[2].icon && !r[0].text, "{r:?}");
 }
 
 #[test]
@@ -1179,10 +1209,11 @@ fn arb_sym(id: u32) -> impl Strategy<Value = Sym> {
         id,
         text,
         icon,
-        // Mostly symbols that collide normally.
-        allow_overlap: flags == 0,
+        // Mostly symbols that collide normally; now and then an obstacle (a marker), wherever it comes.
+        allow_overlap: flags == 0 || flags == 2,
         ignore_placement: flags == 1,
         optional: flags >= 10,
+        obstacle: flags == 2 || flags == 3,
     })
 }
 

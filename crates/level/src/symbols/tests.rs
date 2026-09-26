@@ -22,6 +22,7 @@ use level_geo::{LngLat, TileCoverOptions, TileId, Viewport};
 use level_text::FontLibrary;
 
 use super::*;
+use crate::markers::{Marker, MarkerContent};
 use crate::style::MapStyle;
 use crate::tiles::next_build;
 
@@ -110,6 +111,12 @@ struct Stats {
 
 /// Runs the labels through `cameras` (one per frame), the camera moving throughout, then a second at rest.
 fn run(world: &mut World, cameras: &[Camera]) -> Stats {
+    run_with(world, cameras, &[])
+}
+
+/// [`run`] with `markers` on the map: no label placed or shown may overlap one.
+fn run_with(world: &mut World, cameras: &[Camera], markers: &[(MarkerId, Arc<Marker>)]) -> Stats {
+    let markers = FrameMarkers { list: markers, generation: (1, 1) };
     let mut symbols = MapSymbols::default();
     let mut stats = Stats::default();
     let mut seen: HashMap<u32, Seen> = HashMap::new();
@@ -131,6 +138,7 @@ fn run(world: &mut World, cameras: &[Camera]) -> Stats {
             now_ns: frame as u64 * FRAME_NS,
             moving: *moving,
             loading: false,
+            markers,
         };
         let start = Instant::now();
         symbols.update(&input);
@@ -144,6 +152,25 @@ fn run(world: &mut World, cameras: &[Camera]) -> Stats {
         let shown = label_shapes(&symbols, &input, Parts::Shown);
         stats.most_shown = stats.most_shown.max(shown.len());
         check_overlaps(&shown, frame, "shown", &mut stats.overlaps);
+        // Markers are obstacles every label keeps clear of, within the placement area (placement sees nothing beyond it;
+        // a label off screen may reach past it).
+        let [x0, y0, x1, y1] = area(&input).map(|v| v as f32);
+        let range = CollisionBox::new([x0, y0], [x1, y1]);
+        let obstacles: Vec<CollisionBox> = symbols
+            .markers
+            .obstacles(&transform, &world.icons, &markers)
+            .filter(|b| shrunk(b).intersects(&range))
+            .collect();
+        for (id, boxes, circles) in placed.iter().chain(&shown) {
+            let hit = obstacles.iter().any(|m| {
+                let m = shrunk(m);
+                boxes.iter().any(|b| shrunk(b).intersects(&m))
+                    || circles.iter().any(|c| m.intersects_circle(&shrink(c)))
+            });
+            if hit && stats.overlaps.len() < 20 {
+                stats.overlaps.push(format!("frame {frame}: label {id} overlaps a marker"));
+            }
+        }
         let viewport = transform.viewport();
         let inside =
             |p: [f64; 2]| p[0] > 50.0 && p[1] > 50.0 && p[0] < viewport.width - 50.0 && p[1] < viewport.height - 50.0;
@@ -246,7 +273,7 @@ fn label_shapes(
     let placed: HashMap<u32, Placed> = symbols
         .entries
         .iter()
-        .zip(symbols.placement.results())
+        .zip(&symbols.placement.results()[symbols.marker_count..])
         .filter(|(_, r)| !r.duplicate)
         .map(|(e, r)| (e.id, *r))
         .collect();
@@ -488,6 +515,7 @@ fn explain_flickers() {
             now_ns: frame as u64 * FRAME_NS,
             moving: true,
             loading: false,
+            markers: FrameMarkers::default(),
         };
         symbols.update(&input);
         if let Some(id) = traced {
@@ -610,6 +638,7 @@ fn profile_run(world: &mut World, cameras: &[Camera]) -> [u128; 5] {
             now_ns: frame as u64 * FRAME_NS,
             moving: true,
             loading: false,
+            markers: FrameMarkers::default(),
         };
         let start = Instant::now();
         symbols.sync_index(&input.tiles);
@@ -666,6 +695,7 @@ fn settled_labels(world: &mut World, camera: Camera, order: &[usize]) -> Vec<(Ti
             now_ns: frame as u64 * FRAME_NS,
             moving: false,
             loading: arrived.len() < order.len(),
+            markers: FrameMarkers::default(),
         };
         symbols.update(&input);
         if frame + 1 == frames {
@@ -720,6 +750,90 @@ fn zooming_keeps_labels_apart_and_steady() {
     assert_clean("zoom in", &stats);
     let stats = run(&mut world, &path(at(17.4), at(13.2), 150, |t| t));
     assert_clean("zoom out", &stats);
+}
+
+/// Pins over downtown, where labels are densest: 40 × 60 px views standing on their points, a few hundred px apart
+/// at z15.5.
+fn pins() -> Vec<(MarkerId, Arc<Marker>)> {
+    let mut pins = Vec::new();
+    for row in -1..=1 {
+        for col in -1..=1 {
+            let point = offset(at(15.5), f64::from(col) * 150.0, f64::from(row) * 250.0).center;
+            let marker = Marker { anchor: [0.5, 1.0], ..Marker::new(point, MarkerContent::view(40.0, 60.0)) };
+            pins.push((MarkerId(pins.len() as u64 + 1), Arc::new(marker)));
+        }
+    }
+    pins
+}
+
+#[test]
+fn labels_keep_clear_of_markers_through_zooms_and_turns() {
+    let mut world = World::new(&MapStyle::light());
+    let pins = pins();
+    let stats = run_with(&mut world, &path(at(14.5), at(16.8), 120, |t| t), &pins);
+    assert_clean("zoom with markers", &stats);
+    let turn = at(15.5).with_bearing(90.0).with_pitch(40.0);
+    let stats = run_with(&mut world, &path(at(15.5), turn, 120, |t| t), &pins);
+    assert_clean("turn with markers", &stats);
+}
+
+/// Runs `frames` frames at rest at `camera` from frame `start`, with `markers` (at `generation`).
+fn settle(
+    world: &mut World,
+    symbols: &mut MapSymbols,
+    camera: Camera,
+    markers: FrameMarkers<'_>,
+    start: usize,
+    frames: usize,
+) -> u64 {
+    let transform = transform(camera);
+    let covered = world.cover(&transform);
+    let mut now = 0;
+    for frame in start..start + frames {
+        let tiles: Vec<DrawnTile<'_>> = covered
+            .iter()
+            .filter_map(|(tile, eval)| DrawnTile::new(0, *tile, world.tiles.get(&(tile.id, *eval))?.as_ref()?))
+            .collect();
+        now = frame as u64 * FRAME_NS;
+        let input = FrameInput {
+            transform: &transform,
+            style: &world.style,
+            palette: &world.style.palette,
+            tiles,
+            icons: &world.icons,
+            now_ns: now,
+            moving: false,
+            loading: false,
+            markers,
+        };
+        symbols.update(&input);
+    }
+    now
+}
+
+#[test]
+fn colliding_markers_give_way_by_priority() {
+    let mut world = World::new(&MapStyle::light());
+    let camera = at(15.5);
+    let marker = |dx: f64, priority: f32| {
+        let point = offset(camera, dx, 0.0).center;
+        Arc::new(Marker { collision: Some(priority), ..Marker::new(point, MarkerContent::view(40.0, 40.0)) })
+    };
+    // The second overlaps the first and ranks higher; the third is clear of both.
+    let mut list =
+        vec![(MarkerId(1), marker(0.0, 1.0)), (MarkerId(2), marker(20.0, 2.0)), (MarkerId(3), marker(200.0, 0.0))];
+    let mut symbols = MapSymbols::default();
+    let markers = FrameMarkers { list: &list, generation: (1, 1) };
+    let now = settle(&mut world, &mut symbols, camera, markers, 0, 60);
+    let fades: HashMap<MarkerId, f32> = symbols.marker_fades(&markers, now).into_iter().collect();
+    assert_eq!((fades[&MarkerId(1)], fades[&MarkerId(2)], fades[&MarkerId(3)]), (0.0, 1.0, 1.0));
+
+    // The winner moves away: the other comes back, fading in.
+    list[1].1 = marker(-300.0, 2.0);
+    let markers = FrameMarkers { list: &list, generation: (2, 1) };
+    let now = settle(&mut world, &mut symbols, camera, markers, 60, 60);
+    let fades: HashMap<MarkerId, f32> = symbols.marker_fades(&markers, now).into_iter().collect();
+    assert_eq!((fades[&MarkerId(1)], fades[&MarkerId(2)], fades[&MarkerId(3)]), (1.0, 1.0, 1.0));
 }
 
 #[test]

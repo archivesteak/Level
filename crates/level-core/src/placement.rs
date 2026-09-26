@@ -12,8 +12,9 @@
 //!
 //! # A pass
 //!
-//! Greedy, in the caller's order, except that candidates [committed](SymbolPlacement::committed) to (shown lately, see
-//! [below](#what-is-shown)) go first. Each [`Candidate`] is tested against the shapes placed before it: its icon box, then
+//! Greedy, in the caller's order, except that [obstacles](Candidate::obstacle) go first, then candidates
+//! [committed](SymbolPlacement::committed) to (shown lately, see [below](#what-is-shown)). Each [`Candidate`] is tested
+//! against the shapes placed before it: its icon box, then
 //! its text (each variable-anchor box in turn, or every circle of a line label). What fits is placed, and its shapes
 //! go into the grid as obstacles for everything after it. A shape must also be **in range**, touching the viewport or
 //! the margin around it ([`DEFAULT_MARGIN`]): labels just off screen are placed (and block others), so they're ready
@@ -53,8 +54,9 @@
 //!    uses the feature's order in its tile, then a hash of what the label shows and where. The id would do for tiles
 //!    that are all there at once, but ids count up as tiles come, so with tiles loading it ranks labels by arrival.
 //!
-//! Obstacles that must always win (markers, the location puck, overlays) go first, with `allow_overlap`. Placement
-//! itself then moves the candidates it is committed to ahead of all others, keeping their order among themselves.
+//! What must always win (markers, the location puck, overlays) is marked [`obstacle`](Candidate::obstacle), usually
+//! with `allow_overlap`. Placement itself takes obstacles first, then moves the candidates it is committed to ahead of
+//! all others, keeping the order within each group.
 //!
 //! The same id may appear more than once in a pass: a label in a fallback parent and in its child, both drawn while the
 //! child loads. The first occurrence is the symbol; the others are marked
@@ -166,12 +168,23 @@ pub struct Candidate<'a> {
     pub ignore_placement: bool,
     /// With text and icon: if the text doesn't fit, show the icon alone.
     pub optional: bool,
+    /// Placed before every other candidate, even those committed to (in the caller's order among obstacles): what
+    /// labels must always make way for, such as markers and the location puck. Usually with `allow_overlap`.
+    pub obstacle: bool,
 }
 
 impl<'a> Candidate<'a> {
     /// A candidate with nothing to place yet and every flag off.
     pub const fn new(id: u32) -> Self {
-        Self { id, text: None, icon: None, allow_overlap: false, ignore_placement: false, optional: false }
+        Self {
+            id,
+            text: None,
+            icon: None,
+            allow_overlap: false,
+            ignore_placement: false,
+            optional: false,
+            obstacle: false,
+        }
     }
 
     /// The candidate with this text.
@@ -617,25 +630,31 @@ impl Placement {
         let may_commit = now_ns < self.commit_until_ns;
         let mut latest_shown_ns = 0;
         let Self { grid, states, results, order, deferred, held, hints, .. } = self;
-        // The candidates committed to go first (rule 4), if any may be: then every candidate's state is found first.
+        // Obstacles go first, then the candidates committed to (rule 4), if any may be. Unless the caller's order is
+        // already that, every candidate's state is found first.
+        let reorder = may_commit || candidates.iter().skip_while(|c| c.obstacle).any(|c| c.obstacle);
         let mut last_slot = u32::MAX;
-        if may_commit {
+        if reorder {
             for (index, c) in candidates.iter().enumerate() {
                 let slot = states.slot(c.id, [hints[index], last_slot.wrapping_add(1)]);
                 (hints[index], last_slot) = (slot, slot);
-                if states.slots[slot as usize].1.is_committed(now_ns) {
+                if may_commit && !c.obstacle && states.slots[slot as usize].1.is_committed(now_ns) {
                     results[index].committed = true;
-                    order.push(index as u32);
                 }
             }
-            order.extend((0..candidates.len() as u32).filter(|&index| !results[index as usize].committed));
+            let all = 0..candidates.len() as u32;
+            let (obstacle, committed) =
+                (|i: u32| candidates[i as usize].obstacle, |i: u32| results[i as usize].committed);
+            order.extend(all.clone().filter(|&i| obstacle(i)));
+            order.extend(all.clone().filter(|&i| committed(i)));
+            order.extend(all.filter(|&i| !obstacle(i) && !committed(i)));
         }
 
         for position in 0..candidates.len() {
-            // In caller's order unless some are committed to (then `order` holds every candidate).
+            // In caller's order unless reordered (then `order` holds every candidate).
             let index = order.get(position).map_or(position, |&index| index as usize);
             let c = &candidates[index];
-            let slot = if may_commit {
+            let slot = if reorder {
                 hints[index]
             } else {
                 let slot = states.slot(c.id, [hints[index], last_slot.wrapping_add(1)]);

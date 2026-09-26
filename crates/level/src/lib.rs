@@ -10,6 +10,7 @@ mod engine;
 pub mod fetch;
 mod gpu_thread;
 mod loader;
+mod markers;
 mod resources;
 mod source;
 mod style;
@@ -28,6 +29,7 @@ pub use level_geo::{
 pub use level_render::{BackendChoice, FirstInstance, GpuOptions, Image};
 pub use level_style::{Diagnostic, Severity, StyleError};
 pub use level_text::{FontError, IconError, IconImage, VectorIcon, VectorPath, VectorStroke};
+pub use markers::{Marker, MarkerContent, MarkerId, MarkerPlace};
 pub use style::MapStyle;
 pub use surface::{MetalLayer, RawSurface, SurfaceSource, WindowSurface};
 

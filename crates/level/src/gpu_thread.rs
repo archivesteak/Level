@@ -19,7 +19,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use level_core::bucket::{BuildSpec, Builder, Part};
 use level_core::symbol::{SymbolResources, lock_atlas};
-use level_geo::{ControllerEvent, CubicBezier, Easing, TileCoverOptions, TileId, Transform};
+use level_geo::{ControllerEvent, CubicBezier, DVec2, Easing, TileCoverOptions, TileId, Transform};
 use level_render::{
     Acquired, AtlasPage, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image,
     LayerDraw, MapRenderer, MeshKind as RenderMesh, OffscreenTarget, PageWrite, Pipelines, SurfaceTarget,
@@ -32,11 +32,12 @@ use crate::clock;
 use crate::control::SharedControl;
 use crate::engine::{self, Event, FrameClock, MapId, MapTap, Shared, Snapshot};
 use crate::loader::{Build, Done, LoadHandle, LoadRequest, Loaded};
+use crate::markers::{Marker, MarkerId};
 use crate::resources::Resources;
 use crate::source::{self, Resolved};
 use crate::style::{CompiledSource, CompiledStyle, DrawKind, LayerUniforms, MapStyle, SourceTiles};
 use crate::surface::SurfaceSource;
-use crate::symbols::{DrawnTile, FrameInput, MapSymbols};
+use crate::symbols::{DrawnTile, FrameInput, FrameMarkers, MapSymbols};
 use crate::tiles::{BuiltTile, GpuUploader, ReadyTile, TileSet, UploadBudget, View};
 
 /// The background before a style says otherwise: Level Light's land colour.
@@ -193,6 +194,11 @@ struct MapState {
     animating: bool,
     /// What the camera and gestures did since the last frame, for the host.
     events: Vec<ControllerEvent>,
+    /// The markers as of the frame, and their generations (copied from `control` when they change).
+    markers: Vec<(MarkerId, Arc<Marker>)>,
+    marker_generation: (u64, u64),
+    /// A tap on a clickable marker, reported as it ended: the click that confirms it isn't also a map click.
+    marker_tap: Option<DVec2>,
     style: Option<CompiledStyle>,
     /// The language labels show (`localized_name()`).
     language: Option<String>,
@@ -234,6 +240,9 @@ impl MapState {
             gesture_active: false,
             animating: false,
             events: Vec::new(),
+            markers: Vec::new(),
+            marker_generation: (0, 0),
+            marker_tap: None,
             style: None,
             language: None,
             fonts_seen: 0,
@@ -611,7 +620,7 @@ impl GpuThread {
                 serve_snapshots(ctx, arena, pipelines, atlases, state, now_ns);
                 outcome
             }));
-            report_camera(&self.shared, id, &state.transform, &mut state.events);
+            report_camera(&self.shared, id, state);
             match outcome {
                 Ok(DrawOutcome::Headless) => state.dirty = false,
                 Ok(DrawOutcome::Presented { complete }) => {
@@ -648,20 +657,30 @@ impl GpuThread {
 }
 
 /// Tells the host what map `map`'s camera and gestures did: one `CameraChanged` per frame (the last reason), idles,
-/// clicks and long presses, in order.
-fn report_camera(shared: &Shared, map: MapId, transform: &Transform, events: &mut Vec<ControllerEvent>) {
+/// clicks and long presses, in order. A tap on a clickable icon marker is a `MarkerClick` as soon as it ends (a
+/// second tap could still make it a double tap, which zooms as usual), and not also a click on the map.
+fn report_camera(shared: &Shared, map: MapId, state: &mut MapState) {
     let mut changed = None;
+    let transform = &state.transform;
     let tap = |position| MapTap { map, position, coordinate: transform.unproject(position) };
-    for event in events.drain(..) {
+    for event in state.events.drain(..) {
         let event = match event {
             ControllerEvent::CameraChanged(reason) => {
                 changed = Some(reason);
                 continue;
             }
             ControllerEvent::Idle => Event::CameraIdle(map),
+            ControllerEvent::TapUp { position } => {
+                let Some(marker) = state.symbols.marker_at(position) else {
+                    state.marker_tap = None;
+                    continue;
+                };
+                state.marker_tap = Some(position);
+                Event::MarkerClick { map, marker }
+            }
+            ControllerEvent::Tap { position } if state.marker_tap.take() == Some(position) => continue,
             ControllerEvent::Tap { position } => Event::Click(tap(position)),
             ControllerEvent::LongPress { position } => Event::LongPress(tap(position)),
-            ControllerEvent::TapUp { .. } => continue,
         };
         if let Some(reason) = changed.take() {
             shared.push_event(Event::CameraChanged { map, reason });
@@ -721,6 +740,7 @@ fn place_symbols(state: &mut MapState, resources: &SymbolResources, frame_time_n
         })
         .collect();
     let icons = lock_atlas(&resources.icons);
+    let markers = FrameMarkers { list: &state.markers, generation: state.marker_generation };
     let input = FrameInput {
         transform: &state.transform,
         style,
@@ -730,9 +750,15 @@ fn place_symbols(state: &mut MapState, resources: &SymbolResources, frame_time_n
         now_ns: frame_time_ns,
         moving: state.animating || state.gesture_active,
         loading: !state.sources.iter().all(|s| s.resolved.is_some() && s.complete),
+        markers,
     };
     let fading = state.symbols.update(&input);
     drop(icons);
+    // View markers' layout reads collision fades from here.
+    if state.markers.iter().any(|(_, m)| m.collision.is_some()) {
+        let fades = state.symbols.marker_fades(&markers, frame_time_ns);
+        state.control.lock().markers.set_fades(fades);
+    }
     state.symbols_settling = state.symbols.is_settling(frame_time_ns);
     state.moving |= fading;
 }
@@ -893,6 +919,12 @@ fn prepare(
     let (mut deadline, predicted) = {
         let mut control = state.control.lock();
         control.tick(frame_time_ns);
+        let generation = control.markers.generation();
+        if generation != state.marker_generation {
+            state.marker_generation = generation;
+            state.markers.clear();
+            state.markers.extend(control.markers.list().map(|(id, marker)| (id, marker.clone())));
+        }
         let controller = control.controller();
         state.events.extend(controller.drain_events());
         state.transform.clone_from(controller.transform());

@@ -10,6 +10,7 @@
 //! | `camera_changed` | `map`, `reason`: `gesture`, `animation` or `api` |
 //! | `camera_idle` | `map` |
 //! | `click`, `long_press` | `map`, `x`, `y` (logical px), and `lng`, `lat` unless above the horizon |
+//! | `marker_click` | `map`, `marker` (the id from `lvl_map_add_marker`) |
 
 use level::{ChangeReason, Event, MapTap};
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ pub(crate) fn event(event: &Event) -> String {
         Event::CameraIdle(map) => json!({ "type": "camera_idle", "map": map.0 }),
         Event::Click(tap) => tap_json("click", tap),
         Event::LongPress(tap) => tap_json("long_press", tap),
+        Event::MarkerClick { map, marker } => json!({ "type": "marker_click", "map": map.0, "marker": marker.0 }),
     };
     value.to_string()
 }

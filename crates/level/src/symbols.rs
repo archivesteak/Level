@@ -8,14 +8,15 @@
 //!    rebuilds, so its state carries over and nothing re-fades.
 //! 2. **Places** them when tiles changed, every frame while the view zooms, rotates or tilts (labels move relative to
 //!    each other then, and could come to overlap between passes), every 100 ms while it only pans, and once when it
-//!    comes to rest: every symbol of every drawn tile is projected to the screen as collision shapes (a box per text variant, circles
-//!    along a line label, the icon's box; each with its padding), sorted by priority (topmost layer first, then sort
-//!    key, then labels already shown, longest first, then id; a label in several tiles comes from the tile nearest the
-//!    view's zoom first) and handed to [`Placement`].
+//!    comes to rest: every symbol of every drawn tile is projected to the screen as collision shapes (a box per text
+//!    variant, circles along a line label, the icon's box; each with its padding), sorted by priority (topmost layer
+//!    first, then sort key, then labels already shown, longest first, then the feature's order in its tile and a hash
+//!    of the label; a label in several tiles comes from the tile nearest the view's zoom first) and handed to
+//!    [`Placement`], after the map's markers, which labels keep clear of ([`markers`]).
 //! 3. **Draws** every placed or fading symbol at the current camera, with its fade opacity: its icon, its text (point
 //!    labels at the variant placed, line labels walked glyph by glyph along their projected line and turned to read
 //!    left to right, with 10° of hysteresis so they don't flip back and forth), and its text background box.
-//!    Quads are batched bottom to top by layer, each layer's icons below its text.
+//!    Quads are batched bottom to top by layer, each layer's icons below its text, and icon markers above them all.
 //!
 //! Between passes, labels keep their places and follow the camera, so a pan never makes labels jump; they only
 //! appear, disappear or change anchors at a pass, fading over 200 ms.
@@ -43,11 +44,16 @@ use level_style::{
 use level_text::{Anchor, IconAtlas, IconEntry, IconKind, SDF_PX_PER_EM};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::markers::MarkerId;
 use crate::style::{CompiledStyle, DrawKind};
 use crate::tiles::ReadyTile;
 
+mod markers;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use markers::FrameMarkers;
+use markers::{Change, MarkerState};
 
 /// Placement runs at most this often while the camera pans.
 const PLACEMENT_INTERVAL_NS: u64 = 100_000_000;
@@ -114,6 +120,8 @@ pub(crate) struct FrameInput<'a> {
     pub moving: bool,
     /// Tiles the view needs are still on their way.
     pub loading: bool,
+    /// The map's markers.
+    pub markers: FrameMarkers<'a>,
 }
 
 /// An indexed tile: its build, its symbols and their cross-tile ids.
@@ -250,12 +258,19 @@ pub(crate) struct MapSymbols {
     ahead_shapes: Shapes,
     ahead_paths: PathCache,
     ahead_grid: CollisionGrid,
+    /// The map's markers in placement and drawing.
+    markers: MarkerState,
+    /// Markers moved since the last pass: labels are placed around them again at the next.
+    markers_moved: bool,
+    /// How many candidates of the last pass were markers: they come first, before [`entries`](Self::entries).
+    marker_count: usize,
 }
 
 impl MapSymbols {
-    /// Whether labels are still settling: a pass is due, labels are fading, or new ones wait for the view's tiles.
+    /// Whether labels are still settling: a pass is due (tiles or markers changed), labels are fading, or new ones
+    /// wait for the view's tiles.
     pub fn is_settling(&self, now_ns: u64) -> bool {
-        self.stale || self.held || self.placement.is_fading(now_ns)
+        self.stale || self.markers_moved || self.held || self.placement.is_fading(now_ns)
     }
 
     /// Forgets every tile and label (a new style).
@@ -263,11 +278,26 @@ impl MapSymbols {
         *self = Self::default();
     }
 
+    /// The topmost clickable icon marker drawn at `position` (logical px) in the last frame.
+    pub fn marker_at(&self, position: DVec2) -> Option<MarkerId> {
+        self.markers.hit(position)
+    }
+
+    /// How far the colliding markers have faded in or out at `now_ns` (0–1), for view markers' layout.
+    pub fn marker_fades(&self, markers: &FrameMarkers<'_>, now_ns: u64) -> Vec<(MarkerId, f32)> {
+        self.markers.fades(markers, &self.placement, now_ns)
+    }
+
     /// Indexes, places (when due) and draws the frame's symbols into [`quads`](Self::quads),
     /// [`boxes`](Self::boxes) and [`batches`](Self::batches). Returns whether labels are still fading, so frames
     /// must keep coming.
     pub fn update(&mut self, input: &FrameInput<'_>) -> bool {
         self.sync_index(&input.tiles);
+        match self.markers.sync(&mut self.index, &input.markers) {
+            Change::Reshaped => self.stale = true,
+            Change::Moved => self.markers_moved = true,
+            Change::None => {}
+        }
         // The drawn tiles, then those gone whose labels are fading out.
         let leaving = std::mem::take(&mut self.leaving);
         let mut tiles = input.tiles.clone();
@@ -305,10 +335,11 @@ impl MapSymbols {
                     || pass.camera.pitch != camera.pitch
                     || camera.pitch != 0.0
                     || pass.camera.padding != camera.padding;
+                let interval = input.now_ns.saturating_sub(pass.time_ns) >= PLACEMENT_INTERVAL_NS;
                 self.stale
                     || (self.held && !holding)
                     || (moved && (reshaped || !input.moving))
-                    || (moved && input.now_ns.saturating_sub(pass.time_ns) >= PLACEMENT_INTERVAL_NS)
+                    || ((moved || self.markers_moved) && interval)
             }
         };
         if due {
@@ -316,6 +347,7 @@ impl MapSymbols {
             self.last_pass = Some(Pass { time_ns: input.now_ns, camera, size });
             self.stale = false;
             self.held = holding;
+            self.markers_moved = false;
         }
         self.draw(input, &tiles, &layers);
         drop(tiles);
@@ -328,7 +360,8 @@ impl MapSymbols {
             // Everything has faded: labels of tiles gone are gone.
             self.drawn.retain(|d| !leaving.iter().any(|l| d.key() == (l.source, l.tile, l.build)));
         }
-        fading
+        // Moved markers need a pass soon, even if nothing else moves.
+        fading || self.markers_moved
     }
 
     /// Brings the cross-tile index in line with the drawn tiles. New and rebuilt tiles are indexed before the tiles no
@@ -468,31 +501,31 @@ impl MapSymbols {
         self.entries.clear();
         self.entries.extend(self.order.iter().map(|&(_, i)| self.unsorted[i as usize].clone()));
 
-        let candidates: Vec<Candidate<'_>> = self
-            .entries
-            .iter()
-            .map(|entry| {
-                let layer = layers.placeable(tiles[entry.tile as usize].symbols().symbols[entry.symbol as usize].layer);
-                let layer = layer.expect("only placeable layers have entries");
-                let text = entry.shapes.text.as_ref().map(|text| match text {
-                    TextShape::Boxes(range) => Shape::Boxes(&self.shapes.boxes[range.clone()]),
-                    TextShape::Circles(range) => Shape::Circles(&self.shapes.circles[range.clone()]),
-                });
-                Candidate {
-                    id: entry.id,
-                    text,
-                    icon: entry.shapes.icon,
-                    allow_overlap: layer.allow_overlap,
-                    ignore_placement: layer.ignore_placement,
-                    optional: layer.optional,
-                }
-            })
-            .collect();
+        // The markers first, then labels.
+        let mut candidates: Vec<Candidate<'_>> = self.markers.candidates(transform, input.icons, &input.markers, area);
+        self.marker_count = candidates.len();
+        candidates.extend(self.entries.iter().map(|entry| {
+            let layer = layers.placeable(tiles[entry.tile as usize].symbols().symbols[entry.symbol as usize].layer);
+            let layer = layer.expect("only placeable layers have entries");
+            let text = entry.shapes.text.as_ref().map(|text| match text {
+                TextShape::Boxes(range) => Shape::Boxes(&self.shapes.boxes[range.clone()]),
+                TextShape::Circles(range) => Shape::Circles(&self.shapes.circles[range.clone()]),
+            });
+            Candidate {
+                id: entry.id,
+                text,
+                icon: entry.shapes.icon,
+                allow_overlap: layer.allow_overlap,
+                ignore_placement: layer.ignore_placement,
+                optional: layer.optional,
+                obstacle: false,
+            }
+        }));
         self.placement.place(&candidates, [viewport.width as f32, viewport.height as f32], input.now_ns);
         if !motion.is_still() {
             self.look_ahead(input, tiles, layers, area, motion, &mut blends);
         }
-        let results = self.placement.results();
+        let results = &self.placement.results()[self.marker_count..];
         let previous = std::mem::take(&mut self.drawn);
         // The candidates placed or still visible (the others stay hidden until the next pass).
         let mut ids = FxHashSet::default();
@@ -555,7 +588,8 @@ impl MapSymbols {
         // (entry, text, icon, arriving, reach): the parts shown now, or placed and on their way, and how far from its
         // anchor its shapes reach (px, now; a label's size hardly changes in a look-ahead).
         let mut labels = Vec::new();
-        for (index, (entry, result)) in self.entries.iter().zip(self.placement.results()).enumerate() {
+        let results = &self.placement.results()[self.marker_count..];
+        for (index, (entry, result)) in self.entries.iter().zip(results).enumerate() {
             if result.duplicate {
                 continue;
             }
@@ -611,7 +645,11 @@ impl MapSymbols {
             if arrivals.is_empty() {
                 continue;
             }
-            // Those shown first, then arrivals in placement order.
+            // The markers first: they move with the map too, and labels keep clear of them.
+            for obstacle in self.markers.obstacles(&transform, input.icons, &input.markers) {
+                self.ahead_grid.insert_box(&obstacle);
+            }
+            // Then the labels shown, then arrivals in placement order.
             for arriving in [false, true] {
                 for &(index, text, icon, _, reach) in labels.iter().filter(|l| l.3 == arriving) {
                     let entry = &self.entries[index];
@@ -775,6 +813,8 @@ impl MapSymbols {
             }
         }
         self.flipped = seen_flips;
+        let mut out = Output { sorted: &mut self.sorted, boxes: &mut self.boxes };
+        self.markers.draw(&mut out, input.transform, input.icons, &input.markers, &self.placement, input.now_ns);
         // Bottom to top by layer, icons below text; within that, by page, keeping the order.
         self.sorted.sort_by_key(|(order, page, _)| (*order, page_rank(*page)));
         for (_, page, quad) in self.sorted.drain(..) {

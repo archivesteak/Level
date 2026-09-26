@@ -11,11 +11,15 @@ use std::sync::Arc;
 use level_geo::{CameraController, Transform};
 use parking_lot::Mutex;
 
+use crate::markers::Markers;
+
 /// See the module docs.
 pub(crate) struct Control {
     controller: CameraController,
     /// The latest time the controller was ticked to.
     ticked_ns: u64,
+    /// The map's markers: the host adds and moves them, the GPU thread places and draws them.
+    pub(crate) markers: Markers,
 }
 
 /// A map's control, shared by the handle and the GPU thread.
@@ -23,7 +27,7 @@ pub(crate) type SharedControl = Arc<Mutex<Control>>;
 
 impl Control {
     pub(crate) fn new(controller: CameraController) -> Self {
-        Self { controller, ticked_ns: 0 }
+        Self { controller, ticked_ns: 0, markers: Markers::default() }
     }
 
     pub(crate) fn shared(controller: CameraController) -> SharedControl {

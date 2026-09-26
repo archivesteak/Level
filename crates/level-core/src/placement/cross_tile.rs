@@ -241,7 +241,25 @@ impl CrossTileIndex {
         self.tiles.get(&(source, tile)).map(|entry| entry.ids.as_slice())
     }
 
-    /// Whether an indexed tile holds the id.
+    /// A fresh id for a symbol no tile holds (a marker, the location puck), so that it has placement state like a
+    /// label's and no label ever takes its id. It stays alive until [released](Self::release) or [cleared](Self::clear).
+    pub fn reserve(&mut self) -> u32 {
+        let id = allocate(&mut self.next_id, &self.held);
+        // No zoom bit: no tile holds it.
+        self.held.insert(id, 0);
+        id
+    }
+
+    /// Releases an id from [`reserve`](Self::reserve). Returns whether it was reserved.
+    pub fn release(&mut self, id: u32) -> bool {
+        let reserved = self.held.get(&id) == Some(&0);
+        if reserved {
+            self.held.remove(&id);
+        }
+        reserved
+    }
+
+    /// Whether an indexed tile holds the id, or it is [reserved](Self::reserve).
     pub fn is_alive(&self, id: u32) -> bool {
         self.held.contains_key(&id)
     }
@@ -251,13 +269,13 @@ impl CrossTileIndex {
         self.tiles.len()
     }
 
-    /// How many ids are alive.
+    /// How many ids are alive (reserved ones included).
     pub fn id_count(&self) -> usize {
         self.held.len()
     }
 
-    /// Removes every tile. Ids keep counting up, so ids retired here aren't handed out again soon (placement may
-    /// still be fading them out).
+    /// Removes every tile and reservation. Ids keep counting up, so ids retired here aren't handed out again soon
+    /// (placement may still be fading them out).
     pub fn clear(&mut self) {
         self.tiles.clear();
         self.held.clear();
@@ -294,6 +312,28 @@ mod tests {
         assert_eq!(index.add_tile(0, tile(3), &[symbol(5), symbol(6)]), [2, 3]);
         assert!([u32::MAX - 1, u32::MAX, 1, 2, 3].iter().all(|&id| index.is_alive(id)));
         assert!(!index.is_alive(0) && !index.is_alive(4));
+    }
+
+    #[test]
+    fn reserved_ids_are_never_given_to_labels() {
+        let mut index = CrossTileIndex::starting_at(u32::MAX);
+        let tile = |x| WrappedTileId::new(0, TileId::new(10, x, 0).unwrap());
+        let symbol = |key| TileSymbol { layer: 0, key, anchor: [0.0, 0.0] };
+        let reserved = index.reserve();
+        assert_eq!(reserved, u32::MAX);
+        assert!(index.is_alive(reserved));
+        // Tiles come and go around it.
+        assert_eq!(index.add_tile(0, tile(0), &[symbol(1)]), [1]);
+        assert!(index.remove_tile(0, tile(0)));
+        assert!(index.is_alive(reserved) && !index.is_alive(1));
+        // As if the counter had come all the way round: the reserved id is skipped.
+        index.next_id = u32::MAX;
+        assert_eq!(index.add_tile(0, tile(1), &[symbol(2)]), [1]);
+        // Only reserved ids release, once.
+        assert!(!index.release(1), "a label's id isn't a reservation");
+        assert!(index.release(reserved));
+        assert!(!index.release(reserved));
+        assert!(!index.is_alive(reserved) && index.is_alive(1));
     }
 
     #[test]

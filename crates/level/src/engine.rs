@@ -16,6 +16,7 @@ use crate::control::{Control, SharedControl};
 use crate::fetch::Fetcher;
 use crate::gpu_thread::{self, Msg};
 use crate::loader::Loader;
+use crate::markers::{Marker, MarkerId, MarkerPlace};
 use crate::resources::Resources;
 use crate::style::MapStyle;
 use crate::surface::SurfaceSource;
@@ -152,6 +153,13 @@ pub enum Event {
     Click(MapTap),
     /// A long press on a map.
     LongPress(MapTap),
+    /// A tap on a [clickable](Marker::clickable) icon marker, as soon as the finger lifts. It isn't also a `Click`.
+    MarkerClick {
+        /// The map.
+        map: MapId,
+        /// The topmost clickable icon marker under the tap.
+        marker: MarkerId,
+    },
 }
 
 /// Where on a map a tap or long press was.
@@ -517,6 +525,42 @@ impl Map {
     /// The smallest bounds holding everything in view now.
     pub fn visible_bounds(&self) -> LngLatBounds {
         self.control.lock().transform().visible_bounds()
+    }
+
+    /// Adds a marker (see [`Marker`]) and returns its id.
+    pub fn add_marker(&self, marker: Marker) -> MarkerId {
+        let id = self.control.lock().markers.add(marker);
+        self.shared.send(Msg::Wake { map: self.id });
+        id
+    }
+
+    /// Replaces marker `id` (to move it, restyle it, show or hide it). Returns `false` if there's no such marker.
+    pub fn update_marker(&self, id: MarkerId, marker: Marker) -> bool {
+        let updated = self.control.lock().markers.update(id, marker);
+        self.shared.send(Msg::Wake { map: self.id });
+        updated
+    }
+
+    /// Removes marker `id`. Returns `false` if there was no such marker.
+    pub fn remove_marker(&self, id: MarkerId) -> bool {
+        let removed = self.control.lock().markers.remove(id);
+        self.shared.send(Msg::Wake { map: self.id });
+        removed
+    }
+
+    /// Marker `id`, as last set.
+    pub fn marker(&self, id: MarkerId) -> Option<Marker> {
+        self.control.lock().markers.get(id).cloned()
+    }
+
+    /// Where the view markers are in the frame shown at `frame_time_ns` (the display's timestamp for the frame, on
+    /// [`clock::now_ns`](crate::clock::now_ns)'s clock: Choreographer's or `CADisplayLink`'s): the camera is advanced
+    /// to that time, exactly as the map will draw that frame. Hosts call it as they lay out each frame, and move their
+    /// views to `out` (which is cleared first). Every view marker is in `out`, bottom first.
+    pub fn marker_layout(&self, frame_time_ns: u64, out: &mut Vec<MarkerPlace>) {
+        let mut control = self.control.lock();
+        control.tick(frame_time_ns);
+        control.markers.layout(control.transform(), out);
     }
 
     /// Feeds a raw touch event (Android, desktop) to the map's gesture recogniser. Positions are logical px from the

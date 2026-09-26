@@ -75,6 +75,7 @@ impl Sym {
             allow_overlap: false,
             ignore_placement: false,
             optional: self.optional,
+            obstacle: false,
         }
     }
 
