@@ -29,3 +29,6 @@ tests/render/**/diff.png
 # OS
 .DS_Store
 Thumbs.db
+
+# Claude Code: agent worktrees and local settings
+.claude/
