@@ -11,9 +11,8 @@
 //! - Property values that are `null` are dropped; numbers stay integers when they are whole numbers written without a
 //!   fraction; arrays and objects become their JSON text.
 
-use std::collections::HashMap;
-
 use level_geo::{LngLat, MercatorPoint};
+use rustc_hash::FxHashMap as HashMap;
 use serde_json::Value;
 
 use super::clip::{Part, Shape};
@@ -193,9 +192,9 @@ impl<'o> Reader<'o> {
             options,
             sq_tolerance: tolerance * tolerance,
             out: Parsed::default(),
-            key_index: HashMap::new(),
-            string_index: HashMap::new(),
-            scalar_index: HashMap::new(),
+            key_index: HashMap::default(),
+            string_index: HashMap::default(),
+            scalar_index: HashMap::default(),
             geoms: Vec::new(),
         }
     }

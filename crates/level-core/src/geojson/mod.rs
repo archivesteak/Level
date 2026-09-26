@@ -192,8 +192,11 @@ impl TileTransform {
     /// `[x, y]` in the tile's units.
     #[inline]
     pub fn apply(&self, x: f64, y: f64) -> [i32; 2] {
-        // Projected coordinates stay within a few worlds, so these fit easily.
-        let to = |v: f64, origin: i64| ((v * self.world).round() as i64 - origin) as i32;
+        // What a tile shows is within its buffer, so these fit easily; saturating keeps absurd input harmless.
+        let to = |v: f64, origin: i64| {
+            ((v * self.world).round() as i64).saturating_sub(origin).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as i32
+        };
         [to(x, self.origin[0]), to(y, self.origin[1])]
     }
 }

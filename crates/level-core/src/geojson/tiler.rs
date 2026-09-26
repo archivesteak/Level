@@ -14,8 +14,9 @@
 //! them: clipping and simplifying happen outside it, and when two threads cut the same tile, the first result is kept
 //! (they are the same).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rustc_hash::FxHashMap as HashMap;
 
 use super::clip::{Shape, clip};
 use super::simplify::Pt;
@@ -115,7 +116,7 @@ impl Tiler {
         let bbox = root.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, s| {
             [b[0].min(s.bbox[0]), b[1].min(s.bbox[1]), b[2].max(s.bbox[2]), b[3].max(s.bbox[3])]
         });
-        let tiler = Tiler { max_zoom, tolerance, buffer, bbox, nodes: Mutex::new(HashMap::new()) };
+        let tiler = Tiler { max_zoom, tolerance, buffer, bbox, nodes: Mutex::new(HashMap::default()) };
         if !root.is_empty() {
             tiler.index(root.into());
         }

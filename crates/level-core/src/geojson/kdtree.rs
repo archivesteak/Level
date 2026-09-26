@@ -5,8 +5,9 @@
 //! and larger items on either side. Building is a selection per level, `O(n log n)` in all; a query descends only into
 //! the halves its box or circle reaches, and scans the small leaf slices.
 
-/// Items per leaf: slices this short are scanned instead of split.
-const NODE_SIZE: usize = 64;
+/// Items per leaf: slices this short are scanned instead of split. (Clustering 100k points was fastest with 16,
+/// against 8 and 64.)
+const NODE_SIZE: usize = 16;
 
 /// An item with a position in the plane.
 pub(crate) trait Positioned {
