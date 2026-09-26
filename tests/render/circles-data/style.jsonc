@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "colors": { "land": "#f4f4f2", "restaurant": "#e03131", "fast_food": "#1c7ed6", "other": "#868e96", "street": "#343a40" },
+  "layers": [
+    { "id": "land", "type": "background", "color": "@land" },
+    { "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['primary', 'secondary', 'tertiary', 'minor']", "color": "@street", "opacity": 0.6,
+      "width": 1.5 },
+    { "id": "pois", "type": "circle", "source": "fixtures", "source_layer": "poi",
+      "radius": [
+        "interpolate(linear, zoom,",
+        "  16 => match(class, 'restaurant' => 7, 'fast_food' => 6, _ => 2.5),",
+        "  17 => match(class, 'restaurant' => 12, 'fast_food' => 10, _ => 3.5))"
+      ],
+      "color": "match(class, 'restaurant' => @restaurant, 'fast_food' => @fast_food, _ => @other)",
+      "stroke_width": "rank < 20 ? 2 : 1", "stroke_color": "#ffffff",
+      "shadow": { "color": "#00000040", "blur": 3, "offset": [0, 1] },
+      // Fast food over restaurants over the rest, though restaurants come later in the tiles.
+      "sort_key": "match(class, 'fast_food' => 2, 'restaurant' => 1, _ => 0)" },
+    // Building outlines, drawn over the circles.
+    { "id": "buildings", "type": "fill", "source": "fixtures", "source_layer": "building", "color": "#00000000",
+      "outline_color": "@street", "outline_width": 1 }
+  ]
+}

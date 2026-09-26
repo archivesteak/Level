@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use bytemuck::Pod;
 use level_geometry::LineVertex;
-use level_geometry::vertex::{FillPaintVertex, LinePaintVertex};
+use level_geometry::vertex::{CirclePaintVertex, CircleVertex, FillPaintVertex, LinePaintVertex};
 use parking_lot::Mutex;
 
 use crate::context::GpuContext;
@@ -40,11 +40,22 @@ pub enum MeshKind {
     Line,
     /// Lines with per-feature paint: [`LinePaintVertex`], 36 bytes.
     LinePaint,
+    /// Circles: [`CircleVertex`], 8 bytes. Paint comes from the layer's uniforms.
+    Circle,
+    /// Circles with per-feature paint: [`CirclePaintVertex`], 68 bytes.
+    CirclePaint,
 }
 
 impl MeshKind {
     /// Every kind.
-    pub const ALL: [MeshKind; 4] = [MeshKind::Fill, MeshKind::FillPaint, MeshKind::Line, MeshKind::LinePaint];
+    pub const ALL: [MeshKind; 6] = [
+        MeshKind::Fill,
+        MeshKind::FillPaint,
+        MeshKind::Line,
+        MeshKind::LinePaint,
+        MeshKind::Circle,
+        MeshKind::CirclePaint,
+    ];
 
     /// Bytes per vertex: the vertex buffer stride.
     pub const fn vertex_bytes(self) -> u32 {
@@ -53,12 +64,24 @@ impl MeshKind {
             MeshKind::FillPaint => size_of::<FillPaintVertex>() as u32,
             MeshKind::Line => size_of::<LineVertex>() as u32,
             MeshKind::LinePaint => size_of::<LinePaintVertex>() as u32,
+            MeshKind::Circle => size_of::<CircleVertex>() as u32,
+            MeshKind::CirclePaint => size_of::<CirclePaintVertex>() as u32,
         }
     }
 
-    /// Whether fill layers draw it (else line layers do).
+    /// Whether fill layers draw it.
     pub const fn is_fill(self) -> bool {
         matches!(self, MeshKind::Fill | MeshKind::FillPaint)
+    }
+
+    /// Whether line layers (and fill outlines) draw it.
+    pub const fn is_line(self) -> bool {
+        matches!(self, MeshKind::Line | MeshKind::LinePaint)
+    }
+
+    /// Whether circle layers draw it.
+    pub const fn is_circle(self) -> bool {
+        matches!(self, MeshKind::Circle | MeshKind::CirclePaint)
     }
 
     /// Vertices in a page of this kind.
@@ -228,8 +251,8 @@ impl GeometryAllocator {
     /// place.
     ///
     /// `vertices` are the vertex bytes in `kind`'s format: a `Vec<u8>`, or a `Vec` of the vertex type itself
-    /// (`[i16; 2]`, [`FillPaintVertex`], [`LineVertex`] or [`LinePaintVertex`]), which is kept as it is until the
-    /// upload, without a copy.
+    /// (`[i16; 2]`, [`FillPaintVertex`], [`LineVertex`], [`LinePaintVertex`], [`CircleVertex`] or
+    /// [`CirclePaintVertex`]), which is kept as it is until the upload, without a copy.
     ///
     /// `None` when there are no triangles, when the vertex data isn't a whole number of `kind`'s vertices, or when
     /// the tile has more than `u32::MAX` vertices or indices. Out-of-range indices (a bug upstream) are clamped to
@@ -473,7 +496,11 @@ mod tests {
 
     #[test]
     fn strides_match_the_vertex_formats() {
-        assert_eq!(MeshKind::ALL.map(MeshKind::vertex_bytes), [4, 16, 12, 36]);
+        assert_eq!(MeshKind::ALL.map(MeshKind::vertex_bytes), [4, 16, 12, 36, 8, 68]);
+        // Each kind is drawn by exactly one kind of layer.
+        for kind in MeshKind::ALL {
+            assert_eq!(u8::from(kind.is_fill()) + u8::from(kind.is_line()) + u8::from(kind.is_circle()), 1, "{kind:?}");
+        }
         // A page of fills is unchanged by kinds: 1 Mi vertices and 2 Mi indices.
         assert_eq!(MeshKind::Fill.page_vertices(), 1 << 20);
         for kind in MeshKind::ALL {

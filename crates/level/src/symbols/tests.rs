@@ -74,7 +74,7 @@ impl World {
                     flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut bytes).ok()?;
                     let buckets = builder.build_at(&spec, &bytes, id.z, f64::from(eval)).ok()?;
                     Some(ReadyTile {
-                        meshes: [None, None, None, None],
+                        meshes: Default::default(),
                         layers: Vec::new(),
                         symbols: Some(Arc::new(buckets.symbols)),
                         eval_zoom: eval,

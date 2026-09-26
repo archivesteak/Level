@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use level_core::bucket::{BuildSpec, LayerBuild, LayerBuildKind};
 use level_core::symbol::SymbolResources;
-use level_render::{Dash, FillPaint, LinePaint};
+use level_render::{CirclePaint, CircleShadow, Dash, FillPaint, LinePaint};
 use level_style::{
     Color, Diagnostic, EvalContext, LayerKind, LineCap, Palette, Property, PropertyType, Source, Style, StyleError,
     TileSource as StyleTiles,
@@ -122,6 +122,11 @@ pub(crate) enum DrawKind {
     Symbol {
         source: usize,
     },
+    /// Drawn in layer order, unclipped. `per_feature`: the mesh format with per-feature paint.
+    Circle {
+        source: usize,
+        per_feature: bool,
+    },
 }
 
 /// A style layer the runtime draws.
@@ -153,8 +158,8 @@ fn per_feature<T: PropertyType>(property: &Property<T>) -> bool {
 }
 
 impl CompiledStyle {
-    /// Prepares `style`, whose labels build with `symbols` in `language` (`None`: local names). Layers of types the
-    /// runtime doesn't draw yet (circles) and GeoJSON sources are skipped with a log message.
+    /// Prepares `style`, whose labels build with `symbols` in `language` (`None`: local names). Sources the runtime
+    /// doesn't draw yet (GeoJSON) and their layers are skipped with a log message.
     pub fn compile(style: &MapStyle, symbols: &Arc<SymbolResources>, language: Option<&str>) -> Self {
         let document = style.document();
         let palette = Arc::new(document.palette(style.theme()));
@@ -196,7 +201,10 @@ impl CompiledStyle {
             let mut samples_zoom = false;
             let draw = match (&layer.kind, source) {
                 (LayerKind::Background(_), _) => DrawKind::Background,
-                (LayerKind::Fill(_) | LayerKind::Line(_) | LayerKind::Symbol(_), Some(source)) => {
+                (
+                    LayerKind::Fill(_) | LayerKind::Line(_) | LayerKind::Symbol(_) | LayerKind::Circle(_),
+                    Some(source),
+                ) => {
                     let Some(build) = LayerBuild::from_style_layer(index, layer, document.fonts()) else { continue };
                     let draw = match &build.kind {
                         LayerBuildKind::Fill { paint, outline } => DrawKind::Fill {
@@ -206,17 +214,16 @@ impl CompiledStyle {
                         },
                         LayerBuildKind::Line { paint, .. } => DrawKind::Line { source, per_feature: !paint.is_empty() },
                         LayerBuildKind::Symbol(_) => DrawKind::Symbol { source },
+                        LayerBuildKind::Circle { paint, .. } => {
+                            DrawKind::Circle { source, per_feature: !paint.is_empty() }
+                        }
                     };
                     samples_zoom = build.samples_zoom();
                     builds[source].push(build);
                     draw
                 }
-                (LayerKind::Fill(_) | LayerKind::Line(_) | LayerKind::Symbol(_), None) => {
+                (LayerKind::Fill(_) | LayerKind::Line(_) | LayerKind::Symbol(_) | LayerKind::Circle(_), None) => {
                     log::info!("layer {}: its source isn't drawn yet", layer.id);
-                    continue;
-                }
-                (LayerKind::Circle(_), _) => {
-                    log::debug!("layer {}: circle layers aren't drawn yet", layer.id);
                     continue;
                 }
             };
@@ -301,7 +308,43 @@ impl CompiledStyle {
                     dash: dash.filter(|d| d.count > 0 && d.lengths.iter().any(|&l| l > 0.0)),
                 })
             }
-            LayerKind::Symbol(_) | LayerKind::Circle(_) => LayerUniforms::Background([0.0; 4]),
+            LayerKind::Circle(circle) => {
+                let paint = &circle.paint;
+                let shadow = paint.shadow.as_ref().map(|shadow| CircleShadow {
+                    color: eval.color(&shadow.color),
+                    blur: eval.number_or(&shadow.blur, 0.0) as f32,
+                    offset: if per_feature(&shadow.offset) {
+                        [0.0; 2]
+                    } else {
+                        eval.value(&shadow.offset).map(|v| v as f32)
+                    },
+                });
+                let [shadow_color, shadow_blur, shadow_offset] = paint
+                    .shadow
+                    .as_ref()
+                    .map_or([0.0; 3], |shadow| [eval.t(&shadow.color), eval.t(&shadow.blur), eval.t(&shadow.offset)]);
+                LayerUniforms::Circle(CirclePaint {
+                    radius: eval.number(&paint.radius) as f32,
+                    color: eval.color(&paint.color),
+                    opacity: eval.number(&paint.opacity) as f32,
+                    stroke_width: eval.number(&paint.stroke_width) as f32,
+                    stroke_color: eval.color(&paint.stroke_color),
+                    stroke_opacity: eval.number(&paint.stroke_opacity) as f32,
+                    blur: eval.number_or(&paint.blur, 0.0) as f32,
+                    shadow,
+                    t: [
+                        eval.t(&paint.color).max(eval.t(&paint.opacity)),
+                        eval.t(&paint.radius),
+                        eval.t(&paint.stroke_width),
+                        eval.t(&paint.blur),
+                        eval.t(&paint.stroke_color).max(eval.t(&paint.stroke_opacity)),
+                        shadow_color,
+                        shadow_blur,
+                        shadow_offset,
+                    ],
+                })
+            }
+            LayerKind::Symbol(_) => LayerUniforms::Background([0.0; 4]),
         }
     }
 }
@@ -361,6 +404,7 @@ pub(crate) enum LayerUniforms {
         outline: Option<LinePaint>,
     },
     Line(LinePaint),
+    Circle(CirclePaint),
 }
 
 #[cfg(test)]
@@ -387,7 +431,11 @@ mod tests {
           "width": "interpolate(linear, zoom, 12 => class == 'primary' ? 2 : 1, 16 => class == 'primary' ? 8 : 4)",
           "dasharray": [2, 1], "join": "round", "cap": "round" },
         { "id": "hidden", "type": "line", "source": "base", "source_layer": "x", "visible": false },
-        { "id": "pins", "type": "circle", "source": "points" }
+        { "id": "pins", "type": "circle", "source": "points" },
+        { "id": "dots", "type": "circle", "source": "base", "source_layer": "poi",
+          "radius": "interpolate(linear, zoom, 10 => 2, 20 => 12)", "color": "class == 'cafe' ? @water : #ff0000",
+          "opacity": 0.5, "stroke_width": "rank > 10 ? 2 : 1", "stroke_color": "@road", "blur": 0.25,
+          "shadow": { "blur": 2, "offset": [1, 2] }, "sort_key": "rank" }
       ]
     }"##;
 
@@ -418,11 +466,15 @@ mod tests {
                 DrawKind::Fill { source: 0, per_feature: false, outline: Some(false) },
                 DrawKind::Fill { source: 0, per_feature: true, outline: None },
                 DrawKind::Line { source: 0, per_feature: true },
+                DrawKind::Circle { source: 0, per_feature: true },
             ],
-            "hidden and circle layers are skipped"
+            "hidden layers and layers of GeoJSON sources are skipped"
         );
         let build = &c.sources[0].build;
-        assert_eq!(build.layers.len(), 3);
+        assert_eq!(build.layers.len(), 4);
+        let LayerBuildKind::Circle { paint, sort_key } = &build.layers[3].kind else { panic!() };
+        assert!(paint.color.is_some() && paint.stroke_width.is_some() && sort_key.is_some());
+        assert!(paint.radius.is_none() && paint.shadow_offset.is_none(), "only zoom: per frame");
         let LayerBuildKind::Line { style, paint } = &build.layers[2].kind else { panic!() };
         assert_eq!((style.join, style.cap), (GeoJoin::Round, GeoCap::Round));
         assert!(paint.width.is_some() && paint.color.is_none(), "only the width is per feature");
@@ -452,6 +504,17 @@ mod tests {
         assert!((road.t[1] - 0.5625).abs() < 1e-6, "{:?}", road.t);
         assert_eq!(road.dash.map(|d| (d.count, d.lengths[0], d.lengths[1])), Some((2, 2.0, 1.0)));
         assert_eq!(road.color, [1.0; 4]);
+
+        // Circles: the radius follows zoom; the colour and stroke width are per feature (neutral here); the rest,
+        // the shadow included, per frame.
+        let LayerUniforms::Circle(dots) = at(4, 15.0) else { panic!() };
+        assert!((dots.radius - 7.0).abs() < 1e-6);
+        assert_eq!((dots.color, dots.opacity, dots.stroke_width, dots.blur), ([1.0; 4], 0.5, 1.0, 0.25));
+        assert_eq!(dots.stroke_color, [1.0; 4], "@road is white");
+        let shadow = dots.shadow.expect("a shadow");
+        assert_eq!(shadow.color, Color::from_rgba8(0, 0, 0, 0x40).to_array(), "the default colour");
+        assert_eq!((shadow.blur, shadow.offset), (2.0, [1.0, 2.0]));
+        assert_eq!(dots.t, [0.0; 8], "nothing per feature depends on zoom");
     }
 
     #[test]

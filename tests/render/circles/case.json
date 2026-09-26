@@ -1,0 +1,6 @@
+{
+  "description": "Circles with constant paint where four tiles meet (the tile edges cross at the centre): food and drink places as translucent red dots with a white stroke outside the radius and a drop shadow 2 dp down, over blurred orange glows at car parks. Circles crossing the tile edges are whole, and drawn once (no darker doubled shadows or strokes), though the tiles' buffers hold them twice.",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 16.2,
+  "size": [384, 384]
+}

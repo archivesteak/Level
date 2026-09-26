@@ -784,6 +784,8 @@ fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, tile_zoom: u8,
             allocator.prepare(RenderMesh::FillPaint, buckets.fill_paint.vertices, buckets.fill_paint.indices),
             allocator.prepare(RenderMesh::Line, buckets.line.vertices, buckets.line.indices),
             allocator.prepare(RenderMesh::LinePaint, buckets.line_paint.vertices, buckets.line_paint.indices),
+            allocator.prepare(RenderMesh::Circle, buckets.circle.vertices, buckets.circle.indices),
+            allocator.prepare(RenderMesh::CirclePaint, buckets.circle_paint.vertices, buckets.circle_paint.indices),
         ]);
         Ok(BuiltTile { meshes, layers: buckets.layers, symbols, eval_zoom, build: crate::tiles::next_build() })
     })
@@ -1212,6 +1214,14 @@ fn encode(
                     for (eval_zoom, draws) in part_draws(&ready, group, layer.index, Part::Line, split) {
                         if let LayerUniforms::Line(paint) = uniforms(eval_zoom) {
                             layers.push(LayerDraw::Line { group: source as u32, paint, draws });
+                        }
+                    }
+                }
+                DrawKind::Circle { source, .. } => {
+                    let Some(group) = groups.get(source) else { continue };
+                    for (eval_zoom, draws) in part_draws(&ready, group, layer.index, Part::Circle, split) {
+                        if let LayerUniforms::Circle(paint) = uniforms(eval_zoom) {
+                            layers.push(LayerDraw::Circle { group: source as u32, paint, draws });
                         }
                     }
                 }
