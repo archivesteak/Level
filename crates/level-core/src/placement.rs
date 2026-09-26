@@ -49,7 +49,9 @@
 //!    keep their relative order from pass to pass, a pass reproduces every decision of the one before whenever nothing
 //!    moved relative to anything else (a pan): labels only change as they cross the margin. Sorting placed labels by
 //!    id instead would let one that entered later jump ahead of an older one and win a contested spot,
-//! 4. **id**, so ties never depend on tile order, load order or hash order.
+//! 4. **something fixed about the label**, so ties never depend on tile order, load order or hash order. The runtime
+//!    uses the feature's order in its tile, then a hash of what the label shows and where. The id would do for tiles
+//!    that are all there at once, but ids count up as tiles come, so with tiles loading it ranks labels by arrival.
 //!
 //! Obstacles that must always win (markers, the location puck, overlays) go first, with `allow_overlap`. Placement
 //! itself then moves the candidates it is committed to ahead of all others, keeping their order among themselves.

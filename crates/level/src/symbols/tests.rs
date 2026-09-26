@@ -4,8 +4,10 @@
 //!
 //! Checked on every frame of a pan, a fling, a zoom in and out, a rotation and a tilt:
 //! - **no overlap**: no two labels placed by the last pass overlap on screen, text or icon, padding included;
-//! - **no flicker**: while the camera moves, no label is seen (drawn at more than half opacity) or unseen for less than
-//!   400 ms between two changes while it stays well inside the view;
+//! - **no flicker**: while the camera moves, no label is seen (drawn at half opacity or more) or unseen (faded to a
+//!   tenth or less) for under 400 ms between two changes while it stays well inside the view (unless it goes because
+//!   the view left its layer's zoom range: that is the style's call). A label may dim while its neighbours make room
+//!   and come back without going;
 //! - **cost**: a frame's update, placement included, stays within budget.
 
 use std::collections::HashMap;
@@ -59,7 +61,13 @@ impl World {
                 let builder = &mut self.builder;
                 self.tiles.entry((tile.id, eval)).or_insert_with(|| {
                     let id = tile.id;
-                    let path = format!("{}/../../fixtures/openmaptiles/{}/{}/{}.pbf.gz", env!("CARGO_MANIFEST_DIR"), id.z, id.x, id.y);
+                    let path = format!(
+                        "{}/../../fixtures/openmaptiles/{}/{}/{}.pbf.gz",
+                        env!("CARGO_MANIFEST_DIR"),
+                        id.z,
+                        id.x,
+                        id.y
+                    );
                     let gz = std::fs::read(path).ok()?;
                     let mut bytes = Vec::new();
                     flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut bytes).ok()?;
@@ -106,8 +114,7 @@ fn run(world: &mut World, cameras: &[Camera]) -> Stats {
     let mut stats = Stats::default();
     let mut seen: HashMap<u32, Seen> = HashMap::new();
     let rest = cameras.last().copied().into_iter().cycle().take(60);
-    let frames: Vec<(Camera, bool)> =
-        cameras.iter().map(|c| (*c, true)).chain(rest.map(|c| (c, false))).collect();
+    let frames: Vec<(Camera, bool)> = cameras.iter().map(|c| (*c, true)).chain(rest.map(|c| (c, false))).collect();
     for (frame, (camera, moving)) in frames.iter().enumerate() {
         let transform = transform(*camera);
         let covered = world.cover(&transform);
@@ -123,6 +130,7 @@ fn run(world: &mut World, cameras: &[Camera]) -> Stats {
             icons: &world.icons,
             now_ns: frame as u64 * FRAME_NS,
             moving: *moving,
+            loading: false,
         };
         let start = Instant::now();
         symbols.update(&input);
@@ -131,15 +139,20 @@ fn run(world: &mut World, cameras: &[Camera]) -> Stats {
         stats.total_update_us += elapsed;
         stats.frames += 1;
 
-        let shown = shown_shapes(&mut symbols, &input);
+        let placed = label_shapes(&symbols, &input, Parts::Placed);
+        check_overlaps(&placed, frame, "placed", &mut stats.overlaps);
+        let shown = label_shapes(&symbols, &input, Parts::Shown);
         stats.most_shown = stats.most_shown.max(shown.len());
-        check_overlaps(&shown, frame, &mut stats.overlaps);
+        check_overlaps(&shown, frame, "shown", &mut stats.overlaps);
         let viewport = transform.viewport();
-        let inside = |p: [f64; 2]| p[0] > 50.0 && p[1] > 50.0 && p[0] < viewport.width - 50.0 && p[1] < viewport.height - 50.0;
+        let inside =
+            |p: [f64; 2]| p[0] > 50.0 && p[1] > 50.0 && p[0] < viewport.width - 50.0 && p[1] < viewport.height - 50.0;
         let now = input.now_ns;
         let mut opacities = HashMap::new();
+        let layers = Layers::new(&input);
         // Tiles gone whose labels fade out are drawn too.
-        let all: Vec<DrawnTile<'_>> = input.tiles.iter().copied().chain(symbols.leaving.iter().map(Leaving::tile)).collect();
+        let all: Vec<DrawnTile<'_>> =
+            input.tiles.iter().copied().chain(symbols.leaving.iter().map(Leaving::tile)).collect();
         for drawn in &symbols.drawn {
             let Some(tile) = all.iter().find(|t| t.key() == drawn.key()) else { continue };
             let symbol = &tile.symbols().symbols[drawn.symbol as usize];
@@ -153,18 +166,26 @@ fn run(world: &mut World, cameras: &[Camera]) -> Stats {
             });
             (label.tile, label.anchor) = (tile.tile, symbol.anchor);
             let opacity = symbols.placement.opacity(drawn.id, now);
-            opacities.insert(drawn.id, opacity.text.max(opacity.icon));
+            let in_range = layers.placeable(symbol.layer).is_some();
+            opacities.insert(drawn.id, (opacity.text.max(opacity.icon), in_range));
         }
-        // A label no longer drawn (its tile went, or it left the index) is unseen, where it was last.
+        // A label no longer drawn (its tile went, or it left the index) is unseen, where it was last. Seen from half
+        // opacity up, unseen from a tenth down: a label that dims while neighbours make room and comes back hasn't
+        // gone.
         for (id, label) in &mut seen {
             let opacity = opacities.get(id);
-            let visible = opacity.is_some_and(|&o| o > 0.5);
+            let visible = match opacity.map(|&(o, _)| o) {
+                Some(o) if label.visible => o > UNSEEN_OPACITY,
+                Some(o) => o >= SEEN_OPACITY,
+                None => false,
+            };
             if visible != label.visible {
                 label.visible = visible;
                 if *moving && project(&transform, label.tile, label.anchor).is_some_and(inside) {
                     let change = match (visible, opacity) {
                         (true, _) => "seen",
-                        (false, Some(_)) => "hidden",
+                        (false, Some((_, true))) => "hidden",
+                        (false, Some((_, false))) => "left",
                         (false, None) => "gone",
                     };
                     label.changes.push((frame, change));
@@ -173,9 +194,11 @@ fn run(world: &mut World, cameras: &[Camera]) -> Stats {
         }
     }
     // A flicker: a label seen or unseen for less than [`MIN_STEADY_FRAMES`] between two changes, while the camera moved
-    // and the label stayed inside.
+    // and the label stayed inside. A label leaving because the view left its layer's zoom range goes as the style says,
+    // however soon after it came.
     for (id, label) in &seen {
-        if label.changes.windows(2).any(|pair| pair[1].0 - pair[0].0 < MIN_STEADY_FRAMES) {
+        let quick = |pair: &[(usize, &str)]| pair[1].0 - pair[0].0 < MIN_STEADY_FRAMES && pair[1].1 != "left";
+        if label.changes.windows(2).any(quick) {
             let kind = if label.line { "line" } else { "point" };
             stats.flickers.push(format!("label {id} ({kind}, layer {}) changed at {:?}", label.layer, label.changes));
         }
@@ -186,7 +209,7 @@ fn run(world: &mut World, cameras: &[Camera]) -> Stats {
 
 /// A label through a run: where it was last drawn, whether the user sees it (at more than half opacity), and the
 /// frames where that changed while the camera moved and the label was well inside the view: seen, hidden (by
-/// placement) or gone (no longer drawn).
+/// placement), left (its layer's zoom range) or gone (no longer drawn).
 struct Seen {
     tile: WrappedTileId,
     anchor: [f32; 2],
@@ -199,9 +222,25 @@ struct Seen {
 /// The shortest a label may be seen, or unseen between being seen, while it stays in view: 400 ms. Shorter reads as a
 /// blink; a label that comes and goes slower than this is the map making room, which zooming and turning must do.
 const MIN_STEADY_FRAMES: usize = 24;
+/// A label is seen once its opacity reaches this, and unseen once it falls to [`UNSEEN_OPACITY`].
+const SEEN_OPACITY: f32 = 0.5;
+const UNSEEN_OPACITY: f32 = 0.1;
 
-/// The collision shapes of every symbol the last pass placed, at the frame's camera: (id, boxes, circles).
-fn shown_shapes(symbols: &mut MapSymbols, input: &FrameInput<'_>) -> Vec<(u32, Vec<CollisionBox>, Vec<CollisionCircle>)> {
+/// Which parts of labels to find the shapes of.
+#[derive(Clone, Copy, PartialEq)]
+enum Parts {
+    /// What the last pass placed (for collision).
+    Placed,
+    /// What is shown now (the targets opacity fades toward, after the show delay and holds).
+    Shown,
+}
+
+/// The collision shapes of the labels' `parts` at the frame's camera: (id, boxes, circles).
+fn label_shapes(
+    symbols: &MapSymbols,
+    input: &FrameInput<'_>,
+    parts: Parts,
+) -> Vec<(u32, Vec<CollisionBox>, Vec<CollisionCircle>)> {
     let layers = Layers::new(input);
     let mut out = Vec::new();
     let placed: HashMap<u32, Placed> = symbols
@@ -211,18 +250,27 @@ fn shown_shapes(symbols: &mut MapSymbols, input: &FrameInput<'_>) -> Vec<(u32, V
         .filter(|(_, r)| !r.duplicate)
         .map(|(e, r)| (e.id, *r))
         .collect();
+    let all: Vec<DrawnTile<'_>> =
+        input.tiles.iter().copied().chain(symbols.leaving.iter().map(Leaving::tile)).collect();
     let mut blends = Blends::default();
     for drawn in &symbols.drawn {
-        let Some(result) = placed.get(&drawn.id) else { continue };
-        if !(result.text || result.icon) {
+        let (text, icon, variant) = match parts {
+            Parts::Placed => {
+                let Some(result) = placed.get(&drawn.id) else { continue };
+                (result.text, result.icon, result.variant)
+            }
+            Parts::Shown => {
+                let shown = symbols.placement.shown(drawn.id, input.now_ns);
+                (shown.text, shown.icon, symbols.placement.variant(drawn.id))
+            }
+        };
+        if !(text || icon) {
             continue;
         }
-        let Some((index, tile)) = input.tiles.iter().enumerate().find(|(_, t)| t.key() == drawn.key()) else {
-            continue;
-        };
+        let Some((index, tile)) = all.iter().enumerate().find(|(_, t)| t.key() == drawn.key()) else { continue };
         let tile_symbols = tile.symbols();
         let symbol = &tile_symbols.symbols[drawn.symbol as usize];
-        let Some(layer) = layers.placeable(symbol.layer) else { continue };
+        let Some(layer) = layers.get(symbol.layer) else { continue };
         if layer.allow_overlap || layer.ignore_placement {
             continue;
         }
@@ -230,21 +278,15 @@ fn shown_shapes(symbols: &mut MapSymbols, input: &FrameInput<'_>) -> Vec<(u32, V
         let mut shapes = Shapes::default();
         let mut paths = PathCache::default();
         let place = Place { input, area: area(input), tile, tile_index: index as u32, symbol, layer, values: &values };
-        let Some(found) = collision_shapes(&mut shapes, &mut paths, &place)
-        else {
-            continue;
-        };
+        let Some(found) = collision_shapes(&mut shapes, &mut paths, &place) else { continue };
         let mut boxes = Vec::new();
         let mut circles = Vec::new();
-        if result.icon && let Some(icon) = found.icon {
+        if icon && let Some(icon) = found.icon {
             boxes.push(icon);
         }
-        if result.text {
+        if text {
             match found.text {
-                Some(TextShape::Boxes(range)) => {
-                    let variant = result.variant.unwrap_or(0);
-                    boxes.push(shapes.boxes[range][variant]);
-                }
+                Some(TextShape::Boxes(range)) => boxes.push(shapes.boxes[range][variant.unwrap_or(0)]),
                 Some(TextShape::Circles(range)) => circles.extend_from_slice(&shapes.circles[range]),
                 None => {}
             }
@@ -266,15 +308,20 @@ fn shrunk(b: &CollisionBox) -> CollisionBox {
     CollisionBox::new([b.min[0] + 0.01, b.min[1] + 0.01], [b.max[0] - 0.01, b.max[1] - 0.01])
 }
 
-fn check_overlaps(shown: &[(u32, Vec<CollisionBox>, Vec<CollisionCircle>)], frame: usize, out: &mut Vec<String>) {
-    for (i, (a, a_boxes, a_circles)) in shown.iter().enumerate() {
-        for (b, b_boxes, b_circles) in &shown[i + 1..] {
+fn check_overlaps(
+    labels: &[(u32, Vec<CollisionBox>, Vec<CollisionCircle>)],
+    frame: usize,
+    what: &str,
+    out: &mut Vec<String>,
+) {
+    for (i, (a, a_boxes, a_circles)) in labels.iter().enumerate() {
+        for (b, b_boxes, b_circles) in &labels[i + 1..] {
             let hit = a_boxes.iter().any(|x| b_boxes.iter().any(|y| shrunk(x).intersects(&shrunk(y))))
                 || a_boxes.iter().any(|x| b_circles.iter().any(|c| shrunk(x).intersects_circle(&shrink(c))))
                 || b_boxes.iter().any(|x| a_circles.iter().any(|c| shrunk(x).intersects_circle(&shrink(c))))
                 || a_circles.iter().any(|x| b_circles.iter().any(|y| shrink(x).intersects(&shrink(y))));
             if hit && out.len() < 20 {
-                out.push(format!("frame {frame}: labels {a} and {b} overlap"));
+                out.push(format!("frame {frame}: {what} labels {a} and {b} overlap"));
             }
         }
     }
@@ -409,13 +456,20 @@ fn points_along_lines_are_where_walking_finds_them() {
     }
 }
 
-/// Explains the flickers of a zoom: for every label that changes, which placed labels its shapes hit then. Run with
-/// `--ignored --nocapture` when a flicker needs looking into.
+/// Explains flickers: for every label whose shown state changes, which shown and which placed labels its shapes hit
+/// then. Run with `--ignored --nocapture` when a flicker needs looking into. `LEVEL_EXPLAIN` picks the motion (`zoom`,
+/// `zoom-out`, `tilt`, else the rotation); `LEVEL_TRACE=<id>` also prints that label's state every frame.
 #[test]
 #[ignore = "diagnostics"]
 fn explain_flickers() {
     let mut world = World::new(&MapStyle::light());
-    let cameras = path(at(13.2), at(17.4), 150, |t| t);
+    let cameras = match std::env::var("LEVEL_EXPLAIN").as_deref() {
+        Ok("zoom") => path(at(13.2), at(17.4), 150, |t| t),
+        Ok("zoom-out") => path(at(17.4), at(13.2), 150, |t| t),
+        Ok("tilt") => path(at(15.3), at(15.3).with_pitch(55.0).with_bearing(-40.0), 120, |t| t),
+        _ => path(at(15.3), at(15.3).with_bearing(120.0), 120, |t| t),
+    };
+    let traced: Option<u32> = std::env::var("LEVEL_TRACE").ok().and_then(|v| v.parse().ok());
     let mut symbols = MapSymbols::default();
     let mut last: HashMap<u32, bool> = HashMap::new();
     for (frame, camera) in cameras.iter().enumerate() {
@@ -433,50 +487,84 @@ fn explain_flickers() {
             icons: &world.icons,
             now_ns: frame as u64 * FRAME_NS,
             moving: true,
+            loading: false,
         };
         symbols.update(&input);
+        if let Some(id) = traced {
+            let candidate = symbols.entries.iter().zip(symbols.placement.results()).find(|(e, _)| e.id == id);
+            let opacity = symbols.placement.opacity(id, input.now_ns);
+            let shown = symbols.placement.shown(id, input.now_ns);
+            println!(
+                "trace frame {frame} z{:.2} b{:.0}: candidate {:?}, drawn {}, waiting {:?}, shown {shown:?}, opacity {opacity:?}",
+                camera.zoom,
+                camera.bearing,
+                candidate.map(|(_, r)| (r.text, r.icon, r.committed, r.offscreen)),
+                symbols.drawn.iter().any(|d| d.id == id),
+                symbols.waiting.get(&id),
+            );
+        }
         let layers = Layers::new(&input);
-        let shown = shown_shapes(&mut symbols, &input);
+        let shown = label_shapes(&symbols, &input, Parts::Shown);
+        let placed_shapes = label_shapes(&symbols, &input, Parts::Placed);
         let mut blends = Blends::default();
-        for (index, entry) in symbols.entries.iter().enumerate() {
-            let placed = symbols.placement.is_placed(entry.id);
-            let was = last.insert(entry.id, placed);
-            if was.is_none_or(|was| was == placed) {
+        for (index, (entry, result)) in symbols.entries.iter().zip(symbols.placement.results()).enumerate() {
+            let visible = symbols.placement.shown(entry.id, input.now_ns);
+            let is_shown = visible.text || visible.icon;
+            let was = last.insert(entry.id, is_shown);
+            if was.is_none_or(|was| was == is_shown) {
                 continue;
             }
+            let placed = result.text || result.icon;
+            let committed = result.committed;
             let tile = &input.tiles[entry.tile as usize];
             let symbol = &tile.symbols().symbols[entry.symbol as usize];
             let Some(layer) = layers.get(symbol.layer) else { continue };
             let values = layer.values(tile.symbols(), symbol.values, tile.eval_zoom, &mut blends, &input);
             let mut shapes = Shapes::default();
             let mut paths = PathCache::default();
-            let place =
-                Place { input: &input, area: area(&input), tile, tile_index: entry.tile, symbol, layer, values: &values };
+            let place = Place {
+                input: &input,
+                area: area(&input),
+                tile,
+                tile_index: entry.tile,
+                symbol,
+                layer,
+                values: &values,
+            };
             let found = collision_shapes(&mut shapes, &mut paths, &place);
-            let hits: Vec<u32> = shown
-                .iter()
-                .filter(|(id, boxes, circles)| {
-                    *id != entry.id
-                        && (shapes.boxes.iter().any(|b| boxes.iter().any(|o| b.intersects(o)))
-                            || shapes.boxes.iter().any(|b| circles.iter().any(|c| b.intersects_circle(c)))
-                            || shapes.circles.iter().any(|c| boxes.iter().any(|b| b.intersects_circle(c)))
-                            || shapes.circles.iter().any(|c| circles.iter().any(|o| c.intersects(o))))
-                })
-                .map(|(id, ..)| *id)
-                .collect();
+            let hits = |labels: &[(u32, Vec<CollisionBox>, Vec<CollisionCircle>)]| -> Vec<(u32, u32, bool)> {
+                labels
+                    .iter()
+                    .filter(|(id, boxes, circles)| {
+                        *id != entry.id
+                            && (shapes.boxes.iter().any(|b| boxes.iter().any(|o| b.intersects(o)))
+                                || shapes.boxes.iter().any(|b| circles.iter().any(|c| b.intersects_circle(c)))
+                                || shapes.circles.iter().any(|c| boxes.iter().any(|b| b.intersects_circle(c)))
+                                || shapes.circles.iter().any(|c| circles.iter().any(|o| c.intersects(o))))
+                    })
+                    .map(|(id, ..)| {
+                        let layer = symbols.entries.iter().find(|e| e.id == *id).map_or(u32::MAX, |e| e.layer);
+                        let committed = symbols
+                            .entries
+                            .iter()
+                            .zip(symbols.placement.results())
+                            .any(|(e, r)| e.id == *id && r.committed);
+                        (*id, layer, committed)
+                    })
+                    .collect()
+            };
             let anchor = project(&transform, tile.tile, symbol.anchor);
             println!(
-                "frame {frame} z{:.2}: label {} (layer {}, tile {}/{}/{} eval {}, candidate {index}) {} at {anchor:?}; \
-                 shapes {}; hits {hits:?}",
+                "frame {frame} z{:.2} b{:.0}: label {} (layer {}, candidate {index}) {} (placed {placed}, committed \
+                 {committed}) at {anchor:?}; shapes {}; hits shown {:?}, placed {:?}",
                 camera.zoom,
+                camera.bearing,
                 entry.id,
                 symbol.layer,
-                tile.tile.id.z,
-                tile.tile.id.x,
-                tile.tile.id.y,
-                tile.eval_zoom,
-                if placed { "shown" } else { "hidden" },
+                if is_shown { "SHOWN" } else { "HIDDEN" },
                 found.is_some(),
+                hits(&shown),
+                hits(&placed_shapes),
             );
         }
     }
@@ -521,6 +609,7 @@ fn profile_run(world: &mut World, cameras: &[Camera]) -> [u128; 5] {
             icons: &world.icons,
             now_ns: frame as u64 * FRAME_NS,
             moving: true,
+            loading: false,
         };
         let start = Instant::now();
         symbols.sync_index(&input.tiles);
@@ -530,8 +619,10 @@ fn profile_run(world: &mut World, cameras: &[Camera]) -> [u128; 5] {
         let live = tiles.len();
         tiles.extend(leaving.iter().map(Leaving::tile));
         let layers = Layers::new(&input);
+        let motion =
+            frame.checked_sub(1).map_or_else(Motion::default, |f| Motion::between(&cameras[f], camera, FRAME_NS));
         let layered = Instant::now();
-        symbols.place(&input, &tiles[..live], &tiles[live..], &layers);
+        symbols.place(&input, &tiles[..live], &tiles[live..], &layers, motion, false);
         let placed = Instant::now();
         symbols.draw(&input, &tiles, &layers);
         let drawn = Instant::now();
@@ -548,6 +639,61 @@ fn profile_run(world: &mut World, cameras: &[Camera]) -> [u128; 5] {
         }
     }
     totals
+}
+
+/// The labels shown once a view whose tiles come one a frame, in `order`, has settled: (tile, symbol) pairs.
+fn settled_labels(world: &mut World, camera: Camera, order: &[usize]) -> Vec<(TileId, u32)> {
+    let transform = transform(camera);
+    let covered = world.cover(&transform);
+    let mut symbols = MapSymbols::default();
+    let frames = order.len() + 60;
+    let mut shown = Vec::new();
+    for frame in 0..frames {
+        let arrived: Vec<usize> = order.iter().copied().take(frame + 1).collect();
+        let tiles: Vec<DrawnTile<'_>> = arrived
+            .iter()
+            .filter_map(|&i| {
+                let (tile, eval) = covered[i];
+                DrawnTile::new(0, tile, world.tiles.get(&(tile.id, eval))?.as_ref()?)
+            })
+            .collect();
+        let input = FrameInput {
+            transform: &transform,
+            style: &world.style,
+            palette: &world.style.palette,
+            tiles,
+            icons: &world.icons,
+            now_ns: frame as u64 * FRAME_NS,
+            moving: false,
+            loading: arrived.len() < order.len(),
+        };
+        symbols.update(&input);
+        if frame + 1 == frames {
+            for drawn in &symbols.drawn {
+                let visible = symbols.placement.shown(drawn.id, input.now_ns);
+                if visible.text || visible.icon {
+                    shown.push((drawn.tile.id, drawn.symbol));
+                }
+            }
+        }
+    }
+    shown.sort_unstable_by_key(|&(tile, symbol)| (tile.z, tile.x, tile.y, symbol));
+    shown
+}
+
+#[test]
+fn the_same_view_gets_the_same_labels_whatever_order_its_tiles_come_in() {
+    let mut world = World::new(&MapStyle::light());
+    let camera = at(15.6);
+    let count = world.cover(&transform(camera)).len();
+    assert!(count >= 4, "{count} tiles");
+    let forward: Vec<usize> = (0..count).collect();
+    let backward: Vec<usize> = (0..count).rev().collect();
+    let interleaved: Vec<usize> = (0..count).step_by(2).chain((1..count).step_by(2)).collect();
+    let first = settled_labels(&mut world, camera, &forward);
+    assert!(first.len() > 20, "{} labels", first.len());
+    assert_eq!(first, settled_labels(&mut world, camera, &backward));
+    assert_eq!(first, settled_labels(&mut world, camera, &interleaved));
 }
 
 #[test]

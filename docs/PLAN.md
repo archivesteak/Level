@@ -579,6 +579,55 @@ Snapshot lvl_snapshot_request(engine, {w, h, scale, style, theme, camera, source
   - A panic hook logs the message.
 - **Bad tiles.** A tile that fails to decode is logged, marked bad for the session, and drawn from its parent.
 
+### 4.13 What apps control
+
+Level draws the map; the app decides what goes on it and how it looks. Everything here is in the Rust `Map` API and
+mirrored in C, Kotlin and Swift (§4.11), so an app changes the map from its own language. Level ships defaults (Noto
+Sans, Level Light, a default puck) only as fallbacks, and never hard-codes a marker shape or a font.
+
+**Markers** are the app's own points, added, updated and removed one call each. Each is one of two kinds.
+
+- **Icon marker.** The engine draws an icon: any bitmap, SVG, vector paths, or a Compose or SwiftUI view that the SDK
+  renders to an image. It can be tinted (SDF icons), scaled, faded, and rotated with the map or the screen. It is
+  drawn in the map's own frame, so it never lags, and hundreds cost almost nothing.
+- **View marker.** The app's own live view (any composable, any SwiftUI or UIKit view), with its own animation,
+  gestures and accessibility. The engine positions it every frame (below).
+
+Both kinds share these options.
+- Position, anchor (which point of the content sits on the position, such as bottom-centre for a pin), offset,
+  z-order and visibility.
+- `blocks_labels` (on by default): labels keep clear of the marker. It is placed as an obstacle before any label.
+- Optional `collision` with a priority: a marker that overlaps one of higher priority fades out (decluttering).
+
+Taps on icon markers arrive as `MarkerClick` events. View markers get their own touches, and a drag that starts on
+one still pans the map.
+
+**Frame-exact view markers.** Each map's camera controller is shared by the host's thread and the GPU thread, behind
+a lock.
+- Touches, gestures and camera calls apply at once, on the host's thread. `camera()`, `project` and `unproject` are
+  exact and synchronous.
+- The GPU thread ticks the controller to each frame's vsync time. Ticking is idempotent for a given time, so
+  whichever thread ticks first advances it.
+- When the host lays out its UI frame for vsync time T, it asks for the view markers' layout at T. That is the same
+  camera the engine draws frame T with.
+- On the devices, we measure any remaining offset between the map's layer (SurfaceView, `CAMetalLayer`) and the UI
+  layer, and correct it by presentation time if it shows.
+
+**Runtime API.**
+
+| Area | Calls |
+|---|---|
+| Camera | jump, ease, fly, fit bounds or points (with padding), padding, constraints (zoom, bounds, pitch), gestures on/off, cancel; project, unproject, visible bounds |
+| Events | `CameraChanged(reason)`, `CameraIdle`, `Click` and `LongPress` (position, coordinate, the interactive layers' features there, the marker there), `MarkerClick` |
+| Style | add or remove a layer or source, set a layer property, set a filter, set GeoJSON data |
+| Feature state | set or remove state per (source, feature id) |
+| Queries | rendered features at a point or in a box, for chosen layers |
+| Location | set the location (coordinate, accuracy, heading); the puck uses the app's icons, or the default |
+| Resources | fonts; icons from bitmaps, SVG, vector paths, or views rendered to images |
+
+Style edits are validated on the calling thread, against the handle's own copy of the style, and return the same
+errors a style document would. The GPU thread then applies the same edit to its copy.
+
 ---
 
 ## 5. Libraries (latest versions, checked 2026-09-24)
@@ -735,7 +784,11 @@ Every milestone ends with something you can run. The riskiest part, Rust drawing
 - The camera API: ease, fly, fit, padding and constraints.
 - GeoJSON sources with clustering, circle layers, feature state with transitions.
 - Queries and click events, the location puck, snapshots, accessibility hooks and attributions.
-- *Done when:* the demo app's samples all work, and a side-by-side feel check against Google Maps on the Pixel passes.
+- Markers, icon and view kind, with frame-exact view markers, and the whole runtime API of §4.13 in C, Kotlin and
+  Swift.
+- *Done when:* the demo app's samples all work (including markers built from the app's own composables and SwiftUI
+  views), every §4.13 call works from Kotlin and Swift, and a side-by-side feel check against Google Maps on the Pixel
+  passes.
 
 **L5: Android SDK preview + HazardGrid Android on Level**
 - The Compose API is finished, with KDoc and demo samples.

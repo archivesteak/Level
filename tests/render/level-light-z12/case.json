@@ -1,5 +1,5 @@
 {
-  "description": "Level Light at z12.5: the city from z12 tiles, thin roads under one physical px faded by their width, minzoom-limited layers (buildings, paths) absent.",
+  "description": "Level Light at z12.5: the city from z12 tiles, thin roads under one physical px faded by their width, minzoom-limited layers (buildings, paths, street names) absent; neighbourhood names in spaced capitals.",
   "builtin": "level-light",
   "tile_corner": [12, 652, 1465],
   "zoom": 12.5,

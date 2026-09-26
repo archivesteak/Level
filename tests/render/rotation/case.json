@@ -1,5 +1,5 @@
 {
-  "description": "Level Light turned 30° clockwise: tiles cover the rotated view, clipping and antialiasing hold at an angle.",
+  "description": "Level Light turned 30° clockwise: tiles cover the rotated view, clipping and antialiasing hold at an angle; labels stay upright, street names read left to right along their streets.",
   "builtin": "level-light",
   "tile_corner": [14, 2609, 5860],
   "zoom": 15,

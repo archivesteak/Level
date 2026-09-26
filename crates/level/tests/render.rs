@@ -102,7 +102,8 @@ struct CasePath {
 
 /// `#rrggbb` or `#rrggbbaa` as RGBA bytes.
 fn hex(color: &str) -> Result<[u8; 4], String> {
-    let digits = color.strip_prefix('#').filter(|d| d.len() == 6 || d.len() == 8).ok_or(format!("bad colour {color}"))?;
+    let digits =
+        color.strip_prefix('#').filter(|d| d.len() == 6 || d.len() == 8).ok_or(format!("bad colour {color}"))?;
     let byte = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).map_err(|e| format!("bad colour {color}: {e}"));
     Ok([byte(0)?, byte(2)?, byte(4)?, if digits.len() == 8 { byte(6)? } else { 255 }])
 }

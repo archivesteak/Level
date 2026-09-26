@@ -25,11 +25,13 @@
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use level_core::bucket::EXTENT;
 use level_core::placement::{
-    Candidate, CollisionBox, CollisionCircle, CrossTileIndex, Placement, Shape, SymbolOpacity, TileSymbol,
+    Candidate, CollisionBox, CollisionCircle, CollisionGrid, CrossTileIndex, MIN_SHOWN_NS, Placement, SHOW_DELAY_NS,
+    Shape, SymbolOpacity, TileSymbol,
 };
 use level_core::symbol::{SymbolFeatureValues, SymbolIcon, SymbolText, TileSymbols};
 use level_geo::{Camera, DVec2, MercatorPoint, Transform, WrappedTileId};
@@ -49,6 +51,16 @@ mod tests;
 
 /// Placement runs at most this often while the camera pans.
 const PLACEMENT_INTERVAL_NS: u64 = 100_000_000;
+/// How far ahead a label about to show must still fit while the camera zooms, turns or tilts: its show delay and its
+/// first stretch on screen (see [`MapSymbols::look_ahead`]).
+const LOOK_AHEAD_NS: u64 = SHOW_DELAY_NS + MIN_SHOWN_NS;
+/// The look-ahead checks this many cameras, evenly spread (about 80 ms apart): labels passing each other quicker than
+/// that at the camera's speed would slip between them.
+const LOOK_AHEAD_STEPS: u64 = 8;
+/// How long a label that wouldn't fit ahead waits before it is a candidate again.
+const WAIT_NS: u64 = 100_000_000;
+/// How long new labels wait for the view's tiles to arrive (see [`MapSymbols::update`]).
+const VIEW_WAIT_NS: u64 = 500_000_000;
 /// A line label turns over once it points this far past vertical, and back once it's this far on the other side.
 const UPRIGHT_HYSTERESIS: f64 = 10.0 * PI / 180.0;
 /// Line labels collide as circles this far apart, in radii.
@@ -100,6 +112,8 @@ pub(crate) struct FrameInput<'a> {
     pub now_ns: u64,
     /// The camera is moving (a gesture, an animation or momentum).
     pub moving: bool,
+    /// Tiles the view needs are still on their way.
+    pub loading: bool,
 }
 
 /// An indexed tile: its build, its symbols and their cross-tile ids.
@@ -155,6 +169,42 @@ struct Pass {
     size: [f64; 2],
 }
 
+/// How fast the camera zooms, turns and tilts, per nanosecond: what moves labels relative to each other.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Motion {
+    zoom: f64,
+    bearing: f64,
+    pitch: f64,
+}
+
+impl Motion {
+    /// From the camera a frame ago to this one.
+    fn between(from: &Camera, to: &Camera, elapsed_ns: u64) -> Self {
+        if elapsed_ns == 0 {
+            return Self::default();
+        }
+        let t = elapsed_ns as f64;
+        // The short way round.
+        let turn = (to.bearing - from.bearing + 540.0).rem_euclid(360.0) - 180.0;
+        Self { zoom: (to.zoom - from.zoom) / t, bearing: turn / t, pitch: (to.pitch - from.pitch) / t }
+    }
+
+    fn is_still(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Where the camera will be `ahead_ns` from now if it keeps moving so.
+    fn ahead(&self, camera: &Camera, ahead_ns: u64) -> Camera {
+        let t = ahead_ns as f64;
+        Camera {
+            zoom: camera.zoom + self.zoom * t,
+            bearing: camera.bearing + self.bearing * t,
+            pitch: camera.pitch + self.pitch * t,
+            ..*camera
+        }
+    }
+}
+
 /// One map's labels and icons: placement state, and the quads of the last frame.
 #[derive(Default)]
 pub(crate) struct MapSymbols {
@@ -166,6 +216,15 @@ pub(crate) struct MapSymbols {
     last_pass: Option<Pass>,
     /// Tiles changed since the last pass.
     stale: bool,
+    /// The last frame's camera and time, for the camera's [`Motion`].
+    last_frame: Option<(Camera, u64)>,
+    /// Labels that wouldn't have fit a moment later when they were about to show, and until when they aren't
+    /// candidates (see [`MapSymbols::look_ahead`]).
+    waiting: FxHashMap<u32, u64>,
+    /// Since when the view's tiles have been loading, if they are.
+    loading_since: Option<u64>,
+    /// The last pass held new labels back while the view loaded.
+    held: bool,
     drawn: Vec<Drawn>,
     /// Line labels drawn turned over (to read left to right), by id.
     flipped: FxHashMap<u32, bool>,
@@ -177,6 +236,8 @@ pub(crate) struct MapSymbols {
     entries: Vec<Entry>,
     /// Scratch.
     unsorted: Vec<Entry>,
+    /// Scratch: a label's tie from its copy nearest the view's zoom, by id: (distance, finer first, tie).
+    ties: FxHashMap<u32, (u8, u8, u32)>,
     order: Vec<(u128, u32)>,
     shapes: Shapes,
     /// Shapes of labels fading out without a candidate, to see whether they can still be seen.
@@ -185,12 +246,16 @@ pub(crate) struct MapSymbols {
     stretch: Vec<([f64; 2], f64)>,
     paths: PathCache,
     sorted: Vec<(u64, AtlasPage, QuadInstance)>,
+    /// Look-ahead scratch: shapes and projected lines at a camera ahead, and a grid of them.
+    ahead_shapes: Shapes,
+    ahead_paths: PathCache,
+    ahead_grid: CollisionGrid,
 }
 
 impl MapSymbols {
-    /// Whether labels are still settling: a pass is due, or labels are fading.
+    /// Whether labels are still settling: a pass is due, labels are fading, or new ones wait for the view's tiles.
     pub fn is_settling(&self, now_ns: u64) -> bool {
-        self.stale || self.placement.is_fading(now_ns)
+        self.stale || self.held || self.placement.is_fading(now_ns)
     }
 
     /// Forgets every tile and label (a new style).
@@ -212,6 +277,20 @@ impl MapSymbols {
         let viewport = input.transform.viewport();
         let size = [viewport.width, viewport.height];
         let camera = *input.transform.camera();
+        let motion = match self.last_frame {
+            Some((last, time)) if input.moving => Motion::between(&last, &camera, input.now_ns.saturating_sub(time)),
+            _ => Motion::default(),
+        };
+        self.last_frame = Some((camera, input.now_ns));
+        // While the view's tiles arrive, new labels wait for them (for at most `VIEW_WAIT_NS`), so they start from the
+        // whole view rather than from whichever tile came first: the same view ends up with the same labels, whatever
+        // order its tiles came in. Labels already shown carry on.
+        match (input.loading, self.loading_since) {
+            (true, None) => self.loading_since = Some(input.now_ns),
+            (false, _) => self.loading_since = None,
+            (true, Some(_)) => {}
+        }
+        let holding = self.loading_since.is_some_and(|since| input.now_ns < since.saturating_add(VIEW_WAIT_NS));
         let due = match self.last_pass {
             None => true,
             Some(pass) => {
@@ -227,14 +306,16 @@ impl MapSymbols {
                     || camera.pitch != 0.0
                     || pass.camera.padding != camera.padding;
                 self.stale
+                    || (self.held && !holding)
                     || (moved && (reshaped || !input.moving))
                     || (moved && input.now_ns.saturating_sub(pass.time_ns) >= PLACEMENT_INTERVAL_NS)
             }
         };
         if due {
-            self.place(input, &tiles[..live], &tiles[live..], &layers);
+            self.place(input, &tiles[..live], &tiles[live..], &layers, motion, holding);
             self.last_pass = Some(Pass { time_ns: input.now_ns, camera, size });
             self.stale = false;
+            self.held = holding;
         }
         self.draw(input, &tiles, &layers);
         drop(tiles);
@@ -255,7 +336,8 @@ impl MapSymbols {
     /// children when zooming in, and the other way round). Builds no longer drawn are kept as [`Leaving`] tiles.
     fn sync_index(&mut self, tiles: &[DrawnTile<'_>]) {
         let drawn: HashMap<(u32, WrappedTileId), u64> = tiles.iter().map(|t| ((t.source, t.tile), t.build)).collect();
-        let gone: Vec<(u32, WrappedTileId)> = self.indexed.keys().filter(|key| !drawn.contains_key(key)).copied().collect();
+        let gone: Vec<(u32, WrappedTileId)> =
+            self.indexed.keys().filter(|key| !drawn.contains_key(key)).copied().collect();
         for tile in tiles {
             let key = (tile.source, tile.tile);
             if let Some(old) = self.indexed.get(&key) {
@@ -298,15 +380,33 @@ impl MapSymbols {
         }
     }
 
-    /// A placement pass over every symbol of every drawn tile (`tiles`). What the last pass drew that has no candidate
-    /// now, because its tile is gone (`leaving` holds it) or its layer left its zoom range, is drawn on where it was
-    /// while it fades out.
-    fn place(&mut self, input: &FrameInput<'_>, tiles: &[DrawnTile<'_>], leaving: &[DrawnTile<'_>], layers: &Layers<'_>) {
+    /// A placement pass over every symbol of every drawn tile (`tiles`), with the camera moving so (`motion`); while
+    /// `holding`, only labels already shown are candidates (new ones wait for the view's tiles). What the last pass
+    /// drew that has no candidate now, because its tile is gone (`leaving` holds it) or its layer left its zoom range,
+    /// is drawn on where it was while it fades out.
+    fn place(
+        &mut self,
+        input: &FrameInput<'_>,
+        tiles: &[DrawnTile<'_>],
+        leaving: &[DrawnTile<'_>],
+        layers: &Layers<'_>,
+        motion: Motion,
+        holding: bool,
+    ) {
         let transform = input.transform;
         let ideal_zoom = transform.camera().zoom.floor();
         let viewport = transform.viewport();
         let margin = f64::from(self.placement.margin());
         let area = [-margin, -margin, viewport.width + margin, viewport.height + margin];
+        let now = input.now_ns;
+        // Labels wait only while the camera zooms, turns or tilts.
+        if motion.is_still() {
+            self.waiting.clear();
+        } else {
+            self.waiting.retain(|_, until| *until > now);
+        }
+        // Where the zoom will be once a label about to show has had its first stretch on screen.
+        let zoom_ahead = motion.ahead(transform.camera(), LOOK_AHEAD_NS).zoom;
         // Every symbol that could be placed, with its shapes at this camera (in tile order: the order doesn't matter
         // yet, and shapes left out needn't be sorted).
         self.unsorted.clear();
@@ -319,16 +419,27 @@ impl MapSymbols {
             let symbols = tile.symbols();
             for (symbol_index, symbol) in symbols.symbols.iter().enumerate() {
                 let Some(layer) = layers.placeable(symbol.layer) else { continue };
+                let id = indexed.ids[symbol_index];
+                if self.waiting.contains_key(&id) {
+                    continue;
+                }
+                if holding {
+                    let shown = self.placement.shown(id, now);
+                    if !(shown.text || shown.icon) {
+                        continue;
+                    }
+                }
                 let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
                 let tile_index = tile_index as u32;
                 let place = Place { input, area, tile, tile_index, symbol, layer, values: &values };
                 let Some(shapes) = collision_shapes(&mut self.shapes, &mut self.paths, &place) else { continue };
-                let id = indexed.ids[symbol_index];
                 self.unsorted.push(Entry {
+                    leaving: !layer.range.contains(&zoom_ahead),
                     layer: symbol.layer,
                     sort_key: symbol.sort_key,
                     placed_since: self.placement.placed_since(id).unwrap_or(u64::MAX),
                     id,
+                    tie: tie(tile.tile, symbol),
                     zoom_distance: distance,
                     tile: tile_index,
                     symbol: symbol_index as u32,
@@ -336,8 +447,21 @@ impl MapSymbols {
                 });
             }
         }
-        // Topmost layer first, then sort key, labels shown longest, id; the same label from the tile nearest the view's
-        // zoom first; ties (none but the same label twice in tiles equally far from the view's zoom) in tile order.
+        // A label in tiles of two zooms (a fallback parent and its child) ranks as its copy nearest the view's zoom,
+        // with its copies side by side. Tiles of one zoom never share labels.
+        if tiles.iter().any(|t| t.tile.id.z != tiles[0].tile.id.z) {
+            self.ties.clear();
+            for entry in &self.unsorted {
+                let copy = (entry.zoom_distance, u8::MAX - tiles[entry.tile as usize].tile.id.z, entry.tie);
+                self.ties.entry(entry.id).and_modify(|best| *best = (*best).min(copy)).or_insert(copy);
+            }
+            for entry in &mut self.unsorted {
+                entry.tie = self.ties[&entry.id].2;
+            }
+        }
+        // Labels staying first, then topmost layer, sort key, labels shown longest, tie; the same label from the tile
+        // nearest the view's zoom first; ties (none but the same label twice in tiles equally far from the view's
+        // zoom) in tile order.
         self.order.clear();
         self.order.extend(self.unsorted.iter().enumerate().map(|(i, e)| (e.priority(), i as u32)));
         self.order.sort_unstable();
@@ -365,6 +489,9 @@ impl MapSymbols {
             })
             .collect();
         self.placement.place(&candidates, [viewport.width as f32, viewport.height as f32], input.now_ns);
+        if !motion.is_still() {
+            self.look_ahead(input, tiles, layers, area, motion, &mut blends);
+        }
         let results = self.placement.results();
         let previous = std::mem::take(&mut self.drawn);
         // The candidates placed or still visible (the others stay hidden until the next pass).
@@ -405,6 +532,147 @@ impl MapSymbols {
                 self.drawn.push(drawn);
             }
         }
+    }
+
+    /// While the camera zooms, turns or tilts, labels slide into each other, and a label that has just come must go
+    /// again if it meets one shown longer or ranked higher: a blink. So a label the pass placed that isn't shown yet
+    /// (it is waiting out its show delay) is checked where the camera will be if it keeps moving so, at
+    /// [`LOOK_AHEAD_STEPS`] instants up to the end of its first [`MIN_SHOWN_NS`] on screen, against the labels shown
+    /// now and the arrivals ranked above it. One that would collide, no longer fit its line while still in view, leave
+    /// with its layer's zoom range, or leave its tile's layout (a line label above the level the zoom is heading
+    /// for) by then [waits](Self::waiting) for [`WAIT_NS`] instead of showing, and blocks nothing meanwhile; labels
+    /// already shown are never held back.
+    fn look_ahead(
+        &mut self,
+        input: &FrameInput<'_>,
+        tiles: &[DrawnTile<'_>],
+        layers: &Layers<'_>,
+        area: [f64; 4],
+        motion: Motion,
+        blends: &mut Blends,
+    ) {
+        let now = input.now_ns;
+        // (entry, text, icon, arriving, reach): the parts shown now, or placed and on their way, and how far from its
+        // anchor its shapes reach (px, now; a label's size hardly changes in a look-ahead).
+        let mut labels = Vec::new();
+        for (index, (entry, result)) in self.entries.iter().zip(self.placement.results()).enumerate() {
+            if result.duplicate {
+                continue;
+            }
+            let shown = self.placement.shown(entry.id, now);
+            let (text, icon, arriving) = if shown.text || shown.icon {
+                (shown.text, shown.icon, false)
+            } else if result.text || result.icon {
+                (result.text, result.icon, true)
+            } else {
+                continue;
+            };
+            let tile = &tiles[entry.tile as usize];
+            let symbol = &tile.symbols().symbols[entry.symbol as usize];
+            let Some(anchor) = project(input.transform, tile.tile, symbol.anchor) else { continue };
+            labels.push((index, text, icon, arriving, self.shapes.reach(&entry.shapes, anchor)));
+        }
+        if !labels.iter().any(|l| l.3) {
+            return;
+        }
+        let camera = *input.transform.camera();
+        let viewport = *input.transform.viewport();
+        let [x0, y0, x1, y1] = area.map(|v| v as f32);
+        // Arrivals would go again as soon as they came if the camera is leaving their layer's zoom range, or zooming out
+        // below their line's level (the tile is laid out again without them, or replaced by its parent).
+        let lowest = camera.zoom.min(motion.ahead(&camera, LOOK_AHEAD_NS).zoom).floor();
+        let mut late: FxHashSet<u32> = labels
+            .iter()
+            .filter(|l| l.3)
+            .map(|l| &self.entries[l.0])
+            .filter(|entry| {
+                let symbol = &tiles[entry.tile as usize].symbols().symbols[entry.symbol as usize];
+                entry.leaving || symbol.line.as_ref().is_some_and(|line| lowest < f64::from(line.level))
+            })
+            .map(|entry| entry.id)
+            .collect();
+        let mut arrivals: Vec<([f64; 2], f64)> = Vec::new();
+        for step in 1..=LOOK_AHEAD_STEPS {
+            let ahead_ns = LOOK_AHEAD_NS * step / LOOK_AHEAD_STEPS;
+            let transform = Transform::new(motion.ahead(&camera, ahead_ns), viewport);
+            let ahead = FrameInput { transform: &transform, tiles: Vec::new(), ..*input };
+            self.ahead_grid.reset(CollisionBox::new([x0, y0], [x1, y1]));
+            self.ahead_paths.clear();
+            // Where the arrivals will be: a label shown now matters only if it comes within reach of one.
+            arrivals.clear();
+            for &(index, .., reach) in labels.iter().filter(|l| l.3) {
+                let entry = &self.entries[index];
+                let tile = &tiles[entry.tile as usize];
+                let anchor = project(&transform, tile.tile, tile.symbols().symbols[entry.symbol as usize].anchor);
+                if let Some(anchor) = anchor.filter(|_| !late.contains(&entry.id)) {
+                    arrivals.push((anchor, reach));
+                }
+            }
+            if arrivals.is_empty() {
+                continue;
+            }
+            // Those shown first, then arrivals in placement order.
+            for arriving in [false, true] {
+                for &(index, text, icon, _, reach) in labels.iter().filter(|l| l.3 == arriving) {
+                    let entry = &self.entries[index];
+                    if late.contains(&entry.id) {
+                        continue;
+                    }
+                    let tile = &tiles[entry.tile as usize];
+                    let symbols = tile.symbols();
+                    let symbol = &symbols.symbols[entry.symbol as usize];
+                    if !arriving {
+                        let Some(at) = project(&transform, tile.tile, symbol.anchor) else { continue };
+                        // A quarter more reach, for sizes that grow with the zoom.
+                        let near = |&(a, r): &([f64; 2], f64)| (at[0] - a[0]).hypot(at[1] - a[1]) <= 1.25 * (reach + r);
+                        if !arrivals.iter().any(near) {
+                            continue;
+                        }
+                    }
+                    let Some(layer) = layers.placeable(symbol.layer) else { continue };
+                    let values = layer.values(symbols, symbol.values, tile.eval_zoom, blends, input);
+                    let place =
+                        Place { input: &ahead, area, tile, tile_index: entry.tile, symbol, layer, values: &values };
+                    self.ahead_shapes.clear();
+                    let Some(found) = collision_shapes(&mut self.ahead_shapes, &mut self.ahead_paths, &place) else {
+                        // Gone from view by then: nothing to meet. Still in view, it no longer fits its line.
+                        let [x, y] = project(&transform, tile.tile, symbol.anchor).unwrap_or([f64::NAN; 2]);
+                        if arriving && x >= area[0] && y >= area[1] && x <= area[2] && y <= area[3] {
+                            late.insert(entry.id);
+                        }
+                        continue;
+                    };
+                    let mut boxes = Vec::new();
+                    let mut circles: &[CollisionCircle] = &[];
+                    if icon && let Some(b) = found.icon {
+                        boxes.push(b);
+                    }
+                    if text {
+                        match &found.text {
+                            Some(TextShape::Boxes(range)) => {
+                                let variant = self.placement.variant(entry.id).unwrap_or(0);
+                                boxes.extend(self.ahead_shapes.boxes[range.clone()].get(variant).copied());
+                            }
+                            Some(TextShape::Circles(range)) => circles = &self.ahead_shapes.circles[range.clone()],
+                            None => {}
+                        }
+                    }
+                    let grid = &mut self.ahead_grid;
+                    if arriving
+                        && !layer.allow_overlap
+                        && (boxes.iter().any(|b| grid.hits_box(b)) || circles.iter().any(|c| grid.hits_circle(c)))
+                    {
+                        late.insert(entry.id);
+                        continue;
+                    }
+                    if !layer.ignore_placement {
+                        boxes.iter().for_each(|b| grid.insert_box(b));
+                        circles.iter().for_each(|c| grid.insert_circle(c));
+                    }
+                }
+            }
+        }
+        self.waiting.extend(late.into_iter().map(|id| (id, now + WAIT_NS)));
     }
 
     /// The frame's quads: every symbol the last pass placed or is fading out, at the current camera.
@@ -471,7 +739,17 @@ impl MapSymbols {
                     Some(SymbolText::Line { glyphs, width_em }) if !layer.map_aligned => {
                         let bounds = straight_bounds(*width_em, f64::from(values.text_size));
                         let glyphs = &symbols.glyphs[glyphs.start as usize..glyphs.end as usize];
-                        draw_straight_text(&mut out, order | 1, anchor, 0.0, symbol.slant, glyphs, bounds, &values, opacity);
+                        draw_straight_text(
+                            &mut out,
+                            order | 1,
+                            anchor,
+                            0.0,
+                            symbol.slant,
+                            glyphs,
+                            bounds,
+                            &values,
+                            opacity,
+                        );
                     }
                     Some(SymbolText::Line { glyphs, width_em }) => {
                         if let Some((path, segment)) = &line {
@@ -522,10 +800,14 @@ fn page_rank(page: AtlasPage) -> (u8, u16) {
 /// A symbol in a placement pass.
 #[derive(Clone)]
 struct Entry {
+    /// The camera is leaving its layer's zoom range: it goes soon anyway, so it yields to every label that stays.
+    leaving: bool,
     layer: u32,
     sort_key: f32,
     placed_since: u64,
     id: u32,
+    /// Breaks ties between labels otherwise equal (see [`tie`]).
+    tie: u32,
     zoom_distance: u8,
     tile: u32,
     symbol: u32,
@@ -533,20 +815,41 @@ struct Entry {
     shapes: EntryShapes,
 }
 
+/// Ranks labels otherwise equal, the same way whatever order their tiles came in: the feature's order in its tile
+/// first (MapLibre GL places a layer's symbols in feature order, and tile producers often order features by
+/// importance), then a number from what the label shows and where it is on the map. (Cross-tile ids count up as tiles
+/// come, so they would rank labels by their tiles' arrival.)
+fn tie(tile: WrappedTileId, symbol: &level_core::symbol::Symbol) -> u32 {
+    let feature = u16::try_from(symbol.feature).unwrap_or(u16::MAX);
+    let size = tile.id.mercator_size();
+    let origin = tile.mercator_origin();
+    // To about a centimetre on the ground.
+    let world =
+        |origin: f64, v: f32| ((origin + f64::from(v) * size / f64::from(EXTENT)) * f64::from(1u32 << 31)) as i64;
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write_u32(symbol.layer);
+    hasher.write_u64(symbol.key);
+    hasher.write_i64(world(origin.x, symbol.anchor[0]));
+    hasher.write_i64(world(origin.y, symbol.anchor[1]));
+    // The high bits: Fx mixes upwards.
+    (u32::from(feature) << 16) | (hasher.finish() >> 48) as u32
+}
+
 impl Entry {
-    /// The placement order as one number, smallest first: topmost layer, sort key, placed longest (the pass it was
-    /// placed since; one placed since pass 2³² or later ranks as never placed, which takes over two years of passes
-    /// at 60 Hz), id, and the tile's distance from the view's zoom.
+    /// The placement order as one number, smallest first: staying before [leaving](Self::leaving), topmost layer, sort
+    /// key, placed longest (the pass it was placed since; one placed since pass 2³² or later ranks as never placed,
+    /// which takes over two years of passes at 60 Hz), [tie](Self::tie), and the tile's distance from the view's zoom.
     fn priority(&self) -> u128 {
         let layer = u16::MAX - u16::try_from(self.layer).unwrap_or(u16::MAX);
         // `f32::total_cmp`'s order as unsigned bits.
         let bits = self.sort_key.to_bits();
         let sort_key = if bits >> 31 == 1 { !bits } else { bits | 1 << 31 };
         let since = u32::try_from(self.placed_since).unwrap_or(u32::MAX);
-        (u128::from(layer) << 104)
+        (u128::from(self.leaving) << 120)
+            | (u128::from(layer) << 104)
             | (u128::from(sort_key) << 72)
             | (u128::from(since) << 40)
-            | (u128::from(self.id) << 8)
+            | (u128::from(self.tie) << 8)
             | u128::from(self.zoom_distance)
     }
 }
@@ -574,6 +877,25 @@ impl Shapes {
     fn clear(&mut self) {
         self.boxes.clear();
         self.circles.clear();
+    }
+
+    /// How far a symbol's shapes (here) reach from its anchor, in px.
+    fn reach(&self, shapes: &EntryShapes, [x, y]: [f64; 2]) -> f64 {
+        let from = |p: [f32; 2]| (f64::from(p[0]) - x).hypot(f64::from(p[1]) - y);
+        let corners = |b: &CollisionBox| {
+            [[b.min[0], b.min[1]], [b.max[0], b.min[1]], [b.min[0], b.max[1]], [b.max[0], b.max[1]]]
+                .into_iter()
+                .map(from)
+                .fold(0.0, f64::max)
+        };
+        let text = match &shapes.text {
+            Some(TextShape::Boxes(range)) => self.boxes[range.clone()].iter().map(corners).fold(0.0, f64::max),
+            Some(TextShape::Circles(range)) => {
+                self.circles[range.clone()].iter().map(|c| from(c.center) + f64::from(c.radius)).fold(0.0, f64::max)
+            }
+            None => 0.0,
+        };
+        text.max(shapes.icon.as_ref().map_or(0.0, corners))
     }
 }
 
@@ -780,7 +1102,12 @@ fn collision_shapes(shapes: &mut Shapes, paths: &mut PathCache, place: &Place<'_
             let extra = values.background.as_ref().map_or([0.0; 2], |b| b.padding.map(f64::from));
             let [x0, y0, x1, y1] = straight_bounds(*width_em, size);
             let start = shapes.boxes.len();
-            shapes.boxes.push(turned_box([x0 - extra[0], y0 - extra[1], x1 + extra[0], y1 + extra[1]], 0.0, padding, anchor));
+            shapes.boxes.push(turned_box(
+                [x0 - extra[0], y0 - extra[1], x1 + extra[0], y1 + extra[1]],
+                0.0,
+                padding,
+                anchor,
+            ));
             Some(TextShape::Boxes(start..shapes.boxes.len()))
         }
         Some(SymbolText::Line { width_em, .. }) => {
@@ -973,13 +1300,7 @@ struct LineText<'a> {
 /// `reach` before the anchor (or further) to `reach` past it, with the anchor, each with its signed distance along the
 /// line (ascending), and at least one segment each way. Zero-length segments are left out. False if the line ends
 /// sooner either way.
-fn stretch(
-    path: &[[f64; 2]],
-    segment: usize,
-    anchor: [f64; 2],
-    reach: f64,
-    out: &mut Vec<([f64; 2], f64)>,
-) -> bool {
+fn stretch(path: &[[f64; 2]], segment: usize, anchor: [f64; 2], reach: f64, out: &mut Vec<([f64; 2], f64)>) -> bool {
     out.clear();
     // Backwards from the anchor (reversed below), then forwards.
     let mut from = anchor;
@@ -1092,7 +1413,8 @@ impl<'s> Layers<'s> {
             let Some(style_layer) = document.layers().get(compiled.index as usize) else { continue };
             let LayerKind::Symbol(symbol) = &style_layer.kind else { continue };
             let mut frame = LayerFrame::new(symbol, &cx, zoom);
-            frame.in_range = zoom >= compiled.min_zoom && zoom < compiled.max_zoom;
+            frame.range = compiled.min_zoom..compiled.max_zoom;
+            frame.in_range = frame.range.contains(&zoom);
             layers.insert(compiled.index, frame);
         }
         Self { layers }
@@ -1112,6 +1434,8 @@ impl<'s> Layers<'s> {
 /// A symbol layer's values this frame, where they're the same for every feature.
 struct LayerFrame<'s> {
     symbol: &'s SymbolLayer,
+    /// The zooms it is shown at.
+    range: std::ops::Range<f64>,
     /// The zoom is in the layer's range: its symbols are placed. Outside it, those drawn fade out.
     in_range: bool,
     zoom: f64,
@@ -1196,6 +1520,7 @@ impl<'s> LayerFrame<'s> {
         };
         Self {
             symbol,
+            range: f64::NEG_INFINITY..f64::INFINITY,
             in_range: true,
             zoom,
             map_aligned,
@@ -1224,7 +1549,22 @@ impl<'s> LayerFrame<'s> {
             let [a, b] = samples.map(|c| c.resolve(colors));
             a.lerp(b, t).to_array()
         };
-        let FeatureT { text_size, text_color, text_opacity, halo_color, halo_width, halo_blur, icon_size, icon_color, icon_opacity, background_color, background_radius, shadow_color, shadow_blur, shadow_offset } = t;
+        let FeatureT {
+            text_size,
+            text_color,
+            text_opacity,
+            halo_color,
+            halo_width,
+            halo_blur,
+            icon_size,
+            icon_color,
+            icon_opacity,
+            background_color,
+            background_radius,
+            shadow_color,
+            shadow_blur,
+            shadow_offset,
+        } = t;
         let SymbolFeatureValues {
             text_size: fs,
             padding,
@@ -1291,7 +1631,8 @@ impl<'s> LayerFrame<'s> {
                     shadow.blur = mix(*b, shadow_blur);
                 }
                 if let Some([lower, upper]) = fso {
-                    shadow.offset = [mix([lower[0], upper[0]], shadow_offset), mix([lower[1], upper[1]], shadow_offset)];
+                    shadow.offset =
+                        [mix([lower[0], upper[0]], shadow_offset), mix([lower[1], upper[1]], shadow_offset)];
                 }
             }
         }

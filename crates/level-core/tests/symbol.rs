@@ -73,7 +73,7 @@ fn street_names_follow_their_streets() {
     let mut by_path: HashMap<(u32, u32), Vec<[f32; 2]>> = HashMap::new();
     for symbol in &symbols.symbols {
         let Some(SymbolText::Line { glyphs, width_em }) = &symbol.text else { panic!("{symbol:?}") };
-        let Some(SymbolLine { path, segment }) = &symbol.line else { panic!("{symbol:?}") };
+        let Some(SymbolLine { path, segment, .. }) = &symbol.line else { panic!("{symbol:?}") };
         assert_eq!(symbol.icon, None);
         let [x, y] = symbol.anchor;
         assert!((0.0..EXTENT as f32).contains(&x) && (0.0..EXTENT as f32).contains(&y), "{:?}", symbol.anchor);
@@ -215,6 +215,38 @@ fn over_zoomed_tiles_space_labels_by_screen_px() {
     // The same tile shown at z16 is 4× larger, so its streets fit more labels 250 dp apart.
     let at_16 = build(&spec, &downtown(), 14, 16.0).symbols.symbols.len();
     assert!(at_16 > at_14 * 2, "{at_14} at z14, {at_16} at z16");
+}
+
+#[test]
+fn street_names_keep_their_places_as_the_tile_is_laid_out_for_higher_zooms() {
+    let resources = resources();
+    let spec = spec(STREETS, &resources);
+    // (text, anchor, level) of every street name laid out for zoom levels 14 to 16.
+    let names = |zoom: f64| -> Vec<(u64, [f32; 2], u8)> {
+        let symbols = build(&spec, &downtown(), 14, zoom).symbols;
+        symbols.symbols.iter().map(|s| (s.key, s.anchor, s.line.as_ref().expect("a line label").level)).collect()
+    };
+    let levels = [names(14.0), names(15.0), names(16.0)];
+    let has = |labels: &[(u64, [f32; 2], u8)], key: u64, at: [f32; 2]| {
+        labels.iter().any(|&(k, a, _)| k == key && distance(a, at) < 0.01)
+    };
+    for (i, labels) in levels.iter().enumerate() {
+        let zoom = 14 + i as u8;
+        for &(key, at, level) in labels {
+            assert!((14..=zoom).contains(&level), "{at:?} at z{zoom}: level {level}");
+            // It is in every layout from its level up, and in none below.
+            for (j, other) in levels.iter().enumerate() {
+                let other_zoom = 14 + j as u8;
+                assert_eq!(
+                    has(other, key, at),
+                    other_zoom >= level,
+                    "{at:?} (level {level}) in the z{other_zoom} layout"
+                );
+            }
+        }
+    }
+    // Every label of a level is in the next one up, which adds more.
+    assert!(levels[0].len() >= 10 && levels[1].len() > levels[0].len() && levels[2].len() > levels[1].len());
 }
 
 #[test]

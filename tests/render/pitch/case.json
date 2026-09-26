@@ -1,5 +1,5 @@
 {
-  "description": "Level Light tilted 45° and turned 20°: coarser tiles towards the horizon, lines keep their screen width, tile seams stay closed.",
+  "description": "Level Light tilted 45° and turned 20°: coarser tiles towards the horizon, lines keep their screen width, tile seams stay closed; labels stay upright and flat to the screen, street names along their projected streets.",
   "builtin": "level-light",
   "tile_corner": [14, 2609, 5860],
   "zoom": 14.5,

@@ -1,7 +1,8 @@
 //! What the engine tests and the render tests share: the fixture tiles, a headless engine on WARP, and PNG files.
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use level::{
     Engine, EngineConfig, FetchCompletion, FetchRequest, FetchResult, Fetcher, GpuOptions, Image, MapStyle, RequestId,
@@ -39,12 +40,38 @@ impl Fetcher for Fixtures {
     fn cancel(&self, _id: RequestId) {}
 }
 
-/// An engine on the software adapter.
-pub fn engine(fetcher: Arc<dyn Fetcher>) -> Engine {
+/// Whose turn it is on WARP: one engine at a time.
+///
+/// WARP (Windows' software adapter) compiles pixel shaders on a thread pool its devices share, and its compiler can
+/// crash the process (an access violation in `d3d10warp!PixelJitProgram::ClassifyVars`) when several devices compile at
+/// once: about one run in three of the engine tests did, running in parallel, once labels were drawn; none did serially.
+/// It's WARP's race (one engine keeps one device for all its maps, and real GPUs don't run WARP), but tests must be
+/// reliable, so they take turns.
+static WARP: Mutex<()> = Mutex::new(());
+
+/// An engine on the software adapter; it has WARP to itself while it lives.
+pub struct TestEngine {
+    // Dropped before the turn ends: fields drop in order.
+    engine: Engine,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Deref for TestEngine {
+    type Target = Engine;
+
+    fn deref(&self) -> &Engine {
+        &self.engine
+    }
+}
+
+/// An engine on the software adapter, once no other test's engine is using it.
+pub fn engine(fetcher: Arc<dyn Fetcher>) -> TestEngine {
+    // A test that failed while holding the turn has dropped its engine all the same.
+    let turn = WARP.lock().unwrap_or_else(PoisonError::into_inner);
     let mut config = EngineConfig::new(fetcher);
     config.gpu = GpuOptions { force_software: true, ..GpuOptions::default() };
     config.worker_threads = 2;
-    Engine::new(config)
+    TestEngine { engine: Engine::new(config), _turn: turn }
 }
 
 /// Built-in style `name` (`styles/<name>.jsonc`) with its TileJSON source pointed at the fixtures.

@@ -1,5 +1,5 @@
 {
-  "description": "Level Light at z16.5, past the source's z14: z14 tiles over-zoomed (the source's per-feature paint samples zoom, so they're rebuilt for z16), wide roads with round joins and caps, building outlines, rail hatching.",
+  "description": "Level Light at z16.5, past the source's z14: z14 tiles over-zoomed (the source's per-feature paint samples zoom, so they're rebuilt for z16), wide roads with round joins and caps, building outlines, rail hatching; POI names, and street names spaced for z16.",
   "builtin": "level-light",
   "tile_corner": [15, 5217, 11721],
   "zoom": 16.5,

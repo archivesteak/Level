@@ -243,6 +243,11 @@ pub struct SymbolLine {
     pub path: Range<u32>,
     /// The anchor is on the segment from `path[segment]` to `path[segment + 1]`.
     pub segment: u32,
+    /// The lowest zoom level the tile is laid out for whose labels include this one: its anchor is on that level's
+    /// lattice (see `Lattice`) and every level's above. Laid out again for a zoom level below it, the tile no longer
+    /// has this label, so a runtime zooming out can tell which labels are about to go. The tile's own zoom for
+    /// `line_center` labels, which stay put.
+    pub level: u8,
 }
 
 /// A symbol's text.
@@ -393,8 +398,11 @@ pub(crate) struct SymbolScratch {
     line_shape: LineLabelShape,
     pending: Vec<PendingGlyph>,
     anchors: Vec<LineAnchor>,
-    /// A line's anchors at the tile's own zoom, when it is laid out for a higher one.
-    tile_anchors: Vec<LineAnchor>,
+    /// Each anchor's level ([`SymbolLine::level`]).
+    anchor_levels: Vec<u8>,
+    /// A line label at each zoom level from the tile's up to the one laid out for, and a line's anchors at one.
+    levels: Vec<LevelFit>,
+    level_anchors: Vec<LineAnchor>,
     line: Vec<[f64; 2]>,
     /// Icon names looked up while building a layer: their id and size, if registered. Saves locking the icon atlas
     /// for every feature.
@@ -410,7 +418,9 @@ impl Default for SymbolScratch {
             line_shape: LineLabelShape::new(),
             pending: Vec::new(),
             anchors: Vec::new(),
-            tile_anchors: Vec::new(),
+            anchor_levels: Vec::new(),
+            levels: Vec::new(),
+            level_anchors: Vec::new(),
             line: Vec::new(),
             icons: FxHashMap::default(),
         }
@@ -727,20 +737,27 @@ impl Builder {
                     };
                     let (label_length, em) = measure(&cx, units_per_px);
                     let max_angle = layout.max_angle.eval(&cx).to_radians();
-                    // The anchors' lattice here and at the tile's own zoom (the same when the tile isn't over-zoomed).
-                    let tile_cx = cx.with_zoom(f64::from(tile_zoom));
+                    // The anchors' lattice at each zoom level from the tile's own up to this one (see `Lattice`), with
+                    // the label's length, em and bend there: the last is this level's.
                     let tile_upp = f64::from(EXTENT) / TILE_PX;
+                    let tile_cx = cx.with_zoom(f64::from(tile_zoom));
                     let (tile_length, tile_em) = measure(&tile_cx, tile_upp);
                     let base = layout.spacing.eval(&tile_cx) * tile_upp;
                     let start = tile_length / 2.0 + LINE_START_EM * tile_em;
-                    let over_zoomed = units_per_px < tile_upp;
-                    let lattice = Lattice::new(
-                        base,
-                        base * units_per_px / tile_upp,
-                        widened(layout.spacing.eval(&cx) * units_per_px, label_length),
-                        start,
-                    );
-                    let tile_lattice = Lattice::new(base, base, widened(base, tile_length), start);
+                    let top = (zoom.floor().clamp(0.0, 255.0) as u8).max(tile_zoom);
+                    scratch.levels.clear();
+                    for level in tile_zoom..=top {
+                        let (level_cx, upp) = if level == top {
+                            (cx, units_per_px)
+                        } else {
+                            (cx.with_zoom(f64::from(level)), tile_upp / f64::from(level - tile_zoom).exp2())
+                        };
+                        let (length, em) = if level == top { (label_length, em) } else { measure(&level_cx, upp) };
+                        let spacing = widened(layout.spacing.eval(&level_cx) * upp, length);
+                        let Some(lattice) = Lattice::new(base, base * upp / tile_upp, spacing, start) else { break };
+                        let max_angle = layout.max_angle.eval(&level_cx).to_radians();
+                        scratch.levels.push(LevelFit { level, lattice, length, em, max_angle });
+                    }
                     let closed = geom_type == GeomType::Polygon;
                     let mut any = false;
                     for ring in &self.rings {
@@ -755,32 +772,85 @@ impl Builder {
                             continue;
                         }
                         scratch.anchors.clear();
+                        scratch.anchor_levels.clear();
                         match placement {
                             SymbolPlacement::LineCenter => {
-                                center_anchor(&scratch.line, label_length, em, max_angle, &mut scratch.anchors)
+                                center_anchor(&scratch.line, label_length, em, max_angle, &mut scratch.anchors);
+                                scratch.anchor_levels.resize(scratch.anchors.len(), tile_zoom);
                             }
                             _ => {
-                                let (Some(lattice), Some(tile_lattice)) = (lattice, tile_lattice) else { continue };
+                                let levels = &scratch.levels;
+                                let (Some(first), Some(here)) = (levels.first(), levels.last()) else { continue };
                                 let line = &scratch.line;
-                                let continued = line_anchors(line, &lattice, label_length, em, max_angle, &mut scratch.anchors);
+                                // The lattice's anchors here, each with its level: the lowest whose lattice has it
+                                // (and every one's above).
+                                here.anchors(line, &mut scratch.anchors);
+                                scratch.anchor_levels.resize(scratch.anchors.len(), here.level);
+                                for fit in levels.iter().rev().skip(1) {
+                                    scratch.level_anchors.clear();
+                                    fit.anchors(line, &mut scratch.level_anchors);
+                                    let mut lower = false;
+                                    for (anchor, level) in scratch.anchors.iter().zip(&mut scratch.anchor_levels) {
+                                        let there = scratch
+                                            .level_anchors
+                                            .iter()
+                                            .any(|a| distance(a.point, anchor.point) < 0.01);
+                                        if *level == fit.level + 1 && there {
+                                            *level = fit.level;
+                                            lower = true;
+                                        }
+                                    }
+                                    if !lower {
+                                        break;
+                                    }
+                                }
                                 // A line with no room on the lattice at the tile's own zoom gets one label in its
-                                // middle, if it fits there: at every zoom the tile is laid out for, so that label keeps
-                                // its place while the lattice fills in around it.
-                                let crowded = if over_zoomed {
-                                    scratch.tile_anchors.clear();
-                                    line_anchors(line, &tile_lattice, tile_length, tile_em, max_angle, &mut scratch.tile_anchors);
-                                    scratch.tile_anchors.is_empty()
-                                } else {
+                                // middle, from the lowest level it fits at up, so it keeps its place while the lattice
+                                // fills in around it. Where it and a lattice anchor would crowd each other (within
+                                // half a step at the level where both are first), the one there first stays and the
+                                // other never comes; so every layout agrees on each.
+                                let crowded = if levels.len() == 1 {
                                     scratch.anchors.is_empty()
+                                } else {
+                                    scratch.level_anchors.clear();
+                                    first.anchors(line, &mut scratch.level_anchors);
+                                    scratch.level_anchors.is_empty()
                                 };
-                                if crowded && !continued {
-                                    let before = scratch.anchors.len();
-                                    center_anchor(line, label_length, em, max_angle, &mut scratch.anchors);
-                                    if let Some(&middle) = scratch.anchors.get(before) {
-                                        let clear = lattice.step / 2.0;
-                                        scratch.anchors.truncate(before);
-                                        scratch.anchors.retain(|a| distance(a.point, middle.point) >= clear);
+                                let middle = (crowded && !continues(line))
+                                    .then(|| {
+                                        levels.iter().find_map(|fit| {
+                                            scratch.level_anchors.clear();
+                                            center_anchor(
+                                                line,
+                                                fit.length,
+                                                fit.em,
+                                                fit.max_angle,
+                                                &mut scratch.level_anchors,
+                                            );
+                                            scratch.level_anchors.first().map(|&anchor| (anchor, fit.level))
+                                        })
+                                    })
+                                    .flatten();
+                                if let Some((middle, from)) = middle {
+                                    let near = |anchor: &LineAnchor, level: u8| {
+                                        let step = levels[usize::from(level - first.level)].lattice.step;
+                                        distance(anchor.point, middle.point) < step / 2.0
+                                    };
+                                    let mut pairs = scratch.anchors.iter().zip(&scratch.anchor_levels);
+                                    if !pairs.any(|(anchor, &level)| level < from && near(anchor, from)) {
+                                        let mut kept = 0;
+                                        for i in 0..scratch.anchors.len() {
+                                            let (anchor, level) = (scratch.anchors[i], scratch.anchor_levels[i]);
+                                            if level < from || !near(&anchor, level) {
+                                                scratch.anchors[kept] = anchor;
+                                                scratch.anchor_levels[kept] = level;
+                                                kept += 1;
+                                            }
+                                        }
+                                        scratch.anchors.truncate(kept);
+                                        scratch.anchor_levels.truncate(kept);
                                         scratch.anchors.insert(0, middle);
+                                        scratch.anchor_levels.insert(0, from);
                                     }
                                 }
                             }
@@ -792,7 +862,7 @@ impl Builder {
                         let path_start = symbols.paths.len() as u32;
                         symbols.paths.extend(scratch.line.iter().map(|&[x, y]| [x as f32, y as f32]));
                         let path = path_start..symbols.paths.len() as u32;
-                        for anchor in &scratch.anchors {
+                        for (anchor, &level) in scratch.anchors.iter().zip(&scratch.anchor_levels) {
                             symbols.symbols.push(Symbol {
                                 layer: layer.layer,
                                 key: 0,
@@ -800,7 +870,7 @@ impl Builder {
                                 sort_key: 0.0,
                                 feature: index as u32,
                                 slant: 0.0,
-                                line: Some(SymbolLine { path: path.clone(), segment: anchor.segment }),
+                                line: Some(SymbolLine { path: path.clone(), segment: anchor.segment, level }),
                                 text: line_text.clone(),
                                 icon,
                                 values: None,
@@ -1032,6 +1102,11 @@ fn widened(spacing: f64, label_length: f64) -> f64 {
     if spacing - label_length < spacing / 4.0 { label_length + spacing / 4.0 } else { spacing }
 }
 
+/// Whether a line comes from outside the tile (it continues a neighbour's).
+fn continues(line: &[[f64; 2]]) -> bool {
+    !in_tile(line[0]) || line[0][0] == 0.0 || line[0][1] == 0.0
+}
+
 /// Anchors on `lattice` along `line`, for a label `label_length` long with `em` tile units per em that may bend at
 /// most `max_angle` radians within any 1 em. Returns whether the line comes from outside the tile.
 fn line_anchors(
@@ -1042,10 +1117,28 @@ fn line_anchors(
     max_angle: f64,
     out: &mut Vec<LineAnchor>,
 ) -> bool {
-    let continued = !in_tile(line[0]) || line[0][0] == 0.0 || line[0][1] == 0.0;
+    let continued = continues(line);
     let offset = if continued { lattice.continued } else { lattice.start }.rem_euclid(lattice.step);
     resample(line, offset, lattice.step, label_length, em, max_angle, false, out);
     continued
+}
+
+/// A line label at one zoom level the tile may be laid out for: that level's lattice, and the label's length, em and
+/// bend limit there (tile units, radians).
+#[derive(Clone, Copy, Debug)]
+struct LevelFit {
+    level: u8,
+    lattice: Lattice,
+    length: f64,
+    em: f64,
+    max_angle: f64,
+}
+
+impl LevelFit {
+    /// The line's anchors on this level's lattice.
+    fn anchors(&self, line: &[[f64; 2]], out: &mut Vec<LineAnchor>) {
+        line_anchors(line, &self.lattice, self.length, self.em, self.max_angle, out);
+    }
 }
 
 /// Places anchors `spacing` apart starting at distance `offset` along the line, keeping those inside the tile where

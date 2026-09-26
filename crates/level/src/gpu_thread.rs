@@ -18,18 +18,18 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use level_core::bucket::{BuildSpec, Builder, Part};
+use level_core::symbol::{SymbolResources, lock_atlas};
 use level_geo::{
     Camera, CameraController, CubicBezier, DVec2, Easing, PlatformGesture, Pointer, TileCoverOptions, TileId,
     TouchEvent, TouchKind, Transform, Viewport,
 };
-use level_core::symbol::{SymbolResources, lock_atlas};
 use level_render::{
     Acquired, AtlasPage, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image,
-    LayerDraw, MapRenderer, MeshKind as RenderMesh, OffscreenTarget, PageWrite, Pipelines, SurfaceTarget, SymbolAtlases,
-    SymbolFrame, TILE_EXTENT, TileDraw,
+    LayerDraw, MapRenderer, MeshKind as RenderMesh, OffscreenTarget, PageWrite, Pipelines, SurfaceTarget,
+    SymbolAtlases, SymbolFrame, TILE_EXTENT, TileDraw,
 };
-use level_text::IconKind;
 use level_style::Palette;
+use level_text::IconKind;
 use parking_lot::Mutex;
 
 use crate::clock;
@@ -756,6 +756,7 @@ fn place_symbols(state: &mut MapState, resources: &SymbolResources, frame_time_n
         icons: &icons,
         now_ns: frame_time_ns,
         moving: state.controller.is_animating() || state.controller.is_gesture_active(),
+        loading: !state.sources.iter().all(|s| s.resolved.is_some() && s.complete),
     };
     let fading = state.symbols.update(&input);
     drop(icons);
