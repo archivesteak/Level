@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use level::{
-    BackendChoice, Camera, DVec2, EdgeInsets, Engine, EngineConfig, Event, FetchCompletion, FetchRequest, FetchResult,
+    BackendChoice, Camera, DVec2, EdgeInsets, Engine, EngineConfig, FetchCompletion, FetchRequest, FetchResult,
     Fetcher, FrameClock, GesturePhase, GpuOptions, IconImage, LngLat, Map, MapStyle, PlatformGesture, Pointer,
     RequestId, SurfaceSource, TouchEvent, TouchKind, VectorIcon, VectorPath, VectorStroke, VsyncRequester,
 };
@@ -281,9 +281,17 @@ pub unsafe extern "C" fn lvl_fetch_complete(
     });
 }
 
-/// Takes the next pending event as a string `kind\tdetail…` (`gpu_ready\t<backend>\t<adapter>`, `failed\t<message>`,
-/// `first_frame\t<map id>`), or null when there are none. Free it with `lvl_string_free`. Call from the main thread
-/// after the `wake` callback, until it returns null.
+/// Takes the next pending event as a JSON object, or null when there are none. Free it with `lvl_string_free`. Call
+/// from the main thread after the `wake` callback, until it returns null.
+///
+/// Every event has a `type`, and map events a `map` (the id from `lvl_map_id`):
+///
+/// - `gpu_ready`: `backend`, `adapter`
+/// - `failed`: `message`
+/// - `first_frame`: `map`
+/// - `camera_changed`: `map`, `reason` (`gesture`, `animation` or `api`); at most one per map per frame
+/// - `camera_idle`: `map`
+/// - `click`, `long_press`: `map`, `x`, `y` (logical px), and `lng`, `lat` unless above the horizon
 ///
 /// # Safety
 /// `engine` must be a live engine.
@@ -293,12 +301,7 @@ pub unsafe extern "C" fn lvl_engine_poll_event(engine: *const LvlEngine) -> *mut
         // SAFETY: guaranteed by the caller.
         let engine = unsafe { &*engine };
         let Some(event) = engine.engine.poll_event() else { return null_mut() };
-        let text = match event {
-            Event::GpuReady { backend, adapter } => format!("gpu_ready\t{backend}\t{adapter}"),
-            Event::Failed { message } => format!("failed\t{message}"),
-            Event::FirstFrame(map) => format!("first_frame\t{}", map.0),
-        };
-        c_string(&text)
+        c_string(&crate::json::event(&event))
     })
 }
 
@@ -1312,21 +1315,36 @@ mod tests {
             lvl_engine_resume(engine);
             lvl_engine_vsync(engine, 1);
             lvl_fetch_complete(engine, 99, 200, b"x".as_ptr(), 1); // unknown ids are ignored
-            // The GPU comes up (or fails) in the background; either way exactly one event arrives.
+            // The GPU comes up (or fails) in the background; either way exactly one such event arrives, among the
+            // map's own (the gestures and the snapshot's frame moved its camera).
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            let event = loop {
+            let mut gpu = None;
+            while std::time::Instant::now() < deadline {
                 let event = lvl_engine_poll_event(engine);
-                if !event.is_null() {
-                    break event;
+                if event.is_null() {
+                    if gpu.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
                 }
-                assert!(std::time::Instant::now() < deadline, "no GPU event");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            };
-            let text = CStr::from_ptr(event).to_str().unwrap().to_owned();
-            lvl_string_free(event);
-            assert!(text.starts_with("gpu_ready\t") || text.starts_with("failed\t"), "{text}");
+                let text = CStr::from_ptr(event).to_str().unwrap().to_owned();
+                lvl_string_free(event);
+                let json: serde_json::Value = serde_json::from_str(&text).expect("events are JSON");
+                match json["type"].as_str() {
+                    Some("gpu_ready" | "failed") => {
+                        assert!(gpu.is_none(), "one GPU event: {text}");
+                        gpu = Some(json["type"].as_str().unwrap_or_default().to_owned());
+                    }
+                    Some("first_frame" | "camera_changed" | "camera_idle" | "click" | "long_press") => {
+                        assert_eq!(json["map"].as_u64(), Some(lvl_map_id(map)), "{text}");
+                    }
+                    _ => panic!("unknown event {text}"),
+                }
+            }
+            let gpu = gpu.expect("no GPU event");
             assert!(WOKEN.load(Ordering::SeqCst) >= 1);
-            if text.starts_with("gpu_ready\t") {
+            if gpu == "gpu_ready" {
                 assert!(snapped);
                 assert_eq!((image.width, image.height, image.len, image.complete), (64, 48, 64 * 48 * 4, false));
                 let pixels = std::slice::from_raw_parts(image.rgba, image.len);

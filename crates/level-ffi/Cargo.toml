@@ -22,6 +22,7 @@ svg = ["level/svg"]
 level.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 level = { workspace = true, features = ["vulkan", "gles"] }

@@ -11,8 +11,9 @@ use std::time::Duration;
 mod support;
 
 use level::{
-    Camera, Engine, FetchCompletion, FetchRequest, Fetcher, GesturePhase, Image, LngLat, Map, MapStyle,
-    PlatformGesture, Pointer, RequestId, TouchEvent, TouchKind,
+    Camera, ChangeReason, DVec2, EaseOptions, EdgeInsets, Engine, Event, FetchCompletion, FetchRequest, Fetcher,
+    GesturePhase, Image, LngLat, Map, MapStyle, MapTap, PlatformGesture, Pointer, RequestId, TouchEvent, TouchKind,
+    Transition,
 };
 use parking_lot::Mutex;
 use support::{Fixtures, builtin_style, engine, save_png};
@@ -210,6 +211,109 @@ fn rotation_and_wheel_zoom_turn_around_their_anchor() {
         uniform.then_some(want)
     });
     assert!(share > 0.99, "only {:.2}% of pixels scaled around the cursor", share * 100.0);
+}
+
+/// Draws frames (a headless map draws only for snapshots) until `done` or 5 s pass.
+fn frames_until(map: &Map, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !done() && std::time::Instant::now() < deadline {
+        map.snapshot(Duration::ZERO).expect("snapshot");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The events of `map` so far.
+fn map_events(engine: &Engine, map: &Map) -> Vec<Event> {
+    let id = map.id();
+    engine
+        .poll_events()
+        .into_iter()
+        .filter(|event| match event {
+            Event::CameraChanged { map, .. } => *map == id,
+            Event::CameraIdle(map) => *map == id,
+            Event::Click(tap) | Event::LongPress(tap) => tap.map == id,
+            _ => false,
+        })
+        .collect()
+}
+
+fn assert_near(a: DVec2, b: DVec2) {
+    assert!(a.distance(b) < 1e-6, "{a} is not {b}");
+}
+
+#[test]
+fn camera_calls_apply_at_once_and_the_host_hears_of_every_change() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    snapshot(&map, "camera-start");
+    map_events(&engine, &map);
+
+    // A jump shows in the camera and in projections before any frame.
+    let there = Camera::new(tile_corner(14, 2610, 5861), 15.0);
+    map.jump_to(there);
+    assert_eq!(map.camera().center, there.center);
+    assert_eq!(map.camera().zoom, 15.0);
+    let middle = DVec2::splat(f64::from(SIZE) / 2.0);
+    assert_near(map.project(there.center).expect("in view"), middle);
+    let ground = map.unproject(middle).expect("not above the horizon");
+    assert_near(DVec2::new(ground.lng, ground.lat), DVec2::new(there.center.lng, there.center.lat));
+    let bounds = map.visible_bounds();
+    assert!(bounds.west < there.center.lng && there.center.lng < bounds.east);
+
+    // An ease starts where the camera is, runs frame by frame, and ends where it was going.
+    let options = EaseOptions { duration: Some(Duration::from_millis(250)), ..EaseOptions::default() };
+    map.ease_to(downtown(), options);
+    assert_eq!(map.camera().center, there.center, "nothing moves before a frame");
+    frames_until(&map, || map.camera() == downtown());
+    assert_eq!(map.camera(), downtown());
+    // One more frame reports the rest.
+    map.snapshot(Duration::ZERO).expect("snapshot");
+
+    let events = map_events(&engine, &map);
+    let changes: Vec<ChangeReason> = events
+        .iter()
+        .filter_map(|e| if let Event::CameraChanged { reason, .. } = e { Some(*reason) } else { None })
+        .collect();
+    assert_eq!(changes.first(), Some(&ChangeReason::Api), "{events:?}");
+    assert!(changes.len() > 2, "the ease changed the camera over several frames: {events:?}");
+    assert!(changes[1..].iter().all(|r| *r == ChangeReason::Animation), "{events:?}");
+    assert_eq!(events.last(), Some(&Event::CameraIdle(map.id())), "{events:?}");
+    let idles = events.iter().filter(|e| matches!(e, Event::CameraIdle(_))).count();
+    assert_eq!(idles, 2, "once after the jump, once after the ease: {events:?}");
+
+    // Fitting points puts them inside the view, clear of the padding.
+    let (a, b) = (tile_corner(14, 2609, 5860), tile_corner(14, 2611, 5862));
+    let padding = EdgeInsets { top: 20.0, left: 10.0, bottom: 60.0, right: 30.0 };
+    assert!(map.fit_points(&[a, b], padding, Transition::Jump));
+    for point in [a, b] {
+        let p = map.project(point).expect("in view");
+        assert!(p.x >= 10.0 - 1e-6 && p.x <= f64::from(SIZE) - 30.0 + 1e-6, "{p}");
+        assert!(p.y >= 20.0 - 1e-6 && p.y <= f64::from(SIZE) - 60.0 + 1e-6, "{p}");
+    }
+}
+
+#[test]
+fn a_tap_is_a_click_where_it_was() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    snapshot(&map, "tap-start");
+    map_events(&engine, &map);
+
+    let at = DVec2::new(64.0, 192.0);
+    let touch = |kind| map.touch(&TouchEvent::new(kind, level::clock::now_ns(), 0, &[Pointer::new(0, at.x, at.y)]));
+    touch(TouchKind::Down);
+    std::thread::sleep(Duration::from_millis(40));
+    touch(TouchKind::Up);
+    // A second tap could follow for 300 ms: the click comes after.
+    std::thread::sleep(Duration::from_millis(350));
+    let mut events = Vec::new();
+    frames_until(&map, || {
+        events.extend(map_events(&engine, &map));
+        !events.is_empty()
+    });
+    let expected = MapTap { map: map.id(), position: at, coordinate: map.unproject(at) };
+    assert_eq!(events, [Event::Click(expected)]);
+    assert_eq!(map.camera(), downtown(), "a single tap doesn't move the map");
 }
 
 #[test]

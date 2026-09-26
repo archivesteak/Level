@@ -1,0 +1,51 @@
+//! A map's camera and gestures, shared by its [`Map`](crate::Map) handle and the GPU thread (`docs/PLAN.md` §4.13).
+//!
+//! Touches, gestures and camera calls apply at once on the host's thread, so `camera`, `project` and `unproject` are
+//! exact and synchronous. The GPU thread ticks the controller to each frame's vsync time. Ticking is idempotent for a
+//! given time, and time only moves forward, so whichever thread ticks first advances the camera and the other sees
+//! the same camera for that time: a host laying out its own views for a frame gets exactly the camera the map draws
+//! the frame with.
+
+use std::sync::Arc;
+
+use level_geo::{CameraController, Transform};
+use parking_lot::Mutex;
+
+/// See the module docs.
+pub(crate) struct Control {
+    controller: CameraController,
+    /// The latest time the controller was ticked to.
+    ticked_ns: u64,
+}
+
+/// A map's control, shared by the handle and the GPU thread.
+pub(crate) type SharedControl = Arc<Mutex<Control>>;
+
+impl Control {
+    pub(crate) fn new(controller: CameraController) -> Self {
+        Self { controller, ticked_ns: 0 }
+    }
+
+    pub(crate) fn shared(controller: CameraController) -> SharedControl {
+        Arc::new(Mutex::new(Self::new(controller)))
+    }
+
+    /// The controller, to read or to feed input and camera calls.
+    pub(crate) fn controller(&mut self) -> &mut CameraController {
+        &mut self.controller
+    }
+
+    /// Advances animations, momentum and gesture timers to `time_ns`, unless the controller was already ticked to it
+    /// or past it.
+    pub(crate) fn tick(&mut self, time_ns: u64) {
+        if time_ns > self.ticked_ns {
+            self.ticked_ns = time_ns;
+            self.controller.tick(time_ns);
+        }
+    }
+
+    /// The camera and viewport as of the last tick or change.
+    pub(crate) fn transform(&self) -> &Transform {
+        self.controller.transform()
+    }
+}

@@ -1,0 +1,88 @@
+//! Events as JSON objects: the one encoding the C API and JNI share, so the Kotlin and Swift SDKs read the same thing.
+//!
+//! Every event has a `type`, and map events a `map` (the id from `lvl_map_id`):
+//!
+//! | `type` | Other fields |
+//! |---|---|
+//! | `gpu_ready` | `backend`, `adapter` |
+//! | `failed` | `message` |
+//! | `first_frame` | `map` |
+//! | `camera_changed` | `map`, `reason`: `gesture`, `animation` or `api` |
+//! | `camera_idle` | `map` |
+//! | `click`, `long_press` | `map`, `x`, `y` (logical px), and `lng`, `lat` unless above the horizon |
+
+use level::{ChangeReason, Event, MapTap};
+use serde_json::{Value, json};
+
+/// `event` as a JSON object.
+pub(crate) fn event(event: &Event) -> String {
+    let value = match event {
+        Event::GpuReady { backend, adapter } => json!({ "type": "gpu_ready", "backend": backend, "adapter": adapter }),
+        Event::Failed { message } => json!({ "type": "failed", "message": message }),
+        Event::FirstFrame(map) => json!({ "type": "first_frame", "map": map.0 }),
+        Event::CameraChanged { map, reason } => {
+            json!({ "type": "camera_changed", "map": map.0, "reason": reason_name(*reason) })
+        }
+        Event::CameraIdle(map) => json!({ "type": "camera_idle", "map": map.0 }),
+        Event::Click(tap) => tap_json("click", tap),
+        Event::LongPress(tap) => tap_json("long_press", tap),
+    };
+    value.to_string()
+}
+
+fn reason_name(reason: ChangeReason) -> &'static str {
+    match reason {
+        ChangeReason::Gesture => "gesture",
+        ChangeReason::Animation => "animation",
+        ChangeReason::Api => "api",
+    }
+}
+
+fn tap_json(kind: &str, tap: &MapTap) -> Value {
+    let mut value = json!({ "type": kind, "map": tap.map.0, "x": tap.position.x, "y": tap.position.y });
+    if let Some(point) = tap.coordinate {
+        value["lng"] = json!(point.lng);
+        value["lat"] = json!(point.lat);
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use level::{DVec2, LngLat, MapId};
+
+    use super::*;
+
+    fn parsed(e: &Event) -> Value {
+        serde_json::from_str(&event(e)).expect("valid JSON")
+    }
+
+    #[test]
+    fn every_event_is_a_json_object_with_a_type() {
+        let tap =
+            MapTap { map: MapId(3), position: DVec2::new(10.5, 20.0), coordinate: Some(LngLat::new(-122.5, 45.5)) };
+        let events = [
+            Event::GpuReady { backend: "Vulkan".into(), adapter: "Mali \"G715\"\t".into() },
+            Event::Failed { message: "no GPU".into() },
+            Event::FirstFrame(MapId(3)),
+            Event::CameraChanged { map: MapId(3), reason: ChangeReason::Gesture },
+            Event::CameraIdle(MapId(3)),
+            Event::Click(tap.clone()),
+            Event::LongPress(MapTap { coordinate: None, ..tap }),
+        ];
+        let types: Vec<Value> = events.iter().map(|e| parsed(e)["type"].clone()).collect();
+        assert_eq!(
+            types,
+            ["gpu_ready", "failed", "first_frame", "camera_changed", "camera_idle", "click", "long_press"]
+                .map(Value::from)
+        );
+        assert_eq!(parsed(&events[0])["adapter"], "Mali \"G715\"\t", "escaped, not mangled");
+        assert_eq!(parsed(&events[3])["reason"], "gesture");
+        let click = parsed(&events[5]);
+        assert_eq!(
+            (click["map"].as_u64(), click["x"].as_f64(), click["lat"].as_f64()),
+            (Some(3), Some(10.5), Some(45.5))
+        );
+        assert!(parsed(&events[6]).get("lng").is_none(), "above the horizon: no coordinate");
+    }
+}

@@ -5,6 +5,7 @@
 
 pub mod cache;
 pub mod clock;
+mod control;
 mod engine;
 pub mod fetch;
 mod gpu_thread;
@@ -17,10 +18,12 @@ mod symbols;
 mod tiles;
 pub mod worker;
 
-pub use engine::{Engine, EngineConfig, Event, FrameClock, Map, MapId, Snapshot, VsyncRequester, VsyncSink};
+pub use engine::{Engine, EngineConfig, Event, FrameClock, Map, MapId, MapTap, Snapshot, VsyncRequester, VsyncSink};
 pub use fetch::{FetchCompletion, FetchRequest, FetchResult, Fetcher, RequestId};
 pub use level_geo::{
-    Camera, DVec2, EdgeInsets, GesturePhase, LngLat, PlatformGesture, Pointer, TouchEvent, TouchHistory, TouchKind,
+    Camera, CameraConstraints, ChangeReason, CubicBezier, DVec2, EaseOptions, Easing, EdgeInsets, FlyOptions,
+    GestureConfig, GestureFlags, GesturePhase, LngLat, LngLatBounds, PlatformGesture, Pointer, Spring, TouchEvent,
+    TouchHistory, TouchKind, Transition, ZoomLimitBehavior,
 };
 pub use level_render::{BackendChoice, FirstInstance, GpuOptions, Image};
 pub use level_style::{Diagnostic, Severity, StyleError};

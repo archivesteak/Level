@@ -561,7 +561,9 @@ impl ApplicationHandler<EngineWake> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _wake: EngineWake) {
         let Some(engine) = &self.engine else { return };
         for event in engine.poll_events() {
-            log::info!("{event:?}");
+            if !matches!(event, Event::CameraChanged { .. }) {
+                log::info!("{event:?}");
+            }
             match event {
                 Event::GpuReady { backend, adapter } => self.status.gpu = Some(format!("{adapter} ({backend})")),
                 Event::Failed { message } => self.status.failure = Some(message),
@@ -571,7 +573,11 @@ impl ApplicationHandler<EngineWake> for App {
                     log::info!("first complete frame after {} ms", t.as_millis());
                     self.status.first_frame = Some(t);
                 }
-                Event::FirstFrame(_) => {}
+                Event::FirstFrame(_)
+                | Event::CameraChanged { .. }
+                | Event::CameraIdle(_)
+                | Event::Click(_)
+                | Event::LongPress(_) => {}
             }
         }
         if let Some(inspector) = &self.inspector {

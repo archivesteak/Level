@@ -19,10 +19,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use level_core::bucket::{BuildSpec, Builder, Part};
 use level_core::symbol::{SymbolResources, lock_atlas};
-use level_geo::{
-    Camera, CameraController, CubicBezier, DVec2, Easing, PlatformGesture, Pointer, TileCoverOptions, TileId,
-    TouchEvent, TouchKind, Transform, Viewport,
-};
+use level_geo::{ControllerEvent, CubicBezier, Easing, TileCoverOptions, TileId, Transform};
 use level_render::{
     Acquired, AtlasPage, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image,
     LayerDraw, MapRenderer, MeshKind as RenderMesh, OffscreenTarget, PageWrite, Pipelines, SurfaceTarget,
@@ -30,10 +27,10 @@ use level_render::{
 };
 use level_style::Palette;
 use level_text::IconKind;
-use parking_lot::Mutex;
 
 use crate::clock;
-use crate::engine::{Event, FrameClock, MapId, Shared, Snapshot};
+use crate::control::SharedControl;
+use crate::engine::{self, Event, FrameClock, MapId, MapTap, Shared, Snapshot};
 use crate::loader::{Build, Done, LoadHandle, LoadRequest, Loaded};
 use crate::resources::Resources;
 use crate::source::{self, Resolved};
@@ -50,40 +47,11 @@ const TILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const SOURCE_RETRY_NS: u64 = 2_000_000_000;
 const SOURCE_RETRY_MAX_NS: u64 = 120_000_000_000;
 
-/// A touch event with owned buffers, to cross to the GPU thread.
-#[derive(Debug)]
-pub(crate) struct OwnedTouch {
-    kind: TouchKind,
-    time_ns: u64,
-    action_pointer_id: u32,
-    pointers: Vec<Pointer>,
-    history_times_ns: Vec<u64>,
-    history_pointers: Vec<Pointer>,
-}
-
-impl OwnedTouch {
-    pub fn new(event: &TouchEvent<'_>) -> Self {
-        Self {
-            kind: event.kind,
-            time_ns: event.time_ns,
-            action_pointer_id: event.action_pointer_id,
-            pointers: event.pointers.to_vec(),
-            history_times_ns: event.history.times_ns.to_vec(),
-            history_pointers: event.history.pointers.to_vec(),
-        }
-    }
-
-    fn event(&self) -> TouchEvent<'_> {
-        TouchEvent::new(self.kind, self.time_ns, self.action_pointer_id, &self.pointers)
-            .with_history(&self.history_times_ns, &self.history_pointers)
-    }
-}
-
 /// Messages to the GPU thread.
 pub(crate) enum Msg {
     CreateMap {
         map: MapId,
-        camera: Arc<Mutex<Camera>>,
+        control: SharedControl,
     },
     DestroyMap {
         map: MapId,
@@ -125,24 +93,9 @@ pub(crate) enum Msg {
     },
     /// Fonts or icons changed: maps lay out again the tiles that use them.
     ResourcesChanged,
-    JumpTo {
+    /// The map's camera or input changed (on the host's thread): it needs a frame.
+    Wake {
         map: MapId,
-        camera: Camera,
-    },
-    Touch {
-        map: MapId,
-        touch: OwnedTouch,
-    },
-    Gesture {
-        map: MapId,
-        gesture: PlatformGesture,
-        time_ns: u64,
-    },
-    ScrollZoom {
-        map: MapId,
-        delta: f64,
-        anchor: DVec2,
-        animated: bool,
     },
     TileLoaded {
         map: MapId,
@@ -230,8 +183,16 @@ struct MapState {
     size: (u32, u32),
     pixel_ratio: f32,
     background: Option<[f32; 4]>,
-    controller: CameraController,
-    camera_out: Arc<Mutex<Camera>>,
+    /// The camera and gestures, shared with the map's handle.
+    control: SharedControl,
+    /// The frame's camera and viewport, taken from `control` as the frame starts.
+    transform: Transform,
+    /// A gesture is in progress (a pointer down, a platform recogniser active), as the frame started.
+    gesture_active: bool,
+    /// An animation, momentum or spring is running, as the frame started.
+    animating: bool,
+    /// What the camera and gestures did since the last frame, for the host.
+    events: Vec<ControllerEvent>,
     style: Option<CompiledStyle>,
     /// The language labels show (`localized_name()`).
     language: Option<String>,
@@ -257,8 +218,8 @@ struct MapState {
 }
 
 impl MapState {
-    fn new(camera: Arc<Mutex<Camera>>) -> Self {
-        let initial = *camera.lock();
+    fn new(control: SharedControl) -> Self {
+        let transform = control.lock().transform().clone();
         Self {
             target: None,
             surface_owner: None,
@@ -268,8 +229,11 @@ impl MapState {
             size: (0, 0),
             pixel_ratio: 1.0,
             background: None,
-            controller: CameraController::new(initial, Viewport::default()),
-            camera_out: camera,
+            control,
+            transform,
+            gesture_active: false,
+            animating: false,
+            events: Vec::new(),
             style: None,
             language: None,
             fonts_seen: 0,
@@ -288,10 +252,11 @@ impl MapState {
     }
 
     fn set_size(&mut self, width: u32, height: u32, pixel_ratio: f32) {
-        let ratio = f64::from(pixel_ratio.max(0.1));
+        let viewport = engine::viewport(width, height, pixel_ratio);
         self.size = (width, height);
-        self.pixel_ratio = ratio as f32;
-        self.controller.set_viewport(Viewport::new(f64::from(width) / ratio, f64::from(height) / ratio, ratio));
+        self.pixel_ratio = viewport.pixel_ratio as f32;
+        // The controller's viewport was set by the handle: it goes by the latest size, this message may be older.
+        self.transform.set_viewport(viewport);
         self.dirty = true;
     }
 
@@ -454,8 +419,8 @@ impl GpuThread {
 
     fn handle(&mut self, msg: Msg) {
         match msg {
-            Msg::CreateMap { map, camera } => {
-                self.maps.insert(map, MapState::new(camera));
+            Msg::CreateMap { map, control } => {
+                self.maps.insert(map, MapState::new(control));
             }
             Msg::DestroyMap { map, done } => {
                 self.maps.remove(&map);
@@ -505,27 +470,8 @@ impl GpuThread {
                     resources_changed(state, &self.shared.resources);
                 }
             }
-            Msg::JumpTo { map, camera } => {
+            Msg::Wake { map } => {
                 if let Some(state) = self.maps.get_mut(&map) {
-                    state.controller.jump_to(camera);
-                    state.dirty = true;
-                }
-            }
-            Msg::Touch { map, touch } => {
-                if let Some(state) = self.maps.get_mut(&map) {
-                    state.controller.handle_touch(&touch.event());
-                    state.dirty = true;
-                }
-            }
-            Msg::Gesture { map, gesture, time_ns } => {
-                if let Some(state) = self.maps.get_mut(&map) {
-                    state.controller.handle_platform_gesture(&gesture, time_ns);
-                    state.dirty = true;
-                }
-            }
-            Msg::ScrollZoom { map, delta, anchor, animated } => {
-                if let Some(state) = self.maps.get_mut(&map) {
-                    state.controller.scroll_zoom(delta, anchor, animated);
                     state.dirty = true;
                 }
             }
@@ -665,6 +611,7 @@ impl GpuThread {
                 serve_snapshots(ctx, arena, pipelines, atlases, state, now_ns);
                 outcome
             }));
+            report_camera(&self.shared, id, &state.transform, &mut state.events);
             match outcome {
                 Ok(DrawOutcome::Headless) => state.dirty = false,
                 Ok(DrawOutcome::Presented { complete }) => {
@@ -697,6 +644,32 @@ impl GpuThread {
             std::thread::sleep(Duration::from_millis(16));
         }
         self.schedule_frame();
+    }
+}
+
+/// Tells the host what map `map`'s camera and gestures did: one `CameraChanged` per frame (the last reason), idles,
+/// clicks and long presses, in order.
+fn report_camera(shared: &Shared, map: MapId, transform: &Transform, events: &mut Vec<ControllerEvent>) {
+    let mut changed = None;
+    let tap = |position| MapTap { map, position, coordinate: transform.unproject(position) };
+    for event in events.drain(..) {
+        let event = match event {
+            ControllerEvent::CameraChanged(reason) => {
+                changed = Some(reason);
+                continue;
+            }
+            ControllerEvent::Idle => Event::CameraIdle(map),
+            ControllerEvent::Tap { position } => Event::Click(tap(position)),
+            ControllerEvent::LongPress { position } => Event::LongPress(tap(position)),
+            ControllerEvent::TapUp { .. } => continue,
+        };
+        if let Some(reason) = changed.take() {
+            shared.push_event(Event::CameraChanged { map, reason });
+        }
+        shared.push_event(event);
+    }
+    if let Some(reason) = changed {
+        shared.push_event(Event::CameraChanged { map, reason });
     }
 }
 
@@ -749,13 +722,13 @@ fn place_symbols(state: &mut MapState, resources: &SymbolResources, frame_time_n
         .collect();
     let icons = lock_atlas(&resources.icons);
     let input = FrameInput {
-        transform: state.controller.transform(),
+        transform: &state.transform,
         style,
         palette: &state.palette,
         tiles,
         icons: &icons,
         now_ns: frame_time_ns,
-        moving: state.controller.is_animating() || state.controller.is_gesture_active(),
+        moving: state.animating || state.gesture_active,
         loading: !state.sources.iter().all(|s| s.resolved.is_some() && s.complete),
     };
     let fading = state.symbols.update(&input);
@@ -916,17 +889,23 @@ fn prepare(
     arena: &mut GeometryArena,
     budget: &mut UploadBudget,
 ) {
-    let animating = state.controller.tick(frame_time_ns);
-    // Camera events (clicks, idle) are routed to the host in L4; for now they're only drained.
-    state.controller.drain_events().for_each(drop);
-    *state.camera_out.lock() = *state.controller.camera();
-    let mut deadline = state.controller.next_deadline();
+    // The frame's camera, and where a fling or animation will end (prefetched).
+    let (mut deadline, predicted) = {
+        let mut control = state.control.lock();
+        control.tick(frame_time_ns);
+        let controller = control.controller();
+        state.events.extend(controller.drain_events());
+        state.transform.clone_from(controller.transform());
+        state.animating = controller.is_animating();
+        state.gesture_active = controller.is_gesture_active();
+        let predicted = Some(controller.predicted_camera())
+            .filter(|camera| state.animating && camera != controller.camera())
+            .map(|camera| Transform::new(camera, *controller.viewport()));
+        (controller.next_deadline(), predicted)
+    };
+    let animating = state.animating;
     let mut waiting_uploads = false;
-    let transform = state.controller.transform().clone();
-    // Where a fling or animation will end: prefetched.
-    let predicted = Some(state.controller.predicted_camera())
-        .filter(|camera| state.controller.is_animating() && camera != state.controller.camera())
-        .map(|camera| Transform::new(camera, *state.controller.viewport()));
+    let transform = state.transform.clone();
     let data_zoom = transform.camera().zoom.floor().clamp(0.0, 30.0) as u8;
     let fading = fade_palette(state, frame_time_ns);
     let allocator = arena.allocator().clone();
@@ -1018,7 +997,7 @@ enum DrawOutcome {
 
 /// What a frame shows, borrowed from a [`MapState`].
 struct Scene<'a> {
-    controller: &'a CameraController,
+    transform: &'a Transform,
     style: Option<&'a CompiledStyle>,
     /// The theme's palette, or a blend during a switch.
     palette: &'a Palette,
@@ -1052,8 +1031,7 @@ fn draw(
     state: &mut MapState,
 ) -> DrawOutcome {
     let complete = state.is_complete();
-    let MapState { target, renderer, pixel_ratio, background, controller, style, palette, sources, symbols, .. } =
-        state;
+    let MapState { target, renderer, pixel_ratio, background, transform, style, palette, sources, symbols, .. } = state;
     let Some(target) = target else { return DrawOutcome::Skipped };
     let surface_frame = match target.acquire(ctx) {
         Acquired::Frame(frame) => frame,
@@ -1063,7 +1041,7 @@ fn draw(
     };
     let renderer = renderer_for(ctx, pipelines, renderer, target.format());
     let scene = Scene {
-        controller,
+        transform,
         style: style.as_ref(),
         palette: palette.as_ref(),
         sources,
@@ -1109,12 +1087,12 @@ fn render_snapshot(
     state: &mut MapState,
 ) -> Result<Image, String> {
     let MapState {
-        snapshot_renderer, size, pixel_ratio, background, controller, style, palette, sources, symbols, ..
+        snapshot_renderer, size, pixel_ratio, background, transform, style, palette, sources, symbols, ..
     } = state;
     let target = OffscreenTarget::new(ctx, size.0, size.1);
     let renderer = renderer_for(ctx, pipelines, snapshot_renderer, target.format());
     let scene = Scene {
-        controller,
+        transform,
         style: style.as_ref(),
         palette: palette.as_ref(),
         sources,
@@ -1139,8 +1117,7 @@ fn encode(
     views: &FrameViews<'_>,
     encoder: &mut wgpu::CommandEncoder,
 ) {
-    let Scene { controller, style, palette, sources, background, pixel_ratio, symbols, atlases } = *scene;
-    let transform = controller.transform();
+    let Scene { transform, style, palette, sources, background, pixel_ratio, symbols, atlases } = *scene;
     let zoom = transform.camera().zoom;
     // Frame tiles, one clip group per source.
     let mut tiles: Vec<FrameTile> = Vec::new();

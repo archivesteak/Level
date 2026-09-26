@@ -241,9 +241,17 @@ void lvl_fetch_complete(const struct LvlEngine *engine,
                         const uint8_t *body,
                         size_t len);
 
-// Takes the next pending event as a string `kind\tdetail…` (`gpu_ready\t<backend>\t<adapter>`, `failed\t<message>`,
-// `first_frame\t<map id>`), or null when there are none. Free it with `lvl_string_free`. Call from the main thread
-// after the `wake` callback, until it returns null.
+// Takes the next pending event as a JSON object, or null when there are none. Free it with `lvl_string_free`. Call
+// from the main thread after the `wake` callback, until it returns null.
+//
+// Every event has a `type`, and map events a `map` (the id from `lvl_map_id`):
+//
+// - `gpu_ready`: `backend`, `adapter`
+// - `failed`: `message`
+// - `first_frame`: `map`
+// - `camera_changed`: `map`, `reason` (`gesture`, `animation` or `api`); at most one per map per frame
+// - `camera_idle`: `map`
+// - `click`, `long_press`: `map`, `x`, `y` (logical px), and `lng`, `lat` unless above the horizon
 //
 // # Safety
 // `engine` must be a live engine.

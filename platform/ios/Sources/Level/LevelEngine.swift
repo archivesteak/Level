@@ -51,15 +51,20 @@ public final class LevelEngine {
         while let event = lvl_engine_poll_event(handle) {
             let text = String(cString: event)
             lvl_string_free(event)
-            let parts = text.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            switch parts.first {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+                logger.error("Level sent an event that isn't JSON: \(text, privacy: .public)")
+                continue
+            }
+            switch object["type"] as? String {
             case "gpu_ready":
-                backend = parts.count > 1 ? parts[1] : nil
-                logger.info("GPU ready: \(parts.dropFirst().joined(separator: " on "), privacy: .public)")
+                let name = object["backend"] as? String
+                backend = name
+                let adapter = object["adapter"] as? String ?? "?"
+                logger.info("GPU ready: \(name ?? "?", privacy: .public) on \(adapter, privacy: .public)")
             case "failed":
-                logger.error("Level failed: \(parts.dropFirst().joined(separator: " "), privacy: .public)")
+                logger.error("Level failed: \(object["message"] as? String ?? "", privacy: .public)")
             case "first_frame":
-                logger.info("First complete frame of map \(parts.count > 1 ? parts[1] : "?", privacy: .public)")
+                logger.info("First complete frame of map \(String(describing: object["map"] ?? "?"), privacy: .public)")
             default:
                 logger.debug("\(text, privacy: .public)")
             }

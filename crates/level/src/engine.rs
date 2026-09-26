@@ -12,14 +12,18 @@ use crossbeam_channel::{Sender, unbounded};
 use parking_lot::Mutex;
 
 use crate::cache::DiskCache;
+use crate::control::{Control, SharedControl};
 use crate::fetch::Fetcher;
-use crate::gpu_thread::{self, Msg, OwnedTouch};
+use crate::gpu_thread::{self, Msg};
 use crate::loader::Loader;
 use crate::resources::Resources;
 use crate::style::MapStyle;
 use crate::surface::SurfaceSource;
 use crate::worker::WorkerPool;
-use level_geo::{Camera, DVec2, PlatformGesture, TouchEvent};
+use level_geo::{
+    Camera, CameraConstraints, CameraController, ChangeReason, DVec2, EaseOptions, EdgeInsets, FlyOptions,
+    GestureConfig, LngLat, LngLatBounds, PlatformGesture, TouchEvent, Transition, Viewport,
+};
 use level_render::{GeometryAllocator, GpuOptions, Image};
 use level_text::{FontError, IconError, IconImage, VectorIcon};
 
@@ -135,6 +139,30 @@ pub enum Event {
     /// A map presented its first complete frame (everything in view loaded and drawn): once after it gets a surface,
     /// and again after each new surface and each new style.
     FirstFrame(MapId),
+    /// A map's camera moved. At most one per map per frame.
+    CameraChanged {
+        /// The map.
+        map: MapId,
+        /// Why, for the frame's last change: the user, an animation the app started, or an immediate app call.
+        reason: ChangeReason,
+    },
+    /// A map's camera came to rest after moving: no touch down, no animation, no momentum. Once per rest.
+    CameraIdle(MapId),
+    /// A single tap on a map, confirmed once a double tap could no longer follow.
+    Click(MapTap),
+    /// A long press on a map.
+    LongPress(MapTap),
+}
+
+/// Where on a map a tap or long press was.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapTap {
+    /// The map.
+    pub map: MapId,
+    /// In logical px from the map's top-left.
+    pub position: DVec2,
+    /// The point on the map there, or `None` above the horizon.
+    pub coordinate: Option<LngLat>,
 }
 
 /// A picture of a map, from [`Map::snapshot`].
@@ -230,9 +258,9 @@ impl Engine {
     /// a style is set.
     pub fn create_map(&self, camera: Camera) -> Map {
         let id = MapId(self.shared.next_map.fetch_add(1, Ordering::Relaxed));
-        let camera = Arc::new(Mutex::new(camera.sanitized()));
-        self.shared.send(Msg::CreateMap { map: id, camera: camera.clone() });
-        Map { id, shared: self.shared.clone(), camera }
+        let control = Control::shared(CameraController::new(camera.sanitized(), Viewport::default()));
+        self.shared.send(Msg::CreateMap { map: id, control: control.clone() });
+        Map { id, shared: self.shared.clone(), control }
     }
 
     /// A cheap, thread-safe handle for delivering vsync callbacks, for display-link threads created before the engine.
@@ -364,8 +392,8 @@ impl Drop for Engine {
 pub struct Map {
     id: MapId,
     shared: Arc<Shared>,
-    /// The camera as of the last frame, written by the GPU thread.
-    camera: Arc<Mutex<Camera>>,
+    /// The camera and gestures, shared with the GPU thread.
+    control: SharedControl,
 }
 
 impl fmt::Debug for Map {
@@ -400,42 +428,124 @@ impl Map {
         self.shared.send(Msg::SetLanguage { map: self.id, language });
     }
 
-    /// The camera as of the last frame drawn (or as last set).
-    pub fn camera(&self) -> Camera {
-        *self.camera.lock()
+    /// Runs `f` on the camera controller, then has the map drawn.
+    fn control<R>(&self, f: impl FnOnce(&mut CameraController) -> R) -> R {
+        let result = f(self.control.lock().controller());
+        self.shared.send(Msg::Wake { map: self.id });
+        result
     }
 
-    /// Moves the camera at once, stopping any animation or momentum.
+    /// The camera now: every touch and camera call so far is in it, and animations as of the last frame.
+    pub fn camera(&self) -> Camera {
+        *self.control.lock().transform().camera()
+    }
+
+    /// Moves the camera at once, stopping any animation or momentum. It's constrained (zoom, pitch, bounds).
     pub fn jump_to(&self, camera: Camera) {
-        *self.camera.lock() = camera.sanitized();
-        self.shared.send(Msg::JumpTo { map: self.id, camera });
+        self.control(|c| c.jump_to(camera));
+    }
+
+    /// Eases to `camera`: duration and easing curve from `options` (the platform's default ease otherwise). With
+    /// [`around`](EaseOptions::around), the ground point under that screen point stays put and the target's centre is
+    /// ignored. Stops other animations and momentum; a touch stops it.
+    pub fn ease_to(&self, camera: Camera, options: EaseOptions) {
+        self.control(|c| c.ease_to(camera, options));
+    }
+
+    /// Flies to `camera`, zooming out and back in along the way for long distances (van Wijk–Nuij). The duration
+    /// follows the distance unless `options` sets it. Stops other animations and momentum; a touch stops it.
+    pub fn fly_to(&self, camera: Camera, options: FlyOptions) {
+        self.control(|c| c.fly_to(camera, options));
+    }
+
+    /// Moves so that `bounds` fits the view inside the camera's padding plus `padding`, keeping the bearing, without
+    /// pitch, at most at the maximum zoom.
+    pub fn fit_bounds(&self, bounds: &LngLatBounds, padding: EdgeInsets, transition: Transition) {
+        self.control(|c| c.fit(bounds, padding, transition));
+    }
+
+    /// Like [`fit_bounds`](Self::fit_bounds) around `points`. Returns `false`, and does nothing, if none is finite.
+    pub fn fit_points(&self, points: &[LngLat], padding: EdgeInsets, transition: Transition) -> bool {
+        self.control(|c| c.fit_points(points, padding, transition))
+    }
+
+    /// Sets the padding: the parts of the map covered by the app's UI (a sheet, a toolbar). The camera's centre is
+    /// the centre of the rest of the view, and fits keep clear of it. The camera stays where it is, so the map shifts
+    /// by the change. Stops animations and momentum.
+    pub fn set_padding(&self, padding: EdgeInsets) {
+        self.control(|c| {
+            let camera = Camera { padding, ..*c.camera() };
+            c.jump_to(camera);
+        });
+    }
+
+    /// Stops any animation, momentum or spring where it is.
+    pub fn cancel_transitions(&self) {
+        self.control(CameraController::cancel_transitions);
+    }
+
+    /// Limits the camera (zoom range, pitch, the area the centre stays in). The camera moves inside them at once.
+    pub fn set_constraints(&self, constraints: CameraConstraints) {
+        self.control(|c| c.set_constraints(constraints));
+    }
+
+    /// The camera's limits.
+    pub fn constraints(&self) -> CameraConstraints {
+        *self.control.lock().controller().constraints()
+    }
+
+    /// Sets which gestures move the map and how they feel (thresholds, fling physics, zoom limits).
+    pub fn set_gestures(&self, config: GestureConfig) {
+        self.control(|c| c.set_gesture_config(config));
+    }
+
+    /// Which gestures move the map and how they feel.
+    pub fn gestures(&self) -> GestureConfig {
+        *self.control.lock().controller().gesture_config()
+    }
+
+    /// Where `point` is on screen now, in logical px from the map's top-left, or `None` if it's behind the camera.
+    pub fn project(&self, point: LngLat) -> Option<DVec2> {
+        self.control.lock().transform().project_checked(point)
+    }
+
+    /// The point on the map at `position` (logical px from the map's top-left), or `None` above the horizon.
+    pub fn unproject(&self, position: DVec2) -> Option<LngLat> {
+        self.control.lock().transform().unproject(position)
+    }
+
+    /// The smallest bounds holding everything in view now.
+    pub fn visible_bounds(&self) -> LngLatBounds {
+        self.control.lock().transform().visible_bounds()
     }
 
     /// Feeds a raw touch event (Android, desktop) to the map's gesture recogniser. Positions are logical px from the
     /// map's top-left; times are nanoseconds on [`clock::now_ns`](crate::clock::now_ns)'s clock.
     pub fn touch(&self, event: &TouchEvent<'_>) {
-        self.shared.send(Msg::Touch { map: self.id, touch: OwnedTouch::new(event) });
+        self.control(|c| c.handle_touch(event));
     }
 
     /// Feeds a platform gesture recogniser's callback (iOS) to the map.
     pub fn platform_gesture(&self, gesture: PlatformGesture, time_ns: u64) {
-        self.shared.send(Msg::Gesture { map: self.id, gesture, time_ns });
+        self.control(|c| c.handle_platform_gesture(&gesture, time_ns));
     }
 
     /// Zooms by `delta` levels around `x`, `y` (logical px) for a mouse wheel or trackpad. `animated` suits wheel
     /// notches (quick notches accumulate); trackpads and high-resolution wheels pass `false` and small deltas.
     pub fn scroll_zoom(&self, delta: f64, x: f64, y: f64, animated: bool) {
-        self.shared.send(Msg::ScrollZoom { map: self.id, delta, anchor: DVec2::new(x, y), animated });
+        self.control(|c| c.scroll_zoom(delta, DVec2::new(x, y), animated));
     }
 
     /// Starts drawing into `source`, `width` × `height` physical pixels at `pixel_ratio` physical pixels per logical
     /// pixel (Android density, iOS scale). Returns immediately; the surface is created on the GPU thread.
     pub fn attach_surface(&self, source: SurfaceSource, width: u32, height: u32, pixel_ratio: f32) {
+        self.control.lock().controller().set_viewport(viewport(width, height, pixel_ratio));
         self.shared.send(Msg::AttachSurface { map: self.id, source, width, height, pixel_ratio });
     }
 
     /// The surface changed size (rotation, window resize, split screen).
     pub fn resize(&self, width: u32, height: u32, pixel_ratio: f32) {
+        self.control.lock().controller().set_viewport(viewport(width, height, pixel_ratio));
         self.shared.send(Msg::Resize { map: self.id, width, height, pixel_ratio });
     }
 
@@ -462,6 +572,12 @@ impl Map {
         self.shared.send(Msg::Snapshot { map: self.id, timeout_ns, done });
         wait.recv().unwrap_or_else(|_| Err("the engine stopped".into()))
     }
+}
+
+/// The viewport of a surface `width` × `height` physical px at `pixel_ratio`.
+pub(crate) fn viewport(width: u32, height: u32, pixel_ratio: f32) -> Viewport {
+    let ratio = f64::from(pixel_ratio.max(0.1));
+    Viewport::new(f64::from(width) / ratio, f64::from(height) / ratio, ratio)
 }
 
 impl Drop for Map {

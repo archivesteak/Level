@@ -12,6 +12,7 @@ import android.util.Log
 import com.monogon.level.internal.Native
 import com.monogon.level.internal.TileFetcher
 import java.io.File
+import org.json.JSONObject
 
 /**
  * The process-wide map engine: the GPU, worker threads and tile cache every map shares.
@@ -134,16 +135,17 @@ class LevelEngine private constructor(context: Context) {
     fun removeIcon(name: String): Boolean = Native.engineRemoveIcon(handle, name)
 
     private fun dispatchEvents() {
-        for (event in Native.pollEvents(handle)) {
-            val parts = event.split('\t')
-            when (parts[0]) {
+        for (text in Native.pollEvents(handle)) {
+            val event = JSONObject(text)
+            when (event.getString("type")) {
                 "gpu_ready" -> {
-                    backend = parts.getOrNull(1)
-                    Log.i(TAG, "GPU ready: ${parts.getOrNull(1)} on ${parts.getOrNull(2)}")
-                    BackendPolicy.gpuReady(context, parts.getOrNull(1))
+                    val name = event.getString("backend")
+                    backend = name
+                    Log.i(TAG, "GPU ready: $name on ${event.getString("adapter")}")
+                    BackendPolicy.gpuReady(context, name)
                 }
-                "failed" -> Log.e(TAG, "Level failed: ${parts.getOrNull(1)}")
-                else -> Log.d(TAG, event)
+                "failed" -> Log.e(TAG, "Level failed: ${event.getString("message")}")
+                else -> Log.d(TAG, text)
             }
         }
     }

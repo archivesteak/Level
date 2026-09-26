@@ -15,8 +15,8 @@ use jni::objects::{
 use jni::sys::{jboolean, jdouble, jfloat, jint, jlong};
 use jni::{EnvUnowned, JavaVM};
 use level::{
-    BackendChoice, Camera, Engine, EngineConfig, Event, FetchResult, FrameClock, GpuOptions, IconImage, LngLat, Map,
-    MapStyle, Pointer, SurfaceSource, TouchEvent, TouchKind, VectorIcon, VectorPath, VectorStroke,
+    BackendChoice, Camera, Engine, EngineConfig, FetchResult, FrameClock, GpuOptions, IconImage, LngLat, Map, MapStyle,
+    Pointer, SurfaceSource, TouchEvent, TouchKind, VectorIcon, VectorPath, VectorStroke,
 };
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -164,7 +164,7 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_fetchComplete<'cal
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// Drains engine events as display strings (`kind\tdetail…`), for the Kotlin side to dispatch.
+/// Drains engine events as JSON objects (see `json.rs`), for the Kotlin side to dispatch.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monogon_level_internal_Native_pollEvents<'caller>(
     mut env: EnvUnowned<'caller>,
@@ -176,12 +176,7 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_pollEvents<'caller
         let events = unsafe { engine(handle) }.engine.poll_events();
         let array = JObjectArray::<JString>::new(env, events.len(), JString::null())?;
         for (i, event) in events.iter().enumerate() {
-            let text = match event {
-                Event::GpuReady { backend, adapter } => format!("gpu_ready\t{backend}\t{adapter}"),
-                Event::Failed { message } => format!("failed\t{message}"),
-                Event::FirstFrame(map) => format!("first_frame\t{}", map.0),
-            };
-            let text = env.new_string(text)?;
+            let text = env.new_string(crate::json::event(event))?;
             array.set_element(env, i, &text)?;
         }
         Ok(array)
