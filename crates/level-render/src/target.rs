@@ -217,6 +217,46 @@ impl SurfaceTarget {
     }
 }
 
+/// The attachments for drawing into textures a presenter provides (Android's compositor buffers): each frame draws
+/// into one of them, given as a view of `format`.
+#[derive(Debug)]
+pub struct TextureTarget {
+    format: wgpu::TextureFormat,
+    attachments: Attachments,
+}
+
+impl TextureTarget {
+    /// Attachments for `width` × `height` textures of `format`.
+    pub fn new(ctx: &GpuContext, format: wgpu::TextureFormat, width: u32, height: u32) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        Self { format, attachments: Attachments::new(ctx, format, width, height) }
+    }
+
+    /// The format pipelines drawing into this target must use.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// Size in physical pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.attachments.width, self.attachments.height)
+    }
+
+    /// The views for drawing a frame into `view` (a texture of this target's size and format).
+    pub fn views<'a>(&'a self, view: &'a wgpu::TextureView) -> FrameViews<'a> {
+        let (color, resolve) = match &self.attachments.msaa {
+            Some(msaa) => (msaa, Some(view)),
+            None => (view, None),
+        };
+        FrameViews {
+            color,
+            resolve,
+            depth: &self.attachments.depth,
+            size: (self.attachments.width, self.attachments.height),
+        }
+    }
+}
+
 /// An offscreen colour target that can be read back (snapshots, render tests).
 #[derive(Debug)]
 pub struct OffscreenTarget {

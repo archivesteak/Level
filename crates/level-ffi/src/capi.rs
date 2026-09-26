@@ -1273,6 +1273,21 @@ mod tests {
             assert_eq!((place.id, place.rotation, place.opacity), (view_id, 0.0, 1.0));
             assert!(near(f64::from(place.x), x - 20.0) && near(f64::from(place.y), y - 60.0), "{place:?}");
             assert_eq!(lvl_map_marker_layout(map, lvl_clock_now_ns(), null_mut(), 0), 1);
+            // Touches: the view (the pin's icon isn't registered, so it takes no room), and where in it.
+            let mut ids = [0u64; 4];
+            assert_eq!(lvl_map_markers_at(map, x, y - 30.0, ids.as_mut_ptr(), ids.len()), 1);
+            assert_eq!(ids[0], view_id);
+            assert_eq!(lvl_map_markers_at(map, x + 30.0, y - 30.0, ids.as_mut_ptr(), ids.len()), 0);
+            assert_eq!(lvl_map_markers_at(map, x, y - 30.0, null_mut(), 0), 1);
+            let mut local = [0f32; 2];
+            assert!(lvl_map_marker_point(map, view_id, x + 5.0, y - 10.0, local.as_mut_ptr()));
+            assert!(near(f64::from(local[0]), 25.0) && near(f64::from(local[1]), 50.0), "{local:?}");
+            assert!(!lvl_map_marker_point(map, pin_id, x, y, local.as_mut_ptr()), "no icon");
+            let mut now = LvlMarkerPlace::default();
+            assert!(lvl_map_marker_place(map, view_id, &mut now));
+            assert_eq!((now.width, now.height), (40.0, 60.0));
+            assert!(near(f64::from(now.x), x - 20.0), "{now:?}");
+            assert!(!lvl_map_marker_place(map, 999, &mut now));
             view.visible = false;
             assert!(lvl_map_update_marker(map, view_id, &view));
             assert!(!lvl_map_update_marker(map, 999, &view));

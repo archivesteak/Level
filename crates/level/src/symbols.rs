@@ -283,6 +283,12 @@ impl MapSymbols {
         self.markers.hit(position)
     }
 
+    /// A marker's icon changed size: labels are placed around it again at once.
+    #[cfg_attr(not(all(target_os = "android", feature = "vulkan")), allow(dead_code))]
+    pub fn markers_resized(&mut self) {
+        self.stale = true;
+    }
+
     /// How far the colliding markers have faded in or out at `now_ns` (0–1), for view markers' layout.
     pub fn marker_fades(&self, markers: &FrameMarkers<'_>, now_ns: u64) -> Vec<(MarkerId, f32)> {
         self.markers.fades(markers, &self.placement, now_ns)

@@ -119,8 +119,8 @@ class MainActivity : ComponentActivity() {
 /** Places in Portland, each a different kind of marker. */
 @Composable
 private fun LevelMapScope.Places(selected: String?, onSelect: (String) -> Unit) {
-    // A composable drawn once into an icon: the engine shows it, labels keep clear of it.
-    val tag = rememberMarkerIcon(selected == "Powell's") { PriceTag("Powell's", selected == "Powell's") }
+    // A composable as an icon: the engine shows it (drawn again when it changes), labels keep clear of it.
+    val tag = rememberMarkerIcon { PriceTag("Powell's", selected == "Powell's") }
     Marker(
         LngLat(-122.6813, 45.5231),
         tag,
@@ -128,8 +128,8 @@ private fun LevelMapScope.Places(selected: String?, onSelect: (String) -> Unit) 
         zIndex = 1,
         onClick = { onSelect("Powell's") },
     )
-    // A live composable: it animates and counts its own taps, and moves with the map every frame.
-    MarkerView(LngLat(-122.6630, 45.5205)) {
+    // A composable with its own state: it pulses and counts its own taps, and moves exactly with the map.
+    MarkerView(LngLat(-122.6600, 45.5260)) {
         var taps by remember { mutableIntStateOf(0) }
         val pulse by rememberInfiniteTransition(label = "pulse").animateFloat(
             initialValue = 0.85f,
@@ -137,17 +137,20 @@ private fun LevelMapScope.Places(selected: String?, onSelect: (String) -> Unit) 
             animationSpec = infiniteRepeatable(tween(900)),
             label = "scale",
         )
-        Box(
-            Modifier
-                .size(44.dp)
-                .scale(pulse)
-                .background(Color(0xFF2E86AB), CircleShape)
-                .clickable {
-                    taps++
-                    onSelect("Live view · tapped $taps×")
-                },
-            contentAlignment = Alignment.Center,
-        ) { Text("$taps", color = Color.White, style = MaterialTheme.typography.labelLarge) }
+        // Room for the pulse: a marker view is drawn within its bounds.
+        Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
+            Box(
+                Modifier
+                    .size(44.dp)
+                    .scale(pulse)
+                    .background(Color(0xFF2E86AB), CircleShape)
+                    .clickable {
+                        taps++
+                        onSelect("Live view · tapped $taps×")
+                    },
+                contentAlignment = Alignment.Center,
+            ) { Text("$taps", color = Color.White, style = MaterialTheme.typography.labelLarge) }
+        }
     }
     // Crowded markers that give way to one another by priority as the map zooms out.
     val bridges = listOf(

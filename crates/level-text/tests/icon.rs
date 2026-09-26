@@ -298,6 +298,51 @@ fn replacing_and_removing_icons() {
 }
 
 #[test]
+fn only_icons_tiles_use_bump_the_generation() {
+    let mut atlas = IconAtlas::default();
+    let dot = IconBitmap::from_vector(&circle(10.0), 2.0, false).unwrap();
+    // Markers look icons up by name every frame: no tile to rebuild.
+    let generation = atlas.generation();
+    atlas.insert("marker", &dot).unwrap();
+    atlas.insert("marker", &dot).unwrap();
+    assert!(atlas.remove("marker"));
+    assert_eq!(atlas.generation(), generation);
+    // A tile looked the name up (registered or not): changes to it now rebuild tiles.
+    let (id, entry) = atlas.lookup("pin");
+    assert_eq!((atlas.find("pin"), entry), (Some(id), None));
+    atlas.insert("pin", &dot).unwrap();
+    assert!(atlas.generation() > generation);
+    let generation = atlas.generation();
+    assert!(atlas.remove("pin"));
+    assert!(atlas.generation() > generation);
+}
+
+#[test]
+fn blank_icons_are_cleared_slots() {
+    let mut atlas = IconAtlas::default();
+    let entry = atlas.insert_blank("view", 30, 20, 2.5).unwrap();
+    assert_eq!((entry.kind, entry.size_dp, entry.texels_per_dp), (IconKind::Color, [12.0, 8.0], 2.5));
+    assert_eq!(entry.padding, 1);
+    let [x, y, width, height] = entry.inner_rect();
+    assert_eq!([x, y, width, height], [u32::from(entry.rect[0]) + 1, u32::from(entry.rect[1]) + 1, 30, 20]);
+    // One upload: zeros over the icon and its padding.
+    let uploads = atlas.take_uploads();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!((uploads[0].width, uploads[0].height), (32, 22));
+    assert!(uploads[0].data.len() == 32 * 22 * 4 && uploads[0].data.iter().all(|&b| b == 0));
+    // Its own size, the largest icon a page takes, or none.
+    assert_eq!(atlas.max_side(), 1022);
+    assert!(atlas.insert_blank("big", 1022, 1, 1.0).is_ok());
+    assert!(matches!(atlas.insert_blank("huge", 1023, 1, 1.0), Err(IconError::TooLarge { .. })));
+    assert!(matches!(atlas.insert_blank("none", 0, 4, 1.0), Err(IconError::InvalidSize(_))));
+    assert!(matches!(atlas.insert_blank("ratio", 4, 4, 0.0), Err(IconError::InvalidSize(_))));
+    // An image's inner rect is the image.
+    let dot = IconBitmap::from_vector(&circle(10.0), 2.0, false).unwrap();
+    let image = atlas.insert("dot", &dot).unwrap();
+    assert_eq!(image.inner_rect()[2..], [20, 20]);
+}
+
+#[test]
 fn icons_never_overlap() {
     let mut atlas = IconAtlas::new(AtlasConfig { page_size: 256, max_pages: 8, padding: 1 });
     let mut entries: Vec<IconEntry> = Vec::new();

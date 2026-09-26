@@ -16,7 +16,7 @@ use level_text::{IconAtlas, IconEntry, IconKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Output, color_bytes};
-use crate::markers::{Marker, MarkerContent, MarkerId};
+use crate::markers::{Marker, MarkerContent, MarkerId, rotate_around};
 
 /// Where marker quads sort among the frame's quads: above every label.
 const MARKER_ORDER: u64 = 1 << 63;
@@ -198,9 +198,10 @@ impl MarkerState {
             let angle = marker.screen_angle(transform);
             let center =
                 rotate_around(DVec2::new((bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0), pivot, angle);
-            let (page, tint) = match entry.kind {
-                IconKind::Sdf => (AtlasPage::SdfIcon(entry.page), color_bytes(*color, alpha)),
-                IconKind::Color => (AtlasPage::ColorIcon(entry.page), color_bytes([1.0; 4], alpha)),
+            // Colour icons (bitmaps, app views) land on whole pixels, drawn texel for pixel at the screen's density.
+            let (page, tint, flags) = match entry.kind {
+                IconKind::Sdf => (AtlasPage::SdfIcon(entry.page), color_bytes(*color, alpha), 0),
+                IconKind::Color => (AtlasPage::ColorIcon(entry.page), color_bytes([1.0; 4], alpha), QuadInstance::SNAP),
             };
             out.sorted.push((
                 MARKER_ORDER + rank as u64,
@@ -211,6 +212,7 @@ impl MarkerState {
                     angle: QuadInstance::encode_angle(angle as f32),
                     scale: QuadInstance::encode_scale(scale.max(0.0) / entry.texels_per_dp),
                     color: tint,
+                    flags,
                     ..QuadInstance::default()
                 },
             ));
@@ -237,36 +239,16 @@ fn shape(marker: &Marker, transform: &Transform, icons: &IconAtlas) -> Option<Co
     if !marker.visible {
         return None;
     }
-    let size = content_size(marker, icons)?;
+    let size = marker.size(icons)?;
     let (bounds, pivot) = marker.screen_box(transform, size)?;
     let [x0, y0, x1, y1] = rotated_bounds(bounds, pivot, marker.screen_angle(transform));
     Some(CollisionBox::new([x0 as f32, y0 as f32], [x1 as f32, y1 as f32]))
-}
-
-/// The size of a marker's content in logical px, or `None` for an icon that isn't registered.
-fn content_size(marker: &Marker, icons: &IconAtlas) -> Option<[f64; 2]> {
-    match &marker.content {
-        MarkerContent::Icon { name, scale, .. } => {
-            icons.find(name).and_then(|icon| icons.get(icon)).map(|entry| icon_size(&entry, *scale))
-        }
-        MarkerContent::View { size } => Some(size.map(|v| f64::from(v.max(0.0)))),
-    }
 }
 
 /// An icon's own size, scaled.
 fn icon_size(entry: &IconEntry, scale: f32) -> [f64; 2] {
     let scale = f64::from(scale.max(0.0));
     entry.size_dp.map(|v| f64::from(v) * scale)
-}
-
-/// `point` turned by `angle` (radians clockwise, y down) around `pivot`.
-fn rotate_around(point: DVec2, pivot: DVec2, angle: f64) -> DVec2 {
-    if angle == 0.0 {
-        return point;
-    }
-    let (sin, cos) = angle.sin_cos();
-    let d = point - pivot;
-    pivot + DVec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos)
 }
 
 /// The axis-aligned bounds of `bounds` turned by `angle` around `pivot`.

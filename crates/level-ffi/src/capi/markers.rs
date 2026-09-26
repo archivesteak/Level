@@ -60,15 +60,18 @@ pub struct LvlMarker {
     pub clickable: bool,
 }
 
-/// Where a view marker is for a frame (see `lvl_map_marker_layout`).
+/// Where a marker is: for a frame (`lvl_map_marker_layout`), or now (`lvl_map_marker_place`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LvlMarkerPlace {
     /// The marker, from `lvl_map_add_marker`.
     pub id: u64,
-    /// The view's top-left corner, points from the map's top-left, before rotation.
+    /// The content's top-left corner, points from the map's top-left, before rotation.
     pub x: f32,
     pub y: f32,
+    /// The content's size, points.
+    pub width: f32,
+    pub height: f32,
     /// Degrees clockwise on screen, around the marker's position.
     pub rotation: f32,
     /// 0–1: the marker's opacity, times its fade when collisions hide it; 0 when hidden or behind the camera.
@@ -77,7 +80,7 @@ pub struct LvlMarkerPlace {
 
 impl From<MarkerPlace> for LvlMarkerPlace {
     fn from(p: MarkerPlace) -> Self {
-        Self { id: p.id.0, x: p.x, y: p.y, rotation: p.rotation, opacity: p.opacity }
+        Self { id: p.id.0, x: p.x, y: p.y, width: p.width, height: p.height, rotation: p.rotation, opacity: p.opacity }
     }
 }
 
@@ -222,5 +225,65 @@ pub unsafe extern "C" fn lvl_map_marker_layout(
             }
         }
         places.len()
+    })
+}
+
+/// The markers shown at `x`, `y` points now, topmost first: where a touch there lands (views above icon markers, then
+/// by `z_index`, then newest). Hidden markers, those faded out by collisions and icon markers without their icon aren't
+/// there. Writes up to `capacity` ids to `out` and returns how many markers there are.
+///
+/// # Safety
+/// `map` must be a live map; `out` null (with `capacity` 0) or writable for `capacity` ids.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_map_markers_at(
+    map: *const LvlMap,
+    x: f64,
+    y: f64,
+    out: *mut u64,
+    capacity: usize,
+) -> usize {
+    guard(0, || {
+        // SAFETY: guaranteed by the caller.
+        let found = unsafe { &*map }.map.markers_at(level::DVec2::new(x, y));
+        if !out.is_null() {
+            // SAFETY: guaranteed by the caller.
+            let out = unsafe { std::slice::from_raw_parts_mut(out, capacity) };
+            for (slot, id) in out.iter_mut().zip(&found) {
+                *slot = id.0;
+            }
+        }
+        found.len()
+    })
+}
+
+/// The point `x`, `y` (points on the map) in marker `id`'s content now: points from the content's top-left, in its
+/// own unrotated frame, into `out[0..2]` (where a touch lands in the view the marker shows). False if the marker isn't
+/// shown.
+///
+/// # Safety
+/// `map` must be a live map; `out` writable for 2 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_map_marker_point(map: *const LvlMap, id: u64, x: f64, y: f64, out: *mut f32) -> bool {
+    guard(false, || {
+        // SAFETY: guaranteed by the caller.
+        let Some(p) = unsafe { &*map }.map.marker_point(MarkerId(id), level::DVec2::new(x, y)) else { return false };
+        // SAFETY: guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts_mut(out, 2) }.copy_from_slice(&[p.x as f32, p.y as f32]);
+        true
+    })
+}
+
+/// Where marker `id` is now, into `out`. False if it isn't shown.
+///
+/// # Safety
+/// `map` must be a live map; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_map_marker_place(map: *const LvlMap, id: u64, out: *mut LvlMarkerPlace) -> bool {
+    guard(false, || {
+        // SAFETY: guaranteed by the caller.
+        let Some(place) = unsafe { &*map }.map.marker_place(MarkerId(id)) else { return false };
+        // SAFETY: guaranteed by the caller.
+        unsafe { *out = place.into() };
+        true
     })
 }

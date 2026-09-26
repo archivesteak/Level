@@ -35,6 +35,8 @@ struct MapHandle {
     map: Map,
     /// The window the map draws into. Released only after the engine has dropped its surface.
     window: Option<NativeWindow>,
+    /// A host frame being drawn (`mapBeginHostFrame`), and the transaction it goes into, kept alive until then.
+    host_frame: Option<(level::HostFrame, jni::refs::Global<JObject<'static>>)>,
 }
 
 /// # Safety
@@ -380,6 +382,89 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_engineRemoveIcon<'
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// `engineMaxIconSide(engine)`: the largest side an icon can have, in px.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineMaxIconSide(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jint {
+    // SAFETY: live handle from engineNew.
+    unsafe { engine(handle) }.engine.max_icon_side() as jint
+}
+
+/// `engineIconSurfaces(engine)`: 0 while the GPU isn't ready, then 1 if icon surfaces work here, 2 if not.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineIconSurfaces(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jint {
+    // SAFETY: live handle from engineNew.
+    match unsafe { engine(handle) }.engine.icon_surfaces_supported() {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    }
+}
+
+/// `iconSurfaceNew(engine, name, width, height, pixelRatio)`: a surface whose frames become the icon `name` (see
+/// `Engine::create_icon_surface`), as a handle for `iconSurfaceWindow` and `iconSurfaceFree`; 0 if it can't be made
+/// (logged).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_iconSurfaceNew<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    name: JString<'caller>,
+    width: jint,
+    height: jint,
+    pixel_ratio: jfloat,
+) -> jlong {
+    env.with_env(|env| -> jni::errors::Result<jlong> {
+        let name = name.try_to_string(env)?;
+        // SAFETY: live handle from engineNew.
+        let engine = &unsafe { engine(handle) }.engine;
+        match engine.create_icon_surface(&name, width.max(0) as u32, height.max(0) as u32, pixel_ratio) {
+            Ok(surface) => Ok(Box::into_raw(Box::new(surface)) as jlong),
+            Err(e) => {
+                log::warn!("icon surface for {name:?}: {e}");
+                Ok(0)
+            }
+        }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `iconSurfaceWindow(surface)`: a Java `Surface` to draw into (null if it can't be made).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_iconSurfaceWindow<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    surface: jlong,
+) -> JObject<'caller> {
+    env.with_env(|env| -> jni::errors::Result<JObject<'caller>> {
+        // SAFETY: a live handle from iconSurfaceNew.
+        let surface = unsafe { &*(surface as *const level::IconSurface) };
+        // SAFETY: `env` is this thread's JNIEnv; the result is a new local reference in its frame.
+        Ok(unsafe { JObject::from_raw(env, surface.java_surface(env.get_raw().cast()).cast()) })
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `iconSurfaceFree(surface)`: no more frames from it; its icon keeps the last one.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_iconSurfaceFree(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    surface: jlong,
+) {
+    if surface != 0 {
+        // SAFETY: a handle from iconSurfaceNew, freed once (the Kotlin SDK owns it).
+        drop(unsafe { Box::from_raw(surface as *mut level::IconSurface) });
+    }
+}
+
 /// `mapNew(engine, lng, lat, zoom, bearing, pitch)`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monogon_level_internal_Native_mapNew(
@@ -395,7 +480,7 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_mapNew(
     let camera = Camera::new(LngLat::new(lng, lat), zoom).with_bearing(bearing).with_pitch(pitch);
     // SAFETY: live handle from engineNew.
     let map = unsafe { engine(engine_handle) }.engine.create_map(camera);
-    Box::into_raw(Box::new(MapHandle { map, window: None })) as jlong
+    Box::into_raw(Box::new(MapHandle { map, window: None, host_frame: None })) as jlong
 }
 
 #[unsafe(no_mangle)]
@@ -407,6 +492,10 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_mapFree(
     if handle != 0 {
         // SAFETY: the Kotlin SDK frees each map handle exactly once.
         let mut map = unsafe { Box::from_raw(handle as *mut MapHandle) };
+        // A frame still going into a transaction finishes first.
+        if let Some((frame, _transaction)) = map.host_frame.take() {
+            frame.wait();
+        }
         map.map.detach_surface();
         map.window = None;
     }

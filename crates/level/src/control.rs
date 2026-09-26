@@ -20,6 +20,9 @@ pub(crate) struct Control {
     ticked_ns: u64,
     /// The map's markers: the host adds and moves them, the GPU thread places and draws them.
     pub(crate) markers: Markers,
+    /// The map presents through the platform compositor, so the host can show its frames with its own UI frames
+    /// ([`Map::host_frame`](crate::Map::host_frame)).
+    pub(crate) composited: bool,
 }
 
 /// A map's control, shared by the handle and the GPU thread.
@@ -27,7 +30,7 @@ pub(crate) type SharedControl = Arc<Mutex<Control>>;
 
 impl Control {
     pub(crate) fn new(controller: CameraController) -> Self {
-        Self { controller, ticked_ns: 0, markers: Markers::default() }
+        Self { controller, ticked_ns: 0, markers: Markers::default(), composited: false }
     }
 
     pub(crate) fn shared(controller: CameraController) -> SharedControl {

@@ -1832,6 +1832,7 @@ dependencies = [
 name = "level"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "crossbeam-channel",
  "flate2",
  "level-core",

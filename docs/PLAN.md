@@ -590,8 +590,8 @@ Sans, Level Light, a default puck) only as fallbacks, and never hard-codes a mar
 - **Icon marker.** The engine draws an icon: any bitmap, SVG, vector paths, or a Compose or SwiftUI view that the SDK
   renders to an image. It can be tinted (SDF icons), scaled, faded, and rotated with the map or the screen. It is
   drawn in the map's own frame, so it never lags, and hundreds cost almost nothing.
-- **View marker.** The app's own live view (any composable, any SwiftUI or UIKit view), with its own animation,
-  gestures and accessibility. The engine positions it every frame (below).
+- **View marker.** The app's own live view (any composable, any SwiftUI or UIKit view), with its own state,
+  animation, touches and accessibility. It moves exactly with the map, in the same frame (below).
 
 Both kinds share these options.
 - Position, anchor (which point of the content sits on the position, such as bottom-centre for a pin), offset,
@@ -608,15 +608,38 @@ a lock.
   exact and synchronous.
 - The GPU thread ticks the controller to each frame's vsync time. Ticking is idempotent for a given time, so
   whichever thread ticks first advances it.
-- When the host lays out its UI frame for vsync time T, it asks for the view markers' layout at T. That is the same
-  camera the engine draws frame T with.
-- On the devices, we measure any remaining offset between the map's layer (SurfaceView, `CAMetalLayer`) and the UI
-  layer, and correct it by presentation time if it shows.
-  - Android emulator (2026-09-26), a view marker next to an icon marker at the same point: exact at rest. In a
-    normal fling it's about 3 dp behind (under a frame of motion). In an extreme fling it's about one frame behind.
-    This is the SurfaceView buffer reaching the screen apart from the app window. The fix to try on the Pixel is
-    syncing the two with `SurfaceSyncGroup` / `SurfaceView.applyTransactionToFrame` (API 34+). Icon markers are
-    drawn in the map's frame, so they're always exact.
+- `marker_layout(T)` gives where every view marker is at vsync time T: the camera the engine draws frame T with.
+
+Laying views over the map and moving them each frame isn't enough by itself: the map's layer and the UI reach the
+screen separately. On the Android emulator (2026-09-26) such a view was about 3 dp behind in a normal fling and a
+frame behind in a fast one. So each platform puts the two in the same frame its own way.
+
+- **Android: the engine draws the view.** A `MarkerView`'s composable is composed off screen (in a layer over the map
+  that draws nothing), and drawn only when it changes (the view tree's own invalidation), on the GPU:
+  1. A `HardwareRenderer` renders it into an icon surface: an `AImageReader`'s window (API 29+, Vulkan).
+  2. The reader's thread takes the newest frame and waits for its fence there, so the GPU queue never waits for UI
+     drawing.
+  3. The GPU thread imports the buffer into Vulkan (once per buffer) and copies it into the icon's atlas slot.
+  4. The marker is an ordinary icon marker, drawn in the map's frame: exact by construction, and z-ordered and
+     collided with every other marker.
+
+  A still view's surface is released after 2 s; its icon stays. Where the GPU path isn't available (below API 29, GL),
+  the view is drawn on the CPU and uploaded. Touches: the engine's hit test finds the view under the finger, and
+  gets the gesture's events. A tap, or a drag it claims (`requestDisallowInterceptTouchEvent`), stays the view's; a
+  drag it doesn't claim, or a second finger, goes back to the map. Accessibility services find the view where the
+  marker is. A view is drawn within its measured bounds. `live = true` keeps a real view over the map instead, for
+  content that can't be drawn into an image (a `SurfaceView`), synced by `SurfaceSyncGroup` on API 34+.
+  - Pixel 9 (2026-09-27), a view marker (a ring) and an icon marker at the same point, over a 303-frame screen
+    recording of animated pans: under 0.61 px apart in every frame, the pixel rounding of the two icons. Idle views
+    hold no surface; animation, taps, drags and redraw on change checked by hand.
+- **iOS: the view's own frame and the map's present together.** Real UIKit and SwiftUI views lie over the map. Apple
+  gives what Android lacks: with `CAMetalLayer.presentsWithTransaction`, the map's frame reaches the screen in the
+  same Core Animation transaction as the views' new positions. (SwiftUI also has no change signal to draw views on
+  change only.)
+  - The map is still rendered on Level's GPU thread.
+  - While view markers are shown, the frame's present moves to the main thread's display-link tick for the same vsync
+    time. There the views are laid out for T, and the map's frame T is presented.
+  - Without view markers, the GPU thread presents as before. View markers are above icon markers.
 
 **Runtime API.**
 

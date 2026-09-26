@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use level_geo::{DVec2, LngLat, Transform};
+use level_text::IconAtlas;
 
 /// Identifies a marker on its map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -119,17 +120,44 @@ impl Marker {
         let bearing = if self.rotate_with_map { transform.camera().bearing } else { 0.0 };
         (f64::from(self.rotation) - bearing).to_radians()
     }
+
+    /// The content's size in logical px, or `None` for an icon that isn't registered.
+    pub(crate) fn size(&self, icons: &IconAtlas) -> Option<[f64; 2]> {
+        match &self.content {
+            MarkerContent::Icon { name, scale, .. } => {
+                let entry = icons.find(name).and_then(|icon| icons.get(icon))?;
+                let scale = f64::from(scale.max(0.0));
+                Some(entry.size_dp.map(|v| f64::from(v) * scale))
+            }
+            MarkerContent::View { size } => Some(size.map(|v| f64::from(v.max(0.0)))),
+        }
+    }
 }
 
-/// Where a view marker is for a frame, from [`Map::marker_layout`](crate::Map::marker_layout).
+/// `point` turned by `angle` (radians clockwise, y down) around `pivot`.
+pub(crate) fn rotate_around(point: DVec2, pivot: DVec2, angle: f64) -> DVec2 {
+    if angle == 0.0 {
+        return point;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let d = point - pivot;
+    pivot + DVec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos)
+}
+
+/// Where a marker is: for a frame ([`Map::marker_layout`](crate::Map::marker_layout)), or now
+/// ([`Map::marker_place`](crate::Map::marker_place)).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkerPlace {
     /// The marker.
     pub id: MarkerId,
-    /// The view's top-left corner, logical px from the map's top-left, before rotation.
+    /// The content's top-left corner, logical px from the map's top-left, before rotation.
     pub x: f32,
     /// See [`x`](Self::x).
     pub y: f32,
+    /// The content's size, logical px.
+    pub width: f32,
+    /// See [`width`](Self::width).
+    pub height: f32,
     /// Degrees clockwise on screen, around the marker's position (which is at `x + anchor.x × width − offset.x`,
     /// `y + anchor.y × height − offset.y`).
     pub rotation: f32,
@@ -212,19 +240,182 @@ impl Markers {
         views.sort_by_key(|(id, m)| (m.z_index, **id));
         for (&id, marker) in views {
             let MarkerContent::View { size } = marker.content else { continue };
-            let size = size.map(f64::from);
-            let fade = self.fades.get(&id).copied().unwrap_or(1.0);
-            let place = match marker.screen_box(transform, size).filter(|_| marker.visible) {
-                Some(([left, top, ..], _)) => MarkerPlace {
-                    id,
-                    x: left as f32,
-                    y: top as f32,
-                    rotation: marker.screen_angle(transform).to_degrees() as f32,
-                    opacity: (marker.opacity * fade).clamp(0.0, 1.0),
-                },
-                None => MarkerPlace { id, x: 0.0, y: 0.0, rotation: 0.0, opacity: 0.0 },
-            };
+            let size = size.map(|v| f64::from(v.max(0.0)));
+            let place = self.place_with(id, marker, transform, size).unwrap_or(MarkerPlace {
+                id,
+                x: 0.0,
+                y: 0.0,
+                width: size[0] as f32,
+                height: size[1] as f32,
+                rotation: 0.0,
+                opacity: 0.0,
+            });
             out.push(place);
         }
+    }
+
+    /// Where marker `id` is with `transform`, if it's shown: visible, in front of the camera, not faded out by
+    /// collisions, and (an icon marker) with its icon registered.
+    pub(crate) fn place(&self, id: MarkerId, transform: &Transform, icons: &IconAtlas) -> Option<MarkerPlace> {
+        let marker = self.list.get(&id)?;
+        self.place_with(id, marker, transform, marker.size(icons)?).filter(|place| place.opacity > 0.0)
+    }
+
+    fn place_with(&self, id: MarkerId, marker: &Marker, transform: &Transform, size: [f64; 2]) -> Option<MarkerPlace> {
+        if !marker.visible {
+            return None;
+        }
+        let ([left, top, ..], _) = marker.screen_box(transform, size)?;
+        let fade = self.fades.get(&id).copied().unwrap_or(1.0);
+        Some(MarkerPlace {
+            id,
+            x: left as f32,
+            y: top as f32,
+            width: size[0] as f32,
+            height: size[1] as f32,
+            rotation: marker.screen_angle(transform).to_degrees() as f32,
+            opacity: (marker.opacity * fade).clamp(0.0, 1.0),
+        })
+    }
+
+    /// The markers shown at `point` (logical px) with `transform`, topmost first: view markers (which the host draws
+    /// over the map) above icon markers, and each by `z_index`, then newest first.
+    pub(crate) fn at(&self, point: DVec2, transform: &Transform, icons: &IconAtlas) -> Vec<MarkerId> {
+        let mut hits: Vec<(bool, i32, MarkerId)> = Vec::new();
+        for (&id, marker) in &self.list {
+            let Some((p, [width, height])) = self.local(id, marker, point, transform, icons) else { continue };
+            if (0.0..=width).contains(&p.x) && (0.0..=height).contains(&p.y) {
+                hits.push((matches!(marker.content, MarkerContent::View { .. }), marker.z_index, id));
+            }
+        }
+        hits.sort_by(|a, b| b.cmp(a));
+        hits.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// `point` (logical px on the map) in marker `id`'s content with `transform`: logical px from the content's
+    /// top-left corner, in its own unrotated frame (it may be outside the content). `None` if the marker isn't shown.
+    pub(crate) fn local_point(
+        &self,
+        id: MarkerId,
+        point: DVec2,
+        transform: &Transform,
+        icons: &IconAtlas,
+    ) -> Option<DVec2> {
+        let marker = self.list.get(&id)?;
+        self.local(id, marker, point, transform, icons).map(|(p, _)| p)
+    }
+
+    /// `point` in the content of a shown marker, and the content's size.
+    fn local(
+        &self,
+        id: MarkerId,
+        marker: &Marker,
+        point: DVec2,
+        transform: &Transform,
+        icons: &IconAtlas,
+    ) -> Option<(DVec2, [f64; 2])> {
+        let size = marker.size(icons)?;
+        self.place_with(id, marker, transform, size).filter(|place| place.opacity > 0.0)?;
+        let ([left, top, ..], pivot) = marker.screen_box(transform, size)?;
+        // Into the marker's own frame: turn the point back around the pivot.
+        let p = rotate_around(point, pivot, -marker.screen_angle(transform));
+        Some((DVec2::new(p.x - left, p.y - top), size))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use level_geo::{Camera, Viewport};
+    use level_text::{IconBitmap, IconImage};
+
+    use super::*;
+
+    /// (0, 0) at the middle of a 400 × 400 view, north up unless `bearing`.
+    fn transform(bearing: f64) -> Transform {
+        let camera = Camera { bearing, ..Camera::new(LngLat::new(0.0, 0.0), 2.0) };
+        Transform::new(camera, Viewport::new(400.0, 400.0, 1.0))
+    }
+
+    /// An atlas with "dot", 10 × 10 dp.
+    fn icons() -> IconAtlas {
+        let mut atlas = IconAtlas::default();
+        let pixels = [255u8; 20 * 20 * 4];
+        let image = IconImage { width: 20, height: 20, pixels: &pixels, premultiplied: true, pixel_ratio: 2.0 };
+        atlas.insert("dot", &IconBitmap::from_image(&image, false).unwrap()).unwrap();
+        atlas
+    }
+
+    fn near(p: Option<DVec2>, x: f64, y: f64) -> bool {
+        p.is_some_and(|p| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6)
+    }
+
+    #[test]
+    fn touches_find_the_topmost_markers_shown() {
+        let (transform, icons) = (transform(0.0), icons());
+        let mut markers = Markers::default();
+        // A view 40 × 20 centred on (0, 0): [180, 190]–[220, 210] on screen.
+        let view = markers.add(Marker::new(LngLat::new(0.0, 0.0), MarkerContent::view(40.0, 20.0)));
+        // The dot at twice its size, its bottom centre on (0, 0), on top: [190, 180]–[210, 200].
+        let pin = markers.add(Marker {
+            anchor: [0.5, 1.0],
+            z_index: 5,
+            ..Marker::new(
+                LngLat::new(0.0, 0.0),
+                MarkerContent::Icon { name: "dot".into(), scale: 2.0, color: [0.0; 4] },
+            )
+        });
+        // Views are over icons whatever their z-index; outside both, nothing.
+        assert_eq!(markers.at(DVec2::new(200.0, 195.0), &transform, &icons), [view, pin]);
+        assert_eq!(markers.at(DVec2::new(200.0, 185.0), &transform, &icons), [pin]);
+        assert_eq!(markers.at(DVec2::new(215.0, 205.0), &transform, &icons), [view]);
+        assert!(markers.at(DVec2::new(230.0, 200.0), &transform, &icons).is_empty());
+        // Among icons, by z-index, then newest first.
+        let newer = markers.add(Marker {
+            anchor: [0.5, 1.0],
+            z_index: 5,
+            ..Marker::new(LngLat::new(0.0, 0.0), MarkerContent::icon("dot"))
+        });
+        assert_eq!(markers.at(DVec2::new(200.0, 195.0), &transform, &icons), [view, newer, pin]);
+        assert!(markers.remove(newer));
+
+        // Where the touch is in the content, and where the marker is.
+        assert!(near(markers.local_point(view, DVec2::new(185.0, 200.0), &transform, &icons), 5.0, 10.0));
+        let place = markers.place(pin, &transform, &icons).unwrap();
+        assert_eq!((place.x, place.y, place.width, place.height, place.opacity), (190.0, 180.0, 20.0, 20.0, 1.0));
+
+        // Hidden, faded out by collisions, see-through, or an icon not registered: not there.
+        let hidden = |markers: &Markers| markers.at(DVec2::new(200.0, 185.0), &transform, &icons).is_empty();
+        let mut changed = markers.clone();
+        changed.update(pin, Marker { visible: false, ..changed.get(pin).unwrap().clone() });
+        assert!(hidden(&changed) && changed.place(pin, &transform, &icons).is_none());
+        let mut changed = markers.clone();
+        changed.update(pin, Marker { opacity: 0.0, ..changed.get(pin).unwrap().clone() });
+        assert!(hidden(&changed));
+        let mut changed = markers.clone();
+        changed.update(pin, Marker { collision: Some(1.0), ..changed.get(pin).unwrap().clone() });
+        changed.set_fades([(pin, 0.0)]);
+        assert!(hidden(&changed));
+        let mut changed = markers.clone();
+        changed.update(pin, Marker { content: MarkerContent::icon("missing"), ..changed.get(pin).unwrap().clone() });
+        assert!(hidden(&changed) && changed.local_point(pin, DVec2::new(200.0, 185.0), &transform, &icons).is_none());
+    }
+
+    #[test]
+    fn touches_turn_with_the_marker() {
+        let icons = icons();
+        let mut markers = Markers::default();
+        // Turned a quarter clockwise around its centre: its right end points down.
+        let view = markers
+            .add(Marker { rotation: 90.0, ..Marker::new(LngLat::new(0.0, 0.0), MarkerContent::view(40.0, 20.0)) });
+        let north_up = transform(0.0);
+        assert!(near(markers.local_point(view, DVec2::new(200.0, 215.0), &north_up, &icons), 35.0, 10.0));
+        assert_eq!(markers.at(DVec2::new(200.0, 215.0), &north_up, &icons), [view]);
+        assert!(markers.at(DVec2::new(215.0, 200.0), &north_up, &icons).is_empty(), "the unturned box's corner");
+        // Turned with the map, from north: with the map turned a quarter the other way, it's upright on screen.
+        let mut turned = markers.clone();
+        turned.update(view, Marker { rotate_with_map: true, ..turned.get(view).unwrap().clone() });
+        let east_up = transform(90.0);
+        assert!(near(turned.local_point(view, DVec2::new(215.0, 205.0), &east_up, &icons), 35.0, 15.0));
+        assert_eq!(turned.place(view, &east_up, &icons).unwrap().rotation, 0.0);
     }
 }

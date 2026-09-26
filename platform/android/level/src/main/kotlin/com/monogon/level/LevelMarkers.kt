@@ -1,10 +1,10 @@
 package com.monogon.level
 
 import android.graphics.Bitmap
+import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -12,33 +12,34 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCompositionContext
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntSize
+import com.monogon.level.internal.MarkerCapture
+import com.monogon.level.internal.MarkerLayer
+import com.monogon.level.internal.MarkerTargets
 import com.monogon.level.internal.Native
 import kotlin.math.roundToInt
 
 /**
- * What a [LevelMap]'s content can put on the map: [Marker]s the engine draws, and [MarkerView]s, live composables the
- * map moves with it frame by frame. Markers take part in label placement: labels keep clear of them.
+ * What a [LevelMap]'s content can put on the map: [Marker]s showing icons, and [MarkerView]s showing composables, both
+ * drawn by the engine in the map's own frames. Markers take part in label placement: labels keep clear of them.
  */
 @Stable
 class LevelMapScope internal constructor(
     internal val engine: LevelEngine,
     internal val state: LevelMapState,
     internal val handle: Long,
+    internal val layer: MarkerLayer,
 ) {
     /** Physical px per dp. */
     internal var density: Float = 1f
@@ -46,14 +47,31 @@ class LevelMapScope internal constructor(
     /** Marker click handlers, by marker id. */
     internal val clicks = HashMap<Long, () -> Unit>()
 
-    /** Where the view markers go, by marker id. */
+    /** Where the live view markers go, by marker id. */
     internal val views = HashMap<Long, ViewPlace>()
 
-    /** Bumped by whatever may move view markers: touches, camera calls and events, marker changes. */
+    /** The captured views marker views show, by marker id. */
+    internal val captures = HashMap<Long, MarkerCapture>()
+
+    /** Bumped by whatever may move live view markers: touches, camera calls and events, marker changes. */
     internal var activity by mutableIntStateOf(0)
 
     internal fun bump() {
         activity++
+    }
+
+    /** Touches for captured views (see `levelInput`). */
+    internal val targets = object : MarkerTargets {
+        override fun capture(id: Long): MarkerCapture? = captures[id]
+
+        override fun clickable(id: Long): Boolean = clicks.containsKey(id)
+    }
+
+    private val place = FloatArray(6)
+
+    /** Moves the captured views where their markers are now, for accessibility (they aren't drawn there). */
+    internal fun placeViews() {
+        for (capture in captures.values) capture.place(handle, density, place)
     }
 }
 
@@ -86,7 +104,7 @@ internal class ViewPlace {
 
 /**
  * What a [Marker] shows. Anything the app can draw works: a bitmap, SVG path data, an icon registered with
- * [LevelEngine], or a composable rendered to an image ([rememberMarkerIcon]).
+ * [LevelEngine], or a composable ([rememberMarkerIcon]).
  */
 sealed interface MarkerIcon {
     /** The icon registered as [name] with [LevelEngine.addIcon] or [LevelEngine.addSvgIcon]. */
@@ -97,11 +115,6 @@ sealed interface MarkerIcon {
 
     /** SVG path data, drawn at the screen's exact density. */
     class Vector(val icon: VectorIcon, val sdf: Boolean = false) : MarkerIcon
-}
-
-/** A composable rendered to an icon by [rememberMarkerIcon]: its name is set once it has been drawn. */
-internal class ComposedIcon(val name: String) : MarkerIcon {
-    var ready by mutableStateOf(false)
 }
 
 /** The flags `mapAddMarker` takes. */
@@ -119,7 +132,6 @@ private fun markerFlags(
 private fun LevelMapScope.iconName(icon: MarkerIcon): String? {
     val name = when (icon) {
         is MarkerIcon.Named -> icon.name
-        is ComposedIcon -> icon.name.takeIf { icon.ready }
         is MarkerIcon.Image, is MarkerIcon.Vector -> remember(icon) {
             engine.acquireIcon(icon) { name ->
                 when (icon) {
@@ -199,12 +211,20 @@ fun LevelMapScope.Marker(
 }
 
 /**
- * A live composable on the map at [position]: any UI, with its own state, animation, touch handling and semantics.
- * The map places it every frame, with the same camera it draws that frame with, so it moves with the map.
+ * A composable on the map at [position]: any UI, with its own state, animation, touch handling and semantics. The
+ * engine draws it in the map's own frames, like an icon marker, so it moves exactly with the map, never a frame
+ * behind: the composable is drawn on the GPU into the engine's icons each time it changes (on the CPU where the GPU
+ * can't share them), and nothing is drawn while it doesn't change. It's drawn within its measured bounds: what it draws
+ * outside them (a shadow, a scale-up) is cut, so give that room with padding.
  *
  * [anchor], [offset], [rotation], [rotateWithMap], [zIndex], [blocksLabels] and [collisionPriority] work as for
- * [Marker], with the composable's measured size. Touches the content handles (a click, a drag it consumes) are its
- * own; a drag that starts on it and that it doesn't consume pans the map.
+ * [Marker], with the composable's measured size. Touches on it are its own when its content takes them: a tap, or a
+ * drag it handles (scrolling or dragging content); a drag it doesn't handle, or a pinch, moves the map. Accessibility
+ * services find it where the marker is.
+ *
+ * With [live], it's instead a view laid over the map and moved with it every frame: for content that can't be drawn
+ * into an image (a `SurfaceView`, a video). On Android 14+ it then reaches the screen in the same frame as the map;
+ * earlier it may trail it by a frame.
  */
 @Composable
 fun LevelMapScope.MarkerView(
@@ -217,6 +237,88 @@ fun LevelMapScope.MarkerView(
     visible: Boolean = true,
     blocksLabels: Boolean = true,
     collisionPriority: Float? = null,
+    live: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    if (live) {
+        LiveMarkerView(
+            position, anchor, offset, rotation, rotateWithMap, zIndex, visible, blocksLabels, collisionPriority, content,
+        )
+        return
+    }
+    // Until the GPU is ready it isn't known how the view is captured; it isn't shown before anyway.
+    val capture = rememberCapture(accessible = true, content) ?: return
+    val id = remember { LongArray(1) }
+    DisposableEffect(this, capture) {
+        onDispose {
+            if (id[0] != 0L) {
+                Native.mapRemoveMarker(handle, id[0])
+                captures.remove(id[0])
+                id[0] = 0L
+            }
+        }
+    }
+    SideEffect {
+        val floats = floatArrayOf(
+            1f, 0f, 0f, 0f, 1f, 0f, 0f, anchor.x, anchor.y, offset.x.value, offset.y.value, rotation, 1f,
+            collisionPriority ?: 0f,
+        )
+        // Its touches come through the map's input, not as marker clicks.
+        val flags = markerFlags(rotateWithMap, visible, blocksLabels, collisionPriority != null, false)
+        val ints = intArrayOf(zIndex, flags)
+        if (id[0] == 0L) {
+            id[0] = Native.mapAddMarker(handle, 0, position.lng, position.lat, capture.name, floats, ints)
+            captures[id[0]] = capture
+        } else {
+            Native.mapUpdateMarker(handle, id[0], 0, position.lng, position.lat, capture.name, floats, ints)
+        }
+        capture.markerId = id[0]
+        capture.anchorX = anchor.x
+        capture.anchorY = anchor.y
+        capture.offsetX = offset.x.value
+        capture.offsetY = offset.y.value
+        capture.place(handle, density, FloatArray(6))
+    }
+}
+
+/**
+ * [content], composed in the map's marker layer and drawn into a fresh icon whenever it changes (see [MarkerCapture]);
+ * null until the GPU is ready. [accessible]: accessibility services see it (a marker view), or not (an icon).
+ */
+@Composable
+private fun LevelMapScope.rememberCapture(accessible: Boolean, content: @Composable () -> Unit): MarkerCapture? {
+    val gpu = engine.gpuMarkerViews ?: return null
+    val context = LocalContext.current
+    val parent = rememberCompositionContext()
+    val current by rememberUpdatedState(content)
+    val capture = remember(gpu) { MarkerCapture(engine, engine.newIconName(), context, gpu) }
+    DisposableEffect(capture) {
+        capture.view.setParentCompositionContext(parent)
+        capture.view.setContent { current() }
+        if (!accessible) capture.host.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        layer.addView(capture.host)
+        onDispose {
+            // Its composition ends as it leaves the window.
+            layer.removeView(capture.host)
+            capture.release()
+            engine.removeIcon(capture.name)
+        }
+    }
+    return capture
+}
+
+/** A [MarkerView] laid over the map and moved with it every frame (`live = true`). */
+@Composable
+private fun LevelMapScope.LiveMarkerView(
+    position: LngLat,
+    anchor: Offset,
+    offset: DpOffset,
+    rotation: Float,
+    rotateWithMap: Boolean,
+    zIndex: Int,
+    visible: Boolean,
+    blocksLabels: Boolean,
+    collisionPriority: Float?,
     content: @Composable () -> Unit,
 ) {
     val id = remember { LongArray(1) }
@@ -276,35 +378,14 @@ fun LevelMapScope.MarkerView(
 }
 
 /**
- * [content] rendered to a marker icon: any composable (a badge, an avatar, a price tag) drawn once and then shown by
- * the engine like any icon, as crisp as the screen. It's rendered again when [keys] change. For UI that animates or
- * takes touches itself, use a [MarkerView].
+ * [content] as a marker icon: any composable (a badge, an avatar, a price tag), drawn at the screen's density and shown
+ * by the engine like any icon, by as many [Marker]s as use it. It's drawn again whenever it changes, within its
+ * measured bounds (as a [MarkerView] is). Its touches are the markers' ([Marker]'s `onClick`); for content that takes
+ * touches itself, use a [MarkerView].
  */
 @Composable
-fun LevelMapScope.rememberMarkerIcon(vararg keys: Any?, content: @Composable () -> Unit): MarkerIcon {
-    val icon = remember { ComposedIcon(engine.newIconName()) }
-    val layer = rememberGraphicsLayer()
-    val density = LocalDensity.current.density
-    // Laid out at its own size just outside the map (where it can't be seen or touched), and recorded into the layer
-    // instead of drawn.
-    Box(
-        Modifier
-            .layout { measurable, _ ->
-                val placeable = measurable.measure(Constraints())
-                layout(placeable.width, placeable.height) { placeable.place(-placeable.width - 1, -placeable.height - 1) }
-            }
-            .drawWithContent { layer.record { this@drawWithContent.drawContent() } },
-    ) { content() }
-    LaunchedEffect(layer, *keys) {
-        // Two frames: the content is composed, laid out and drawn into the layer.
-        withFrameNanos {}
-        withFrameNanos {}
-        val image = layer.toImageBitmap()
-        if (image.width > 0 && image.height > 0) {
-            engine.addIcon(icon.name, image.asAndroidBitmap(), density)
-            icon.ready = true
-        }
-    }
-    DisposableEffect(icon) { onDispose { engine.removeIcon(icon.name) } }
-    return icon
+fun LevelMapScope.rememberMarkerIcon(content: @Composable () -> Unit): MarkerIcon {
+    val capture = rememberCapture(accessible = false, content)
+    // Until it's drawn, a name nothing is registered under: markers showing it aren't drawn, and take no room.
+    return remember(capture) { MarkerIcon.Named(capture?.name ?: "") }
 }

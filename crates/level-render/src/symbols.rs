@@ -55,6 +55,11 @@
 //! around corners. `σ` combines the style's blur as a Gaussian of `σ = blur / 2` (CSS box shadows) with a pixel filter
 //! of `1 / √(2π)` px, whose edge has the slope of the one-px ramp: `σ² = (blur / 2)² + 1 / 2π`.
 //!
+//! **Snapping.** A quad flagged [`QuadInstance::SNAP`] (colour icon markers), upright and unslanted, is moved by under
+//! half a physical pixel so its top-left corner is on a pixel corner: an image with a texel per physical pixel (an app
+//! view drawn at the screen's density) then covers whole pixels, each texel drawn as it is instead of blurred across two
+//! by filtering, as the platform would draw the view itself.
+//!
 //! **Blending.** Premultiplied colour over the target, whose view is not sRGB: blending happens on the stored gamma
 //! values, like every layer ([`map`](crate::map)). The target's alpha is 1 everywhere between layers, and "over" keeps
 //! it at 1 (`a + 1 · (1 − a)`), so symbols never disturb what the map keeps in it.
@@ -116,11 +121,16 @@ pub struct QuadInstance {
     /// Synthetic italic: slant in degrees (−45‥45), shearing x by −y·tan(slant) around the quad's centre before
     /// rotation (y down, so the top leans right).
     pub slant: i8,
-    /// Reserved (0).
+    /// [`SNAP`](Self::SNAP), or 0.
     pub flags: u8,
 }
 
 impl QuadInstance {
+    /// A flag: an upright, unslanted quad's top-left corner goes to the nearest physical pixel corner, so an image with
+    /// a texel per physical pixel is drawn exactly, texel for pixel, instead of filtered across two. At most half a
+    /// physical pixel off: icons and captured views, not text.
+    pub const SNAP: u8 = 1;
+
     /// `radians` (clockwise; any value, wrapped to −π‥π) in the units of [`angle`](Self::angle).
     pub fn encode_angle(radians: f32) -> i16 {
         // −½‥½ turn (π and −π are both −½), as 65536ths of a turn: π / 32768 radians each.
@@ -475,6 +485,11 @@ impl SymbolAtlases {
     pub(crate) fn page(&self, page: AtlasPage) -> Option<&AtlasTexture> {
         let (atlas, index) = page.slot();
         self.pages[atlas].get(index)?.as_ref()
+    }
+
+    /// The texture of `page`, if it exists, for copies into it on the GPU (usage `COPY_DST`, besides sampling).
+    pub fn page_texture(&self, page: AtlasPage) -> Option<&wgpu::Texture> {
+        self.page(page).map(|page| &page.texture)
     }
 }
 

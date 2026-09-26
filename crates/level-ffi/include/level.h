@@ -286,13 +286,16 @@ typedef struct LvlMarker {
   bool clickable;
 } LvlMarker;
 
-// Where a view marker is for a frame (see `lvl_map_marker_layout`).
+// Where a marker is: for a frame (`lvl_map_marker_layout`), or now (`lvl_map_marker_place`).
 typedef struct LvlMarkerPlace {
   // The marker, from `lvl_map_add_marker`.
   uint64_t id;
-  // The view's top-left corner, points from the map's top-left, before rotation.
+  // The content's top-left corner, points from the map's top-left, before rotation.
   float x;
   float y;
+  // The content's size, points.
+  float width;
+  float height;
   // Degrees clockwise on screen, around the marker's position.
   float rotation;
   // 0–1: the marker's opacity, times its fade when collisions hide it; 0 when hidden or behind the camera.
@@ -766,6 +769,36 @@ size_t lvl_map_marker_layout(const struct LvlMap *map,
                              uint64_t frame_time_ns,
                              struct LvlMarkerPlace *out,
                              size_t capacity);
+
+// The markers shown at `x`, `y` points now, topmost first: where a touch there lands (views above icon markers, then
+// by `z_index`, then newest). Hidden markers, those faded out by collisions and icon markers without their icon aren't
+// there. Writes up to `capacity` ids to `out` and returns how many markers there are.
+//
+// # Safety
+// `map` must be a live map; `out` null (with `capacity` 0) or writable for `capacity` ids.
+size_t lvl_map_markers_at(const struct LvlMap *map,
+                          double x,
+                          double y,
+                          uint64_t *out,
+                          size_t capacity);
+
+// The point `x`, `y` (points on the map) in marker `id`'s content now: points from the content's top-left, in its
+// own unrotated frame, into `out[0..2]` (where a touch lands in the view the marker shows). False if the marker isn't
+// shown.
+//
+// # Safety
+// `map` must be a live map; `out` writable for 2 floats.
+bool lvl_map_marker_point(const struct LvlMap *map,
+                          uint64_t id,
+                          double x,
+                          double y,
+                          float *out);
+
+// Where marker `id` is now, into `out`. False if it isn't shown.
+//
+// # Safety
+// `map` must be a live map; `out` writable.
+bool lvl_map_marker_place(const struct LvlMap *map, uint64_t id, struct LvlMarkerPlace *out);
 
 #ifdef __cplusplus
 }  // extern "C"

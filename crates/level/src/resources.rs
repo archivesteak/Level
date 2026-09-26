@@ -72,9 +72,14 @@ impl Resources {
         self.fonts_generation.load(Ordering::Acquire)
     }
 
-    /// Changes whenever an icon is added, replaced or removed.
+    /// Changes whenever an icon tiles use is added, replaced or removed.
     pub fn icons_generation(&self) -> u64 {
         lock_atlas(&self.symbols.read().icons).generation()
+    }
+
+    /// The largest side an icon can have, in texels.
+    pub fn max_icon_side(&self) -> u32 {
+        lock_atlas(&self.symbols.read().icons).max_side()
     }
 
     /// Adds a font file and returns its full name.
@@ -209,6 +214,8 @@ mod tests {
     #[test]
     fn vector_icons_follow_the_densest_screen() {
         let resources = Resources::new();
+        // Tiles use "square": changes to it bump the generation.
+        lock_atlas(&resources.symbols().icons).lookup("square");
         let generation = resources.icons_generation();
         resources.add_vector_icon("square", square(), false).unwrap();
         assert!(resources.icons_generation() > generation);

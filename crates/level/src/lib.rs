@@ -5,23 +5,39 @@
 
 pub mod cache;
 pub mod clock;
+#[cfg(all(target_os = "android", feature = "vulkan"))]
+mod compositor;
 mod control;
 mod engine;
 pub mod fetch;
 mod gpu_thread;
+#[cfg(all(target_os = "android", feature = "vulkan"))]
+mod icon_surface;
 mod loader;
 mod markers;
+#[cfg(target_os = "android")]
+mod ndk;
 mod resources;
 mod source;
 mod style;
 mod surface;
 mod symbols;
 mod tiles;
+#[cfg(all(target_os = "android", feature = "vulkan"))]
+mod vk_interop;
 pub mod worker;
 
-pub use engine::{Engine, EngineConfig, Event, FrameClock, Map, MapId, MapTap, Snapshot, VsyncRequester, VsyncSink};
+#[cfg(all(target_os = "android", feature = "vulkan"))]
+pub use compositor::HostTransaction;
+#[cfg(all(target_os = "android", feature = "vulkan"))]
+pub use engine::HostFrame;
+pub use engine::{
+    Engine, EngineConfig, Event, FrameClock, HostFrameResult, Map, MapId, MapTap, Snapshot, VsyncRequester, VsyncSink,
+};
 pub use fetch::{FetchCompletion, FetchRequest, FetchResult, Fetcher, RequestId};
 pub use gpu_thread::geojson::GeoJson;
+#[cfg(all(target_os = "android", feature = "vulkan"))]
+pub use icon_surface::{IconSurface, IconSurfaceError};
 pub use level_geo::{
     Camera, CameraConstraints, ChangeReason, CubicBezier, DVec2, EaseOptions, Easing, EdgeInsets, FlyOptions,
     GestureConfig, GestureFlags, GesturePhase, LngLat, LngLatBounds, PlatformGesture, Pointer, Spring, TouchEvent,

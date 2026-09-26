@@ -9,9 +9,13 @@ import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.monogon.level.internal.Native
 import com.monogon.level.internal.TileFetcher
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.IdentityHashMap
 import org.json.JSONObject
 
@@ -30,6 +34,16 @@ class LevelEngine private constructor(context: Context) {
     /** The graphics API in use once the GPU is ready ("Vulkan" or "Gl"), for diagnostics. */
     @Volatile var backend: String? = null
         private set
+
+    /**
+     * How marker views reach the engine: null until the GPU is ready, then true where they're drawn on the GPU straight
+     * into the engine's icons (Android 10+ on Vulkan), false where they're drawn on the CPU and uploaded.
+     */
+    internal var gpuMarkerViews by mutableStateOf<Boolean?>(null)
+        private set
+
+    /** The largest side an icon can have, in px. */
+    internal val maxIconSide: Int by lazy { Native.engineMaxIconSide(handle) }
 
     init {
         val fetcher = TileFetcher()
@@ -135,6 +149,19 @@ class LevelEngine private constructor(context: Context) {
     /** Removes the icon [name]. Returns whether there was one. */
     fun removeIcon(name: String): Boolean = Native.engineRemoveIcon(handle, name)
 
+    /**
+     * Registers [bitmap] (ARGB_8888, not hardware) as the icon [name] at [pixelRatio], reading its premultiplied pixels
+     * as they are. Returns null, or why they were refused.
+     */
+    internal fun addIconPixels(name: String, bitmap: Bitmap, pixelRatio: Float, pixels: ByteBuffer): String? {
+        pixels.clear()
+        // ARGB_8888 is R, G, B, A bytes in memory, premultiplied.
+        bitmap.copyPixelsToBuffer(pixels)
+        return Native.engineAddIcon(
+            handle, name, bitmap.width, bitmap.height, pixels.array(), true, pixelRatio, false,
+        )
+    }
+
     /** An icon registered for markers from a bitmap or vector icon, and how many markers use it. */
     private class SharedIcon(val name: String) {
         var users = 0
@@ -188,8 +215,12 @@ class LevelEngine private constructor(context: Context) {
                     backend = name
                     Log.i(TAG, "GPU ready: $name on ${event.getString("adapter")}")
                     BackendPolicy.gpuReady(context, name)
+                    gpuMarkerViews = Build.VERSION.SDK_INT >= 29 && Native.engineIconSurfaces(handle) == 1
                 }
-                "failed" -> Log.e(TAG, "Level failed: ${event.getString("message")}")
+                "failed" -> {
+                    Log.e(TAG, "Level failed: ${event.getString("message")}")
+                    gpuMarkerViews = false
+                }
                 else -> Log.d(TAG, text)
             }
         }

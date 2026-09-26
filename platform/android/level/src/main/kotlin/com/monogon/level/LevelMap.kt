@@ -1,6 +1,11 @@
 package com.monogon.level
 
+import android.os.Build
 import android.util.Log
+import android.view.SurfaceControl
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.AndroidExternalSurfaceZOrder
 import androidx.compose.foundation.layout.Box
@@ -21,8 +26,11 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.monogon.level.internal.MarkerLayer
 import com.monogon.level.internal.Native
 import com.monogon.level.internal.levelInput
 import kotlinx.coroutines.flow.first
@@ -91,7 +99,8 @@ fun LevelMap(
         val c = state.initialCamera
         Native.mapNew(engine.handle, c.center.lng, c.center.lat, c.zoom, c.bearing, c.pitch)
     }
-    val scope = remember(map) { LevelMapScope(engine, state, map) }
+    val layer = remember(context) { MarkerLayer(context) }
+    val scope = remember(map, layer) { LevelMapScope(engine, state, map, layer) }
     scope.density = density
     val shown = remember(map) { ShownTheme() }
     DisposableEffect(map, state) {
@@ -109,7 +118,11 @@ fun LevelMap(
                 "camera_changed", "camera_idle" -> {
                     state.onCameraEvent(type, event.optString("reason"))
                     scope.bump()
+                    // At rest: accessibility finds marker views where their markers are.
+                    if (type == "camera_idle") scope.placeViews()
                 }
+                // A host-paced map needs a frame (tiles arrived, a fade runs): the view loop draws it.
+                "frame_wanted" -> scope.bump()
                 "click" -> currentOnClick?.invoke(mapClick(event))
                 "long_press" -> currentOnLongClick?.invoke(mapClick(event))
                 "marker_click" -> scope.clicks[event.getLong("marker")]?.invoke()
@@ -165,11 +178,21 @@ fun LevelMap(
         Native.mapSetGestures(map, gestures.flags)
         onDispose { }
     }
-    // View markers follow the map, frame by frame.
-    LaunchedEffect(scope) { followViews(scope) }
+    // View markers follow the map, frame by frame, and reach the screen with it.
+    val view = LocalView.current
+    val driver = remember(scope, view) { FrameDriver(scope, view) }
+    DisposableEffect(driver) {
+        view.viewTreeObserver.addOnPreDrawListener(driver)
+        onDispose {
+            view.viewTreeObserver.removeOnPreDrawListener(driver)
+            driver.dispose()
+        }
+    }
+    LaunchedEffect(driver) { followViews(scope, driver) }
 
-    // Touches go to the map unless markers on top take them (see `levelInput`).
-    Box(modifier.levelInput(map = { state.handle }, density = { density }, onInput = scope::bump)) {
+    // Touches go to the map unless markers take them (see `levelInput`).
+    val input = Modifier.levelInput(map = { state.handle }, density = { density }, scope.targets, onInput = scope::bump)
+    Box(modifier.then(input)) {
         AndroidExternalSurface(
             modifier = Modifier.matchParentSize(),
             isOpaque = true,
@@ -181,6 +204,11 @@ fun LevelMap(
                 surface.onDestroyed { Native.mapDetachSurface(map) }
             }
         }
+        // Marker views' composables: laid out and drawn into the engine's icons, not shown here.
+        AndroidView(
+            factory = { layer.apply { (parent as? ViewGroup)?.removeView(this) } },
+            modifier = Modifier.matchParentSize(),
+        )
         scope.content()
     }
 }
@@ -192,39 +220,112 @@ private fun mapClick(event: JSONObject): MapClick {
 }
 
 /**
- * Moves the view markers every frame something may move them, asking the engine where they are for the frame's
- * time: Choreographer's frame time, the one the map draws that frame for, so views and map move together. While nothing
- * changes it waits, drawing no frames.
+ * Moves the view markers every frame something may move them, while nothing changes it waits, drawing no frames.
+ *
+ * Each frame lays the views out for the frame's time (Choreographer's), the time the map draws its frame for. That
+ * alone isn't enough: the map is on its own surface, which the compositor may show a frame before or after the UI.
+ * So while views are on the map (and the device can, Android 14+ on Vulkan) the UI drives the map's frames and hands
+ * each to the compositor in the same transaction as the UI frame that moves the views ([FrameDriver]): both reach
+ * the screen together, every frame.
  */
-private suspend fun followViews(scope: LevelMapScope) {
-    var ids = LongArray(16)
-    var values = FloatArray(64)
+private suspend fun followViews(scope: LevelMapScope, driver: FrameDriver) {
     var quiet = 0
     while (true) {
         val seen = scope.activity
+        driver.updatePacing()
         if (scope.views.isEmpty()) {
             snapshotFlow { scope.activity }.first { it != seen }
             continue
         }
-        var changed = false
-        withFrameNanos { frameTime ->
-            var count = Native.mapMarkerLayout(scope.handle, frameTime, ids, values)
-            if (count > ids.size) {
-                ids = LongArray(count * 2)
-                values = FloatArray(count * 8)
-                count = Native.mapMarkerLayout(scope.handle, frameTime, ids, values)
-            }
-            for (i in 0 until count) {
-                val place = scope.views[ids[i]] ?: continue
-                changed = place.set(values[4 * i], values[4 * i + 1], values[4 * i + 2], values[4 * i + 3]) || changed
-            }
-        }
+        var moved = false
+        withFrameNanos { frameTime -> moved = driver.frame(frameTime) }
         // Two quiet frames in a row (an animation's first frame may not move yet): nothing moves, so wait.
-        quiet = if (changed || scope.activity != seen || scope.state.isMoving) 0 else quiet + 1
+        val busy = moved || driver.mapWantsMore || scope.activity != seen || scope.state.isMoving
+        quiet = if (busy) 0 else quiet + 1
         if (quiet >= 2) {
             val last = scope.activity
             snapshotFlow { scope.activity }.first { it != last }
             quiet = 0
+        }
+    }
+}
+
+/**
+ * A map's frames and its view markers, one UI frame at a time (see [followViews]).
+ *
+ * While host-paced, [frame] starts the map's frame for the UI frame's time (the engine draws it on its own thread
+ * while Compose lays out and draws), and just before the UI frame is drawn [onPreDraw] waits for it and adds it to
+ * that frame's transaction ([android.view.AttachedSurfaceControl.applyTransactionOnDraw]).
+ */
+private class FrameDriver(private val scope: LevelMapScope, private val view: View) : ViewTreeObserver.OnPreDrawListener {
+    private val transaction = if (Build.VERSION.SDK_INT >= 34) SurfaceControl.Transaction() else null
+    private var hostPaced = false
+    private var begun = false
+    private var ids = LongArray(16)
+    private var values = FloatArray(64)
+
+    /** The map wanted another frame when its last frame was done (it's moving or loading). */
+    var mapWantsMore = false
+        private set
+
+    /** The UI drives the map's frames while views are on it, where the map can show frames with the UI's. */
+    fun updatePacing() {
+        val sync = Build.VERSION.SDK_INT >= 34 && transaction != null && scope.views.isNotEmpty() &&
+            view.rootSurfaceControl != null && Native.mapCanSync(scope.handle)
+        if (sync != hostPaced) {
+            hostPaced = sync
+            mapWantsMore = sync
+            Native.mapSetHostPaced(scope.handle, sync)
+        }
+    }
+
+    /** The frame at [frameTime]: the map's (when host-paced) and the views' places. Returns whether a view moved. */
+    fun frame(frameTime: Long): Boolean {
+        updatePacing()
+        if (hostPaced && Native.mapBeginHostFrame(scope.handle, frameTime, transaction!!)) {
+            begun = true
+            // The UI draws a frame now, so the map's goes with it.
+            view.invalidate()
+        }
+        var count = Native.mapMarkerLayout(scope.handle, frameTime, ids, values)
+        if (count > ids.size) {
+            ids = LongArray(count * 2)
+            values = FloatArray(count * 8)
+            count = Native.mapMarkerLayout(scope.handle, frameTime, ids, values)
+        }
+        var moved = false
+        for (i in 0 until count) {
+            val place = scope.views[ids[i]] ?: continue
+            moved = place.set(values[4 * i], values[4 * i + 1], values[4 * i + 2], values[4 * i + 3]) || moved
+        }
+        return moved
+    }
+
+    override fun onPreDraw(): Boolean {
+        finishMapFrame()
+        return true
+    }
+
+    /** Adds the map's frame, once drawn, to the UI frame about to be drawn. */
+    private fun finishMapFrame() {
+        if (!begun) return
+        begun = false
+        val flags = Native.mapFinishHostFrame(scope.handle)
+        mapWantsMore = flags and 2 != 0
+        val transaction = transaction ?: return
+        if (flags and 1 != 0 && Build.VERSION.SDK_INT >= 34) {
+            val root = view.rootSurfaceControl
+            // Not drawing (say, detached): shown at once rather than never.
+            if (root == null || !root.applyTransactionOnDraw(transaction)) transaction.apply()
+        }
+    }
+
+    /** Hands the map's frames back to the engine. */
+    fun dispose() {
+        finishMapFrame()
+        if (hostPaced) {
+            hostPaced = false
+            Native.mapSetHostPaced(scope.handle, false)
         }
     }
 }

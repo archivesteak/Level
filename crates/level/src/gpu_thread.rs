@@ -131,10 +131,64 @@ pub(crate) enum Msg {
         timeout_ns: u64,
         done: Sender<Result<Snapshot, String>>,
     },
+    /// The host drives the map's frames ([`Map::set_host_paced`](crate::Map::set_host_paced)).
+    SetHostPaced {
+        map: MapId,
+        on: bool,
+    },
+    /// A frame of a host-paced map, for the host's UI frame at `frame_time_ns`.
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    HostFrame {
+        map: MapId,
+        frame_time_ns: u64,
+        transaction: crate::compositor::HostTransaction,
+        done: Sender<HostFrameResult>,
+    },
+    /// Icon surfaces come and go, and have frames (see [`crate::icon_surface`]).
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    IconSurface(crate::icon_surface::IconSurfaceMsg),
     Vsync(u64),
     Pause(Sender<()>),
     Resume,
     Shutdown,
+}
+
+/// What a host frame did ([`Map::host_frame`](crate::Map::host_frame)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostFrameResult {
+    /// The map's frame went into the host's transaction.
+    pub presented: bool,
+    /// The map wants another frame (it's moving or loading): keep driving frames.
+    pub wants_more: bool,
+}
+
+/// Where a map draws on screen. One per map, so the variants' sizes don't matter.
+#[allow(clippy::large_enum_variant)]
+enum Target {
+    /// A swapchain: frames are shown as they're presented.
+    Swapchain(SurfaceTarget),
+    /// Android's compositor: frames can go into the host's transactions (see [`crate::compositor`]).
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    Compositor(crate::compositor::Compositor),
+}
+
+impl Target {
+    fn resize(&mut self, ctx: &GpuContext, width: u32, height: u32) {
+        match self {
+            Target::Swapchain(target) => target.resize(ctx, width, height),
+            #[cfg(all(target_os = "android", feature = "vulkan"))]
+            Target::Compositor(compositor) => compositor.resize(ctx, width, height),
+        }
+    }
+}
+
+/// Where a frame goes once drawn.
+enum Via {
+    /// Shown as soon as it's done.
+    Own,
+    /// Into the host's transaction for its UI frame.
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    Host(crate::compositor::HostTransaction),
 }
 
 /// One source of one map.
@@ -190,7 +244,14 @@ impl PaletteFade {
 }
 
 struct MapState {
-    target: Option<SurfaceTarget>,
+    target: Option<Target>,
+    /// The host drives this map's frames: the GPU thread draws it only when the host asks (or for a snapshot).
+    host_paced: bool,
+    /// A `FrameWanted` event went out since the last host frame.
+    frame_wanted_sent: bool,
+    /// The last frame drawn went into the host's transaction.
+    #[cfg_attr(not(all(target_os = "android", feature = "vulkan")), allow(dead_code))]
+    presented_host_frame: bool,
     /// The window a desktop surface draws on, kept alive until after the surface (so declared after it).
     surface_owner: Option<Box<dyn Any + Send>>,
     renderer: Option<MapRenderer>,
@@ -245,6 +306,9 @@ impl MapState {
         let transform = control.lock().transform().clone();
         Self {
             target: None,
+            host_paced: false,
+            frame_wanted_sent: false,
+            presented_host_frame: false,
             surface_owner: None,
             renderer: None,
             snapshot_renderer: None,
@@ -291,6 +355,12 @@ impl MapState {
         (self.dirty || self.moving) && (self.target.is_some() || !self.snapshots.is_empty())
     }
 
+    /// The GPU thread's own frames draw this map: it isn't host-paced, or a snapshot waits (the host may not be
+    /// drawing, say in the background).
+    fn wants_own_frame(&self) -> bool {
+        self.wants_frame() && (!self.host_paced || !self.snapshots.is_empty())
+    }
+
     /// Every source is resolved, every tile the view wants has arrived, no theme switch is fading and labels have
     /// settled.
     fn is_complete(&self) -> bool {
@@ -308,6 +378,7 @@ impl MapState {
     /// Lets go of the surface, then of the window it was on.
     fn release_surface(&mut self) {
         self.target = None;
+        self.control.lock().composited = false;
         self.surface_owner = None;
         self.presented_complete = false;
     }
@@ -323,6 +394,9 @@ struct GpuThread {
     maps: BTreeMap<MapId, MapState>,
     /// The glyph and icon pages on the GPU, shared by every map.
     atlases: Option<SymbolAtlases>,
+    /// Icon surfaces' readers and their copies into the atlas.
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    icon_surfaces: crate::icon_surface::IconSurfaces,
     paused: bool,
     vsync_requested: bool,
 }
@@ -346,6 +420,8 @@ pub(crate) fn spawn(
                 pipelines: HashMap::new(),
                 maps: BTreeMap::new(),
                 atlases: None,
+                #[cfg(all(target_os = "android", feature = "vulkan"))]
+                icon_surfaces: Default::default(),
                 paused: false,
                 vsync_requested: false,
             };
@@ -362,8 +438,19 @@ thread_local! {
 
 impl GpuThread {
     fn init(&mut self, options: &GpuOptions) {
+        // Android: the extensions compositor presentation needs, where the device has them all.
+        #[cfg(all(target_os = "android", feature = "vulkan"))]
+        let options = &GpuOptions { vulkan_extensions: crate::compositor::VULKAN_EXTENSIONS, ..options.clone() };
         match catch_unwind(|| GpuContext::new(options)) {
             Ok(Ok(ctx)) => {
+                // Before `GpuReady`, so hosts hearing of it can rely on this.
+                #[cfg(all(target_os = "android", feature = "vulkan"))]
+                {
+                    let supported = crate::icon_surface::supported(&ctx);
+                    self.shared
+                        .icon_surfaces
+                        .store(if supported { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+                }
                 self.shared.push_event(Event::GpuReady {
                     backend: format!("{:?}", ctx.info.backend),
                     adapter: ctx.info.name.clone(),
@@ -377,6 +464,8 @@ impl GpuThread {
     }
 
     fn fail(&self, message: String) {
+        #[cfg(all(target_os = "android", feature = "vulkan"))]
+        self.shared.icon_surfaces.store(2, std::sync::atomic::Ordering::Release);
         log::error!("Level can't render: {message}");
         self.shared.push_event(Event::Failed { message });
     }
@@ -417,7 +506,7 @@ impl GpuThread {
     }
 
     fn self_paced_frame_due(&self) -> bool {
-        matches!(self.clock, FrameClock::SelfPaced) && !self.paused && self.maps.values().any(MapState::wants_frame)
+        matches!(self.clock, FrameClock::SelfPaced) && !self.paused && self.maps.values().any(MapState::wants_own_frame)
     }
 
     /// A timer went off: the maps whose deadline passed get a frame (which ticks the camera and retries tiles).
@@ -432,11 +521,21 @@ impl GpuThread {
     }
 
     fn schedule_frame(&mut self) {
-        if self.paused || self.vsync_requested {
+        if self.paused {
+            return;
+        }
+        // Host-paced maps that need a frame ask their host for one, once until it comes.
+        for (&id, state) in &mut self.maps {
+            if state.host_paced && state.wants_frame() && !state.frame_wanted_sent {
+                state.frame_wanted_sent = true;
+                self.shared.push_event(Event::FrameWanted(id));
+            }
+        }
+        if self.vsync_requested {
             return;
         }
         if let FrameClock::External(requester) = &self.clock
-            && self.maps.values().any(MapState::wants_frame)
+            && self.maps.values().any(MapState::wants_own_frame)
         {
             self.vsync_requested = true;
             requester.request_vsync();
@@ -494,6 +593,10 @@ impl GpuThread {
             Msg::ResourcesChanged => {
                 for state in self.maps.values_mut() {
                     resources_changed(state, &self.shared.resources);
+                    // Markers look their icons up every frame: whatever changed, they're drawn again.
+                    if !state.markers.is_empty() {
+                        state.dirty = true;
+                    }
                 }
             }
             Msg::Wake { map } => {
@@ -558,6 +661,28 @@ impl GpuThread {
                     let _ = done.send(Err(error.into()));
                 }
             }
+            Msg::SetHostPaced { map, on } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    state.host_paced = on;
+                    state.frame_wanted_sent = false;
+                    state.dirty = true;
+                }
+            }
+            #[cfg(all(target_os = "android", feature = "vulkan"))]
+            Msg::HostFrame { map, frame_time_ns, transaction, done } => {
+                let result = self.host_frame(map, frame_time_ns, transaction);
+                let _ = done.send(result);
+            }
+            #[cfg(all(target_os = "android", feature = "vulkan"))]
+            Msg::IconSurface(msg) => {
+                use crate::icon_surface::IconSurfaceMsg;
+                match msg {
+                    IconSurfaceMsg::Add(reader) => self.icon_surfaces.add(*reader),
+                    IconSurfaceMsg::Drop(serial) => self.icon_surfaces.remove(serial),
+                    IconSurfaceMsg::Frame(serial) if self.paused => self.icon_surfaces.defer(serial),
+                    IconSurfaceMsg::Frame(serial) => self.icon_surface_frame(serial),
+                }
+            }
             Msg::Vsync(frame_time_ns) => {
                 self.vsync_requested = false;
                 self.render_frame(frame_time_ns);
@@ -572,6 +697,10 @@ impl GpuThread {
             Msg::Resume => {
                 self.paused = false;
                 self.maps.values_mut().for_each(|m| m.dirty = true);
+                #[cfg(all(target_os = "android", feature = "vulkan"))]
+                for serial in self.icon_surfaces.resume() {
+                    self.icon_surface_frame(serial);
+                }
             }
             Msg::Shutdown => {}
         }
@@ -582,14 +711,24 @@ impl GpuThread {
         let Some(ctx) = &self.ctx else { return };
         let Some(state) = self.maps.get_mut(&map) else { return };
         state.release_surface();
+        // Android 14+ on Vulkan: through the compositor, so the host can show frames with its UI.
+        #[cfg(all(target_os = "android", feature = "vulkan"))]
+        if let Some(compositor) = compositor_for(ctx, &source, width, height) {
+            state.target = Some(Target::Compositor(compositor));
+            state.control.lock().composited = true;
+            state.set_size(width, height, pixel_ratio);
+            self.shows_at_scale(pixel_ratio);
+            return;
+        }
         let target = source.create(&ctx.instance).and_then(|created| {
             let target = SurfaceTarget::new(ctx, created.surface, width, height).map_err(|e| e.to_string())?;
             Ok((target, created.owner))
         });
         match target {
             Ok((target, owner)) => {
-                state.target = Some(target);
+                state.target = Some(Target::Swapchain(target));
                 state.surface_owner = owner;
+                state.control.lock().composited = false;
                 state.set_size(width, height, pixel_ratio);
                 self.shows_at_scale(pixel_ratio);
             }
@@ -612,12 +751,76 @@ impl GpuThread {
         }
     }
 
+    /// Copies icon surface `serial`'s latest frame into its icon: the maps showing the icon draw again (and place
+    /// labels again around markers whose icon changed size).
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    fn icon_surface_frame(&mut self, serial: u64) {
+        let (Some(ctx), Some(atlases)) = (&self.ctx, &mut self.atlases) else { return };
+        let resources = self.shared.resources.symbols();
+        let generation = self.shared.resources.icons_generation();
+        let Some(shown) = self.icon_surfaces.frame(serial, ctx, atlases, &resources) else { return };
+        // A style's symbols may show the icon too: those tiles are laid out again at a new size, and every map draws.
+        let in_tiles = lock_atlas(&resources.icons).used_by_tiles(&shown.name);
+        let resized_in_tiles = self.shared.resources.icons_generation() != generation;
+        for state in self.maps.values_mut() {
+            if resized_in_tiles {
+                resources_changed(state, &self.shared.resources);
+            }
+            let in_markers = state.markers.iter().any(|(_, marker)| match &marker.content {
+                crate::markers::MarkerContent::Icon { name, .. } => **name == *shown.name,
+                crate::markers::MarkerContent::View { .. } => false,
+            });
+            if in_markers || in_tiles {
+                state.dirty = true;
+            }
+            if in_markers && shown.resized {
+                state.symbols.markers_resized();
+            }
+        }
+    }
+
     fn render_frame(&mut self, frame_time_ns: u64) {
         if self.paused {
             return;
         }
-        let Some(ctx) = &self.ctx else { return };
-        let Some(atlases) = &mut self.atlases else { return };
+        let maps: Vec<(MapId, Via)> =
+            self.maps.iter().filter(|(_, state)| state.wants_own_frame()).map(|(&id, _)| (id, Via::Own)).collect();
+        let skipped = self.draw_maps(frame_time_ns, maps);
+        if skipped && matches!(self.clock, FrameClock::SelfPaced) {
+            // Occluded or minimised windows: don't spin.
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        self.schedule_frame();
+    }
+
+    /// Draws host-paced map `map` for the host's UI frame at `frame_time_ns`, into the host's `transaction`.
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    fn host_frame(
+        &mut self,
+        map: MapId,
+        frame_time_ns: u64,
+        transaction: crate::compositor::HostTransaction,
+    ) -> HostFrameResult {
+        let Some(state) = self.maps.get_mut(&map) else { return HostFrameResult::default() };
+        if self.paused || !matches!(state.target, Some(Target::Compositor(_))) {
+            return HostFrameResult { presented: false, wants_more: state.wants_frame() };
+        }
+        state.frame_wanted_sent = false;
+        // Nothing changed: the screen keeps the map as it is, and the host's frame goes without a map frame.
+        if !state.wants_frame() {
+            return HostFrameResult::default();
+        }
+        self.draw_maps(frame_time_ns, vec![(map, Via::Host(transaction))]);
+        let state = self.maps.get(&map);
+        let presented = state.is_some_and(|s| s.presented_host_frame);
+        let wants_more = state.is_some_and(MapState::wants_frame);
+        HostFrameResult { presented, wants_more }
+    }
+
+    /// Draws `maps` for `frame_time_ns`, each shown as its `Via` says. Returns whether a surface skipped the frame.
+    fn draw_maps(&mut self, frame_time_ns: u64, maps: Vec<(MapId, Via)>) -> bool {
+        let Some(ctx) = &self.ctx else { return false };
+        let Some(atlases) = &mut self.atlases else { return false };
         let now_ns = clock::now_ns();
         let mut budget = UploadBudget::per_frame();
         let mut skipped = false;
@@ -626,12 +829,9 @@ impl GpuThread {
         let resources = self.shared.resources.symbols();
         upload_atlases(ctx, atlases, &resources);
         let atlases = &*atlases;
-        let ids: Vec<MapId> = self.maps.keys().copied().collect();
-        for id in ids {
+        for (id, via) in maps {
             let Some(state) = self.maps.get_mut(&id) else { continue };
-            if !state.wants_frame() {
-                continue;
-            }
+            state.presented_host_frame = false;
             let loader = &self.shared.loader;
             let sender = &self.shared.commands;
             let pipelines = &mut self.pipelines;
@@ -639,8 +839,10 @@ impl GpuThread {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 prepare(state, id, frame_time_ns, now_ns, loader, sender, ctx, arena, &mut budget);
                 place_symbols(state, &resources, frame_time_ns);
-                let outcome = if state.target.is_some() {
-                    draw(ctx, arena, pipelines, atlases, state)
+                // A host-paced map drawn for a snapshot isn't shown: the host shows its frames.
+                let own_frame_of_host_paced = state.host_paced && matches!(via, Via::Own);
+                let outcome = if state.target.is_some() && !own_frame_of_host_paced {
+                    draw(ctx, arena, pipelines, atlases, state, via)
                 } else {
                     DrawOutcome::Headless
                 };
@@ -675,11 +877,36 @@ impl GpuThread {
         }
         // Glyphs this frame used stay put until the next; the rest may be evicted (unless tiles pin them).
         lock_atlas(&resources.glyphs).next_epoch();
-        if skipped && matches!(self.clock, FrameClock::SelfPaced) {
-            // Occluded or minimised windows: don't spin.
-            std::thread::sleep(Duration::from_millis(16));
+        skipped
+    }
+}
+
+/// A compositor presenter on the Android window `source`, when this device and Android version support one.
+#[cfg(all(target_os = "android", feature = "vulkan"))]
+fn compositor_for(
+    ctx: &GpuContext,
+    source: &SurfaceSource,
+    width: u32,
+    height: u32,
+) -> Option<crate::compositor::Compositor> {
+    use raw_window_handle::RawWindowHandle;
+
+    if !crate::compositor::available(ctx) {
+        return None;
+    }
+    let SurfaceSource::Raw(raw) = source else { return None };
+    let RawWindowHandle::AndroidNdk(window) = raw.window else { return None };
+    // SAFETY: the host keeps the window alive until `detach_surface` returns (`SurfaceSource::raw`), and `available`
+    // was checked.
+    match unsafe { crate::compositor::Compositor::new(ctx, window.a_native_window, width, height) } {
+        Ok(compositor) => {
+            log::info!("presenting through the compositor");
+            Some(compositor)
         }
-        self.schedule_frame();
+        Err(e) => {
+            log::warn!("can't present through the compositor ({e}); using a swapchain");
+            None
+        }
     }
 }
 
@@ -720,7 +947,7 @@ fn report_camera(shared: &Shared, map: MapId, state: &mut MapState) {
 }
 
 /// Writes the glyphs and icons queued since the last frame into the GPU's atlas pages.
-fn upload_atlases(ctx: &GpuContext, atlases: &mut SymbolAtlases, resources: &SymbolResources) {
+pub(crate) fn upload_atlases(ctx: &GpuContext, atlases: &mut SymbolAtlases, resources: &SymbolResources) {
     let (page_size, glyphs) = {
         let mut atlas = lock_atlas(&resources.glyphs);
         (atlas.config().page_size, atlas.take_uploads())
@@ -1100,17 +1327,25 @@ fn draw(
     pipelines: &mut HashMap<wgpu::TextureFormat, Arc<Pipelines>>,
     atlases: &SymbolAtlases,
     state: &mut MapState,
+    via: Via,
 ) -> DrawOutcome {
     let complete = state.is_complete();
-    let MapState { target, renderer, pixel_ratio, background, transform, style, palette, sources, symbols, .. } = state;
-    let Some(target) = target else { return DrawOutcome::Skipped };
-    let surface_frame = match target.acquire(ctx) {
-        Acquired::Frame(frame) => frame,
-        Acquired::Reconfigured => return DrawOutcome::Retry,
-        Acquired::Skip => return DrawOutcome::Skipped,
-        Acquired::Lost => return DrawOutcome::Lost,
-    };
-    let renderer = renderer_for(ctx, pipelines, renderer, target.format());
+    let MapState {
+        target,
+        renderer,
+        pixel_ratio,
+        background,
+        transform,
+        style,
+        palette,
+        sources,
+        symbols,
+        presented_host_frame,
+        ..
+    } = state;
+    // Only Android's compositor shows frames other than at once.
+    #[cfg(not(all(target_os = "android", feature = "vulkan")))]
+    let _ = (via, presented_host_frame);
     let scene = Scene {
         transform,
         style: style.as_ref(),
@@ -1122,10 +1357,41 @@ fn draw(
         atlases,
     };
     let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("level frame") });
-    encode(ctx, arena, renderer, &scene, &target.views(&surface_frame), &mut encoder);
-    ctx.queue.submit([encoder.finish()]);
-    surface_frame.present(ctx);
-    DrawOutcome::Presented { complete }
+    match target {
+        None => DrawOutcome::Skipped,
+        Some(Target::Swapchain(target)) => {
+            let surface_frame = match target.acquire(ctx) {
+                Acquired::Frame(frame) => frame,
+                Acquired::Reconfigured => return DrawOutcome::Retry,
+                Acquired::Skip => return DrawOutcome::Skipped,
+                Acquired::Lost => return DrawOutcome::Lost,
+            };
+            let renderer = renderer_for(ctx, pipelines, renderer, target.format());
+            encode(ctx, arena, renderer, &scene, &target.views(&surface_frame), &mut encoder);
+            ctx.queue.submit([encoder.finish()]);
+            surface_frame.present(ctx);
+            DrawOutcome::Presented { complete }
+        }
+        #[cfg(all(target_os = "android", feature = "vulkan"))]
+        Some(Target::Compositor(compositor)) => {
+            use crate::compositor::Present;
+
+            let Some(frame) = compositor.frame(ctx) else { return DrawOutcome::Skipped };
+            let renderer = renderer_for(ctx, pipelines, renderer, compositor.format());
+            encode(ctx, arena, renderer, &scene, &compositor.views(&frame), &mut encoder);
+            compositor.begin(&frame);
+            ctx.queue.submit([encoder.finish()]);
+            let present = match via {
+                Via::Own => Present::Now,
+                Via::Host(transaction) => {
+                    *presented_host_frame = true;
+                    Present::Into(transaction)
+                }
+            };
+            compositor.present(frame, present);
+            DrawOutcome::Presented { complete }
+        }
+    }
 }
 
 /// Answers the snapshots that are due: all of them once the map is complete, the rest at their deadlines.

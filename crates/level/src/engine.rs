@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use crate::cache::DiskCache;
 use crate::control::{Control, SharedControl};
 use crate::fetch::Fetcher;
+pub use crate::gpu_thread::HostFrameResult;
 use crate::gpu_thread::geojson::GeoJson;
 use crate::gpu_thread::{self, Msg};
 use crate::loader::Loader;
@@ -22,12 +23,13 @@ use crate::resources::Resources;
 use crate::style::MapStyle;
 use crate::surface::SurfaceSource;
 use crate::worker::WorkerPool;
+use level_core::symbol::lock_atlas;
 use level_geo::{
     Camera, CameraConstraints, CameraController, ChangeReason, DVec2, EaseOptions, EdgeInsets, FlyOptions,
     GestureConfig, LngLat, LngLatBounds, PlatformGesture, TouchEvent, Transition, Viewport,
 };
 use level_render::{GeometryAllocator, GpuOptions, Image};
-use level_text::{FontError, IconError, IconImage, VectorIcon};
+use level_text::{FontError, IconAtlas, IconError, IconImage, VectorIcon};
 
 /// Identifies a map within its engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -161,6 +163,9 @@ pub enum Event {
         /// The topmost clickable icon marker under the tap.
         marker: MarkerId,
     },
+    /// A [host-paced](Map::set_host_paced) map needs a frame: drive one ([`Map::host_frame`]) with the next UI frame.
+    /// Sent once until a host frame comes; while [`HostFrameResult::wants_more`] says so, keep driving frames.
+    FrameWanted(MapId),
     /// A source's data is bad: GeoJSON that can't be read (the source keeps what it showed before, or shows
     /// nothing), features that were skipped, or [`Map::set_geojson`] for a source the style doesn't have.
     SourceError {
@@ -184,6 +189,19 @@ pub struct MapTap {
     pub coordinate: Option<LngLat>,
 }
 
+/// A frame the host asked for with [`Map::host_frame`], being drawn.
+#[cfg(all(target_os = "android", feature = "vulkan"))]
+#[derive(Debug)]
+pub struct HostFrame(crossbeam_channel::Receiver<HostFrameResult>);
+
+#[cfg(all(target_os = "android", feature = "vulkan"))]
+impl HostFrame {
+    /// Waits until the frame is in the host's transaction (or wasn't needed), and says what happened.
+    pub fn wait(self) -> HostFrameResult {
+        self.0.recv().unwrap_or_default()
+    }
+}
+
 /// A picture of a map, from [`Map::snapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -204,12 +222,24 @@ pub(crate) struct Shared {
     pub(crate) cache: Option<Arc<DiskCache>>,
     pub(crate) loader: Loader,
     pub(crate) resources: Resources,
+    /// Whether icon surfaces work: 0 until the GPU is ready, then 1 (yes) or 2 (no).
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    pub(crate) icon_surfaces: std::sync::atomic::AtomicU8,
 }
 
 impl Shared {
     pub(crate) fn send(&self, msg: Msg) {
         // The GPU thread only exits when the engine is dropped, so a failed send just means we're shutting down.
         let _ = self.commands.send(msg);
+    }
+
+    /// See [`Engine::icon_surfaces_supported`].
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    pub(crate) fn icon_surfaces_supported(&self) -> Option<bool> {
+        match self.icon_surfaces.load(Ordering::Acquire) {
+            0 => None,
+            state => Some(state == 1),
+        }
     }
 
     pub(crate) fn push_event(&self, event: Event) {
@@ -259,6 +289,8 @@ impl Engine {
             cache,
             loader,
             resources: Resources::new(),
+            #[cfg(all(target_os = "android", feature = "vulkan"))]
+            icon_surfaces: std::sync::atomic::AtomicU8::new(0),
         });
         // Worker jobs don't hold `Shared`, so the engine's state is freed on the thread that drops the engine.
         if let Some(cache) = shared.cache.clone() {
@@ -395,6 +427,39 @@ impl Engine {
             self.shared.send(Msg::ResourcesChanged);
         }
         removed
+    }
+
+    /// The largest side an icon can have, in texels (pixels of its image).
+    pub fn max_icon_side(&self) -> u32 {
+        self.shared.resources.max_icon_side()
+    }
+
+    /// Whether [icon surfaces](Self::create_icon_surface) work on this device: `None` until the GPU is ready
+    /// ([`Event::GpuReady`]), then whether it can take frames drawn by other APIs (Vulkan with Android's hardware
+    /// buffer interop; not the OpenGL ES fallback).
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    pub fn icon_surfaces_supported(&self) -> Option<bool> {
+        self.shared.icon_surfaces_supported()
+    }
+
+    /// A window, `width` × `height` px, whose every frame becomes the icon `name` at `pixel_ratio` px per dp
+    /// (replacing any icon of that name), for every map: the app draws a view into it on the GPU (a composable,
+    /// through a `HardwareRenderer`), and markers showing the icon show the view, drawn by the engine in the map's own
+    /// frames. See [`IconSurface`](crate::IconSurface).
+    ///
+    /// # Errors
+    ///
+    /// When icon surfaces aren't [supported](Self::icon_surfaces_supported) (or the GPU isn't ready yet), the size is
+    /// empty or larger than [an icon can be](Self::max_icon_side), or the pixel ratio isn't positive.
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    pub fn create_icon_surface(
+        &self,
+        name: &str,
+        width: u32,
+        height: u32,
+        pixel_ratio: f32,
+    ) -> Result<crate::IconSurface, crate::IconSurfaceError> {
+        crate::IconSurface::new(&self.shared, name, width, height, pixel_ratio)
     }
 }
 
@@ -582,6 +647,33 @@ impl Map {
         control.markers.layout(control.transform(), out);
     }
 
+    /// The markers shown at `position` (logical px from the map's top-left) now, topmost first: where a touch there
+    /// lands. View markers come above icon markers (hosts draw views over the map), each by `z_index`, then newest.
+    /// Hidden markers, markers faded out by collisions and icon markers whose icon isn't registered aren't there.
+    pub fn markers_at(&self, position: DVec2) -> Vec<MarkerId> {
+        self.with_markers(|markers, transform, icons| markers.at(position, transform, icons))
+    }
+
+    /// `position` (logical px on the map) in marker `id`'s content now: logical px from the content's top-left, in
+    /// its own unrotated frame, as a touch lands in an app view the marker shows. `None` if the marker isn't shown.
+    pub fn marker_point(&self, id: MarkerId, position: DVec2) -> Option<DVec2> {
+        self.with_markers(|markers, transform, icons| markers.local_point(id, position, transform, icons))
+    }
+
+    /// Where marker `id` is now, if it's shown (see [`markers_at`](Self::markers_at)).
+    pub fn marker_place(&self, id: MarkerId) -> Option<MarkerPlace> {
+        self.with_markers(|markers, transform, icons| markers.place(id, transform, icons))
+    }
+
+    /// Runs `f` with the markers, the camera now and the icons. The icon atlas is locked before `control`, never
+    /// after: the GPU thread and workers never lock `control` while they hold the atlas.
+    fn with_markers<R>(&self, f: impl FnOnce(&crate::markers::Markers, &level_geo::Transform, &IconAtlas) -> R) -> R {
+        let symbols = self.shared.resources.symbols();
+        let icons = lock_atlas(&symbols.icons);
+        let control = self.control.lock();
+        f(&control.markers, control.transform(), &icons)
+    }
+
     /// Feeds a raw touch event (Android, desktop) to the map's gesture recogniser. Positions are logical px from the
     /// map's top-left; times are nanoseconds on [`clock::now_ns`](crate::clock::now_ns)'s clock.
     pub fn touch(&self, event: &TouchEvent<'_>) {
@@ -618,6 +710,35 @@ impl Map {
         let (done, wait) = crossbeam_channel::bounded(1);
         self.shared.send(Msg::DetachSurface { map: self.id, done });
         let _ = wait.recv();
+    }
+
+    /// Whether the map presents through the platform compositor, so its frames can go into the host's UI frames
+    /// ([`host_frame`](Self::host_frame)): Android 14+ on Vulkan, once a surface is attached. Otherwise the map
+    /// always shows frames itself.
+    pub fn can_present_with_host(&self) -> bool {
+        self.control.lock().composited
+    }
+
+    /// Hands the map's frame pacing to the host (`true`), or back to the engine (`false`, the default).
+    ///
+    /// A host-paced map shows frames only when the host asks, with [`host_frame`](Self::host_frame) for each of its
+    /// own UI frames, and they reach the screen in the same compositor transaction as the host's UI: views the host
+    /// places on the map (with [`marker_layout`](Self::marker_layout) for the same frame time) and the map move
+    /// together, exactly. When it needs a frame the map sends [`Event::FrameWanted`]. The map's latency is then the
+    /// UI's, so hosts pace maps only while they show views on them.
+    pub fn set_host_paced(&self, host_paced: bool) {
+        self.shared.send(Msg::SetHostPaced { map: self.id, on: host_paced });
+    }
+
+    /// Draws the frame for the host's UI frame at `frame_time_ns` (Choreographer's frame time) into `transaction`,
+    /// which the host then applies with that UI frame (`AttachedSurfaceControl.applyTransactionOnDraw`). Returns at
+    /// once; [`HostFrame::wait`] before applying the transaction, and keep `transaction` alive until then. The map
+    /// must be [host-paced](Self::set_host_paced) and [able to](Self::can_present_with_host).
+    #[cfg(all(target_os = "android", feature = "vulkan"))]
+    pub fn host_frame(&self, frame_time_ns: u64, transaction: crate::compositor::HostTransaction) -> HostFrame {
+        let (done, wait) = crossbeam_channel::bounded(1);
+        self.shared.send(Msg::HostFrame { map: self.id, frame_time_ns, transaction, done });
+        HostFrame(wait)
     }
 
     /// Sets the colour drawn behind everything (sRGB, 0..1), in place of the style's bottom background layer.

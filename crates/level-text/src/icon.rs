@@ -9,11 +9,15 @@
 //!
 //! [`IconAtlas`] keeps each kind on its own square pages (R8 for SDF icons, RGBA8 for colour ones). Icons stay until
 //! they are replaced or removed; nothing is evicted. Every change queues the texels the GPU thread must write
-//! ([`IconAtlas::take_uploads`]) and bumps the [generation](IconAtlas::generation), so tiles laid out with the old
-//! icons can be rebuilt.
+//! ([`IconAtlas::take_uploads`]). A change to an icon tiles use (one whose name went through [`IconAtlas::id`] or
+//! [`IconAtlas::lookup`]) also bumps the [generation](IconAtlas::generation), so tiles laid out with the old icon can be
+//! rebuilt; icons only markers show (which look icons up each frame) change without rebuilding any tile.
 //!
 //! Names are interned: [`IconAtlas::id`] gives a stable [`IconId`] for a name, registered or not, which tiles store
 //! and frames look up without hashing strings.
+//!
+//! An icon can also be a [blank](IconAtlas::insert_blank) colour slot whose texels the GPU thread fills itself (an app
+//! view drawn on the GPU and copied in).
 
 use std::sync::Arc;
 
@@ -395,6 +399,8 @@ pub struct IconEntry {
     /// The texels a quad draws, `[x, y, width, height]`: the icon with its border (SDF icons) or with the transparent
     /// padding texel around it (colour icons), so its edges are filtered rather than cut off. Centred on the icon.
     pub rect: [u16; 4],
+    /// Transparent texels inside `rect` on each side of a colour icon (0 for SDF icons).
+    pub padding: u16,
     /// The icon's own size in dp, for anchoring and collision.
     pub size_dp: [f32; 2],
     /// Texels per dp: a quad is `rect` size / `texels_per_dp` dp.
@@ -405,6 +411,13 @@ impl IconEntry {
     /// The quad's size in dp (the icon with its border or padding).
     pub fn quad_size_dp(&self) -> [f32; 2] {
         [f32::from(self.rect[2]) / self.texels_per_dp, f32::from(self.rect[3]) / self.texels_per_dp]
+    }
+
+    /// The icon's own texels on its page, `[x, y, width, height]`: [`rect`](Self::rect) without the padding.
+    pub fn inner_rect(&self) -> [u32; 4] {
+        let [x, y, width, height] = self.rect.map(u32::from);
+        let pad = u32::from(self.padding);
+        [x + pad, y + pad, width - 2 * pad, height - 2 * pad]
     }
 }
 
@@ -443,6 +456,8 @@ pub struct IconAtlas {
     names: Vec<Arc<str>>,
     /// By id; `None` for names that aren't registered.
     slots: Vec<Option<Slot>>,
+    /// By id: tiles may use the icon (its id was handed out), so changing it bumps the generation.
+    referenced: Vec<bool>,
     color_pages: Vec<AtlasAllocator>,
     sdf_pages: Vec<AtlasAllocator>,
     uploads: Vec<IconUpload>,
@@ -482,6 +497,7 @@ impl IconAtlas {
             ids: FxHashMap::default(),
             names: Vec::new(),
             slots: Vec::new(),
+            referenced: Vec::new(),
             color_pages: Vec::new(),
             sdf_pages: Vec::new(),
             uploads: Vec::new(),
@@ -496,13 +512,31 @@ impl IconAtlas {
         self.config.page_size
     }
 
-    /// Changes whenever an icon is added, replaced or removed.
+    /// Changes whenever an icon tiles use is added, replaced or removed (see the module docs).
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// The id of `name`, registered or not; the same name always gets the same id.
+    /// The largest icon side that fits on a page, in texels (padding and SDF border included).
+    pub fn max_side(&self) -> u32 {
+        self.config.page_size - 2 * self.config.padding
+    }
+
+    /// The id of `name`, registered or not, for a tile to store; the same name always gets the same id. From now on,
+    /// changes to the icon bump the generation.
     pub fn id(&mut self, name: &str) -> IconId {
+        let id = self.intern(name);
+        self.referenced[id.0 as usize] = true;
+        id
+    }
+
+    /// The id of `name` for a tile to store (as [`id`](Self::id)), and where the icon is if it's registered.
+    pub fn lookup(&mut self, name: &str) -> (IconId, Option<IconEntry>) {
+        let id = self.id(name);
+        (id, self.get(id))
+    }
+
+    fn intern(&mut self, name: &str) -> IconId {
         if let Some(&id) = self.ids.get(name) {
             return id;
         }
@@ -510,8 +544,21 @@ impl IconAtlas {
         let name: Arc<str> = name.into();
         self.names.push(name.clone());
         self.slots.push(None);
+        self.referenced.push(false);
         self.ids.insert(name, id);
         id
+    }
+
+    /// Whether tiles may use the icon `name` (see [`id`](Self::id)).
+    pub fn used_by_tiles(&self, name: &str) -> bool {
+        self.find(name).is_some_and(|id| self.referenced[id.0 as usize])
+    }
+
+    /// Bumps the generation if tiles may use `id`.
+    fn changed(&mut self, id: IconId) {
+        if self.referenced[id.0 as usize] {
+            self.generation += 1;
+        }
     }
 
     /// The id of `name`, if it was ever looked up or registered.
@@ -562,7 +609,43 @@ impl IconAtlas {
         if bitmap.data.len() != expected || width == 0 || height == 0 || 2 * bitmap.border >= width.min(height) {
             return Err(IconError::InvalidImage { len: bitmap.data.len(), expected });
         }
-        if !(bitmap.texels_per_dp.is_finite() && bitmap.texels_per_dp > 0.0) {
+        self.place(name, bitmap.kind, width, height, bitmap.size_dp(), bitmap.texels_per_dp, Some(&bitmap.data))
+    }
+
+    /// Registers a transparent colour icon of `width` × `height` texels as `name` (replacing an icon of that name),
+    /// for the GPU to draw into: its texels are at [`inner_rect`](IconEntry::inner_rect) on its page. The upload
+    /// queued clears the icon and the padding around it.
+    ///
+    /// # Errors
+    ///
+    /// As [`insert`](Self::insert).
+    pub fn insert_blank(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        texels_per_dp: f32,
+    ) -> Result<IconEntry, IconError> {
+        if width == 0 || height == 0 {
+            return Err(IconError::InvalidSize("icon size"));
+        }
+        let size_dp = [width as f32 / texels_per_dp, height as f32 / texels_per_dp];
+        self.place(name, IconKind::Color, width, height, size_dp, texels_per_dp, None)
+    }
+
+    /// Stores an icon of `width` × `height` texels (border included) whose texels are `data`, or zeros.
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        &mut self,
+        name: &str,
+        kind: IconKind,
+        width: u32,
+        height: u32,
+        size_dp: [f32; 2],
+        texels_per_dp: f32,
+        data: Option<&[u8]>,
+    ) -> Result<IconEntry, IconError> {
+        if !(texels_per_dp.is_finite() && texels_per_dp > 0.0) {
             return Err(IconError::InvalidSize("pixel ratio"));
         }
         let (padding, page_size) = (self.config.padding, self.config.page_size);
@@ -570,12 +653,12 @@ impl IconAtlas {
         let (Some(padded_width), Some(padded_height)) = (padded(width), padded(height)) else {
             return Err(IconError::TooLarge { width, height });
         };
-        let id = self.id(name);
-        let allocated = match self.allocate(bitmap.kind, padded_width, padded_height) {
+        let id = self.intern(name);
+        let allocated = match self.allocate(kind, padded_width, padded_height) {
             Err(IconError::Full) if self.slots[id.0 as usize].is_some() => {
                 // Only the old icon's room is left to try.
                 self.remove(name);
-                self.allocate(bitmap.kind, padded_width, padded_height)
+                self.allocate(kind, padded_width, padded_height)
             }
             other => other,
         };
@@ -585,41 +668,43 @@ impl IconAtlas {
         }
         let (left, top) = (allocation.rectangle.min.x as u32, allocation.rectangle.min.y as u32);
         // Colour icons draw the padding texel around them; SDF icons fade out within their own border.
-        let rect = match bitmap.kind {
-            IconKind::Color => [left, top, padded_width, padded_height],
-            IconKind::Sdf => [left + padding, top + padding, width, height],
+        let (rect, inner_padding) = match kind {
+            IconKind::Color => ([left, top, padded_width, padded_height], padding),
+            IconKind::Sdf => ([left + padding, top + padding, width, height], 0),
         };
         let entry = IconEntry {
-            kind: bitmap.kind,
+            kind,
             page,
             // Below the page size (≤ 2048): they fit in u16.
             rect: rect.map(|v| v as u16),
-            size_dp: bitmap.size_dp(),
-            texels_per_dp: bitmap.texels_per_dp,
+            padding: inner_padding as u16,
+            size_dp,
+            texels_per_dp,
         };
-        let bytes = bitmap.kind.texel_bytes();
-        let mut data = vec![0u8; padded_width as usize * padded_height as usize * bytes];
-        let (row, pad) = (width as usize * bytes, padding as usize * bytes);
-        for (source, target) in bitmap
-            .data
-            .chunks_exact(row)
-            .zip(data.chunks_exact_mut(padded_width as usize * bytes).skip(padding as usize))
-        {
-            target[pad..pad + row].copy_from_slice(source);
+        let bytes = kind.texel_bytes();
+        let mut padded_data = vec![0u8; padded_width as usize * padded_height as usize * bytes];
+        if let Some(data) = data {
+            let (row, pad) = (width as usize * bytes, padding as usize * bytes);
+            for (source, target) in data
+                .chunks_exact(row)
+                .zip(padded_data.chunks_exact_mut(padded_width as usize * bytes).skip(padding as usize))
+            {
+                target[pad..pad + row].copy_from_slice(source);
+            }
         }
         self.uploads.push(IconUpload {
-            kind: bitmap.kind,
+            kind,
             page,
             x: left,
             y: top,
             width: padded_width,
             height: padded_height,
-            data,
+            data: padded_data,
         });
         self.upload_ids.push(id);
         self.slots[id.0 as usize] = Some(Slot { entry, allocation: allocation.id });
         self.registered += 1;
-        self.generation += 1;
+        self.changed(id);
         Ok(entry)
     }
 
@@ -628,7 +713,7 @@ impl IconAtlas {
         let Some(id) = self.find(name) else { return false };
         let Some(slot) = self.slots[id.0 as usize].take() else { return false };
         self.release(id, &slot);
-        self.generation += 1;
+        self.changed(id);
         true
     }
 

@@ -689,6 +689,108 @@ fn colour_icons_are_filtered_premultiplied() {
     }
 }
 
+/// Snapped colour icons with a texel per physical px land on whole pixels wherever their centre is: each pixel is one
+/// texel, exactly. Unsnapped, the same quad is filtered across pixels; turned, snapping leaves it alone.
+#[test]
+fn snapped_icons_are_drawn_texel_for_pixel() {
+    // A 6 × 4 checkerboard of red and blue in a ring of transparent padding: 8 × 6 texels at (1, 1) on a 16 × 16 page.
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    let texel = |x: usize, y: usize| -> [u8; 4] {
+        if x == 0 || y == 0 || x == 7 || y == 5 {
+            [0; 4]
+        } else if (x + y).is_multiple_of(2) {
+            RED
+        } else {
+            BLUE
+        }
+    };
+    let region: Vec<u8> = (0..6).flat_map(|y| (0..8).flat_map(move |x| texel(x, y))).collect();
+    // Pixel ratio 2, half a logical px per texel: a texel per physical px. Centres off the pixel grid.
+    let snapped = QuadInstance { flags: QuadInstance::SNAP, ..quad([20.3, 15.7], [1, 1, 8, 6], 0.5) };
+    let loose = quad([40.3, 15.7], [1, 1, 8, 6], 0.5);
+    let turned = QuadInstance { angle: QuadInstance::encode_angle(0.3), ..snapped };
+    let turned = QuadInstance { center: [60.3, 15.7], ..turned };
+    let image = render("symbol-snapped-icons", |gpu| {
+        let mut atlases = SymbolAtlases::new(&gpu.ctx);
+        let write =
+            PageWrite { page: AtlasPage::ColorIcon(0), page_size: 16, x: 1, y: 1, width: 8, height: 6, data: &region };
+        atlases.write(&gpu.ctx, &write).expect("atlas write");
+        let quads = [snapped, loose, turned].map(|q| QuadInstance { color: [255; 4], ..q });
+        let batches = [QuadBatch { atlas: AtlasPage::ColorIcon(0), instances: 0..3 }];
+        gpu.render(&frame(symbols(&atlases, [80, 40], &[], &quads, &batches), 2.0, 160, 80), 160, 80)
+    });
+    // Over the white target: opaque texels as they are, transparent ones white.
+    let expected = |t: [u8; 4]| if t[3] == 0 { [255; 4] } else { t };
+    // The snapped quad's top-left: (20.3 − 2, 15.7 − 1.5) logical = (36.6, 28.4) physical, to (37, 28).
+    for y in 0..6 {
+        for x in 0..8 {
+            let got = pixel(&image, 37 + x, 28 + y);
+            let want = expected(texel(x as usize, y as usize));
+            assert!(
+                got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1),
+                "snapped texel ({x}, {y}) is {got:?}, expected {want:?}"
+            );
+        }
+    }
+    // Unsnapped, at the same fraction of a pixel: texels blend into their neighbours (red and blue into purple).
+    let blended = (0..6).flat_map(|y| (0..8).map(move |x| (x, y))).any(|(x, y)| {
+        let got = pixel(&image, 77 + x, 28 + y);
+        got[0] > 60 && got[2] > 60
+    });
+    assert!(blended, "the unsnapped quad is filtered across pixels");
+    // Turned quads aren't snapped (their corners can't all be on pixel corners): still drawn, around their centre.
+    assert_ne!(pixel(&image, 120, 31), [255; 4], "the turned quad is drawn around (120.6, 31.4)");
+
+    // At a pixel ratio whose texel scale 1 / 2.625 the instance can't hold exactly (1560 / 4096 is 0.99975 px per
+    // texel): a wide checkerboard still lands texel for pixel to its far end.
+    const WIDE: usize = 202;
+    let wide = |x: usize, y: usize| -> [u8; 4] {
+        if x == 0 || y == 0 || x == WIDE - 1 || y == 5 {
+            [0; 4]
+        } else if (x + y).is_multiple_of(2) {
+            RED
+        } else {
+            BLUE
+        }
+    };
+    let region: Vec<u8> = (0..6).flat_map(|y| (0..WIDE).flat_map(move |x| wide(x, y))).collect();
+    let ratio = 2.625;
+    let center = [50.13, 10.29];
+    let image = render("symbol-snapped-icons-2.625", |gpu| {
+        let mut atlases = SymbolAtlases::new(&gpu.ctx);
+        let write = PageWrite {
+            page: AtlasPage::ColorIcon(0),
+            page_size: 256,
+            x: 1,
+            y: 1,
+            width: WIDE as u32,
+            height: 6,
+            data: &region,
+        };
+        atlases.write(&gpu.ctx, &write).expect("atlas write");
+        let q = quad(center, [1, 1, WIDE as u16, 6], 1.0 / ratio);
+        let quads = [QuadInstance { color: [255; 4], flags: QuadInstance::SNAP, ..q }];
+        let batches = [QuadBatch { atlas: AtlasPage::ColorIcon(0), instances: 0..1 }];
+        // The logical viewport is the physical size over the ratio, as the engine makes it.
+        let viewport = [263.0 / ratio, 53.0 / ratio];
+        let symbols = SymbolFrame { atlases: &atlases, viewport, boxes: &[], quads: &quads, batches: &batches };
+        gpu.render(&frame(symbols, ratio, 263, 53), 263, 53)
+    });
+    let left = ((center[0] - WIDE as f32 / 2.0 / ratio) * ratio + 0.5).floor() as u32;
+    let top = ((center[1] - 3.0 / ratio) * ratio + 0.5).floor() as u32;
+    for y in 0..6 {
+        for x in 0..WIDE {
+            let got = pixel(&image, left + x as u32, top + y);
+            let want = expected(wide(x, y as usize));
+            assert!(
+                got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1),
+                "texel ({x}, {y}) at ratio {ratio} is {got:?}, expected {want:?}"
+            );
+        }
+    }
+}
+
 /// Signed distance from `p` to a box at `center`, half size `half`, turned `angle` clockwise, with corners rounded by
 /// `radius` clamped to half its shorter side.
 fn sd_round_box(p: [f32; 2], center: [f32; 2], half: [f32; 2], radius: f32, angle: f32) -> f32 {

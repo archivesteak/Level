@@ -174,16 +174,30 @@ fn quad_vertex(v: u32, q: QuadIn, color: vec4<f32>, visible: bool) -> QuadOut {
     }
     let corner = strip_corner(v);
     let size = vec2<f32>(q.rect.zw);
-    let px_per_texel = f32(q.angle_scale.y) / 4096.0;
+    let ratio = globals.to_clip.z;
+    let slant_bits = sign_extend(q.extra.z, 8u);
+    let angle_bits = sign_extend(q.angle_scale.x, 16u);
+    let snap = (q.extra.w & 1u) != 0u && angle_bits == 0 && slant_bits == 0;
+    var px_per_texel = f32(q.angle_scale.y) / 4096.0;
+    // `QuadInstance::SNAP` at a texel per physical px (to the scale's precision, 1/4096): exactly that, so texels stay
+    // on pixels across the whole quad.
+    if snap && abs(px_per_texel * ratio - 1.0) < 0.002 {
+        px_per_texel = 1.0 / ratio;
+    }
     var p = (corner - 0.5) * size * px_per_texel;
     // Synthetic italic: rows above the centre (y < 0) move right.
-    let slant = tan(radians(f32(sign_extend(q.extra.z, 8u))));
+    let slant = tan(radians(f32(slant_bits)));
     p.x -= p.y * slant;
-    let angle = f32(sign_extend(q.angle_scale.x, 16u)) * (PI / 32768.0);
-    out.position = to_clip(q.center + rotate(p, angle));
+    let angle = f32(angle_bits) * (PI / 32768.0);
+    var center = q.center;
+    // `QuadInstance::SNAP`: the top-left corner to the nearest physical pixel corner (every vertex moves alike).
+    if snap {
+        let top_left = (q.center - 0.5 * size * px_per_texel) * ratio;
+        center += (floor(top_left + 0.5) - top_left) / ratio;
+    }
+    out.position = to_clip(center + rotate(p, angle));
     out.uv = (vec2<f32>(q.rect.xy) + corner * size) * page_size.xy;
     out.color = vec4<f32>(color.rgb * color.a, color.a);
-    let ratio = globals.to_clip.z;
     out.shape = vec3<f32>(px_per_texel * ratio, f32(q.extra.x) / 8.0 * ratio, f32(q.extra.y) / 8.0 * ratio);
     out.frame = vec3<f32>(cos(angle), sin(angle), slant);
     return out;

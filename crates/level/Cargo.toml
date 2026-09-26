@@ -43,6 +43,10 @@ ureq = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))'.dependencies]
 libc.workspace = true
 
+# Android's compositor presentation (src/compositor.rs): raw Vulkan next to wgpu's, the same ash wgpu-hal uses.
+[target.'cfg(target_os = "android")'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["std"] }
+
 [dev-dependencies]
 # End-to-end tests run on WARP, Windows' built-in software GPU (docs/PLAN.md §7).
 wgpu = { workspace = true, features = ["dx12", "vulkan", "metal"] }

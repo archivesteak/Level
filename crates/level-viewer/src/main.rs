@@ -574,6 +574,7 @@ impl ApplicationHandler<EngineWake> for App {
                     self.status.first_frame = Some(t);
                 }
                 Event::FirstFrame(_)
+                | Event::FrameWanted(_)
                 | Event::SourceError { .. }
                 | Event::CameraChanged { .. }
                 | Event::CameraIdle(_)

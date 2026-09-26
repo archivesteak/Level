@@ -1,5 +1,6 @@
 //! Creating the GPU instance, adapter and device, and describing what the device can do.
 
+use std::ffi::CStr;
 use std::fmt;
 
 /// Which graphics API the engine asks wgpu for.
@@ -68,6 +69,10 @@ pub struct GpuOptions {
     pub allow_msaa: bool,
     /// Whether to rely on `first_instance` where it works ([`FirstInstance::Auto`]) or emulate it (tests).
     pub first_instance: FirstInstance,
+    /// Vulkan device extensions to enable too, all or none: when the device supports every one, they're enabled and
+    /// [`GpuContext::extra_extensions`] is set. Android's compositor presentation asks for its buffer and fence
+    /// extensions this way. Ignored on other backends.
+    pub vulkan_extensions: &'static [&'static CStr],
 }
 
 impl Default for GpuOptions {
@@ -77,6 +82,7 @@ impl Default for GpuOptions {
             force_software: false,
             allow_msaa: true,
             first_instance: FirstInstance::Auto,
+            vulkan_extensions: &[],
         }
     }
 }
@@ -135,6 +141,8 @@ pub struct GpuContext {
     pub info: wgpu::AdapterInfo,
     /// What the device can do.
     pub caps: GpuCaps,
+    /// The Vulkan extensions of [`GpuOptions::vulkan_extensions`] are enabled.
+    pub extra_extensions: bool,
 }
 
 impl fmt::Debug for GpuContext {
@@ -150,6 +158,62 @@ pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// The depth format for per-tile clipping (see [`map`](crate::map)). Fixed-point, so a clip value placed inside a
 /// quantisation step compares exactly after the perspective divide; 16 bits is plenty and supported everywhere.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
+
+/// Opens a Vulkan device with [`GpuOptions::vulkan_extensions`] enabled too, when there are some, the adapter is a
+/// Vulkan one and it supports every one. `None` when that doesn't apply: open the device as usual.
+#[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
+fn open_with_extensions(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+    options: &GpuOptions,
+) -> Option<Result<(wgpu::Device, wgpu::Queue, bool), GpuError>> {
+    use wgpu::hal::api::Vulkan;
+
+    if options.vulkan_extensions.is_empty() {
+        return None;
+    }
+    // SAFETY: only reads the adapter's properties and opens a device from it, as `request_device` does.
+    let opened = unsafe {
+        let hal = adapter.as_hal::<Vulkan>()?;
+        let supported = hal.physical_device_capabilities();
+        let missing: Vec<&CStr> =
+            options.vulkan_extensions.iter().copied().filter(|e| !supported.supports_extension(e)).collect();
+        if !missing.is_empty() {
+            log::info!("Vulkan: no {missing:?}; compositor presentation is off");
+            return None;
+        }
+        let wanted = options.vulkan_extensions;
+        let add = Box::new(move |args: wgpu::hal::vulkan::CreateDeviceCallbackArgs<'_, '_, '_>| {
+            for extension in wanted {
+                if !args.extensions.contains(extension) {
+                    args.extensions.push(extension);
+                }
+            }
+        });
+        hal.open_with_callback(
+            descriptor.required_features,
+            &descriptor.required_limits,
+            &descriptor.memory_hints,
+            Some(add),
+        )
+    };
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(e) => return Some(Err(GpuError::Device(e.to_string()))),
+    };
+    // SAFETY: `opened` was opened from this adapter with the descriptor's features and limits.
+    let created = unsafe { adapter.create_device_from_hal::<Vulkan>(opened, descriptor) };
+    Some(created.map(|(device, queue)| (device, queue, true)).map_err(|e| GpuError::Device(e.to_string())))
+}
+
+#[cfg(not(all(feature = "vulkan", not(target_arch = "wasm32"))))]
+fn open_with_extensions(
+    _adapter: &wgpu::Adapter,
+    _descriptor: &wgpu::DeviceDescriptor<'_>,
+    _options: &GpuOptions,
+) -> Option<Result<(wgpu::Device, wgpu::Queue, bool), GpuError>> {
+    None
+}
 
 impl GpuContext {
     /// Creates the instance, adapter, device and queue. Blocks while the driver initialises (tens to hundreds of ms),
@@ -190,15 +254,22 @@ impl GpuContext {
             required_features |= wgpu::Features::IMMEDIATES;
             limits.max_immediate_size = 4;
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let descriptor = wgpu::DeviceDescriptor {
             label: Some("level"),
             required_features,
             required_limits: limits.clone(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
-        }))
-        .map_err(|e| GpuError::Device(e.to_string()))?;
+        };
+        let (device, queue, extra_extensions) = match open_with_extensions(&adapter, &descriptor, options) {
+            Some(opened) => opened?,
+            None => {
+                let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
+                    .map_err(|e| GpuError::Device(e.to_string()))?;
+                (device, queue, false)
+            }
+        };
 
         let msaa_ok = options.allow_msaa
             && info.backend != wgpu::Backend::Gl
@@ -227,7 +298,7 @@ impl GpuContext {
             caps.transient_attachments,
             caps.tile_index
         );
-        Ok(Self { instance, adapter, device, queue, info, caps })
+        Ok(Self { instance, adapter, device, queue, info, caps, extra_extensions })
     }
 
     /// Usage flags for attachments that are never read back (MSAA colour, depth):

@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::objects::{JClass, JDoubleArray, JFloatArray, JIntArray, JLongArray, JString};
+use jni::objects::{JClass, JDoubleArray, JFloatArray, JIntArray, JLongArray, JObject, JString};
 use jni::sys::{jboolean, jdouble, jint, jlong};
 use level::{
-    Camera, CameraConstraints, DVec2, EaseOptions, EdgeInsets, FlyOptions, LngLat, LngLatBounds, Marker, MarkerContent,
-    MarkerId, Transition,
+    Camera, CameraConstraints, DVec2, EaseOptions, EdgeInsets, FlyOptions, HostTransaction, LngLat, LngLatBounds,
+    Marker, MarkerContent, MarkerId, Transition,
 };
 
 use super::map;
@@ -383,4 +383,136 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_mapMarkerLayout<'c
         Ok(places.len() as jint)
     })
     .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `mapMarkersAt(map, x, y, ids)`: the markers shown at `x`, `y` dp now, topmost first, into `ids` as far as it has
+/// room. Returns how many there are.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapMarkersAt<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    x: jdouble,
+    y: jdouble,
+    ids: JLongArray<'caller>,
+) -> jint {
+    env.with_env(|env| -> jni::errors::Result<jint> {
+        // SAFETY: live map handle.
+        let found = unsafe { map(handle) }.map.markers_at(DVec2::new(x, y));
+        let room = ids.len(env)?.min(found.len());
+        let id_buf: Vec<i64> = found[..room].iter().map(|id| id.0 as i64).collect();
+        ids.set_region(env, 0, &id_buf)?;
+        Ok(found.len() as jint)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `mapMarkerPoint(map, id, x, y, out)`: the point `x`, `y` dp on the map in marker `id`'s content (dp from its
+/// top-left, unrotated) into `out[0..2]`; false if the marker isn't shown.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapMarkerPoint<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    id: jlong,
+    x: jdouble,
+    y: jdouble,
+    out: JFloatArray<'caller>,
+) -> jboolean {
+    env.with_env(|env| -> jni::errors::Result<bool> {
+        // SAFETY: live map handle.
+        let point = unsafe { map(handle) }.map.marker_point(MarkerId(id as u64), DVec2::new(x, y));
+        let Some(p) = point else { return Ok(false) };
+        out.set_region(env, 0, &[p.x as f32, p.y as f32])?;
+        Ok(true)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `mapMarkerPlace(map, id, out)`: where marker `id` is now, into `out[0..6]`: x, y (its top-left before rotation),
+/// width, height (dp), rotation (degrees), opacity. False if it isn't shown.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapMarkerPlace<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    id: jlong,
+    out: JFloatArray<'caller>,
+) -> jboolean {
+    env.with_env(|env| -> jni::errors::Result<bool> {
+        // SAFETY: live map handle.
+        let Some(p) = unsafe { map(handle) }.map.marker_place(MarkerId(id as u64)) else { return Ok(false) };
+        out.set_region(env, 0, &[p.x, p.y, p.width, p.height, p.rotation, p.opacity])?;
+        Ok(true)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `mapCanSync(map)`: the map presents through the compositor (Android 14+, Vulkan), so its frames can go into the
+/// UI's (`mapBeginHostFrame`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapCanSync(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jboolean {
+    // SAFETY: live map handle.
+    unsafe { map(handle) }.map.can_present_with_host()
+}
+
+/// `mapSetHostPaced(map, on)`: the UI drives the map's frames (see `Map::set_host_paced`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapSetHostPaced(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    on: jboolean,
+) {
+    // SAFETY: live map handle.
+    unsafe { map(handle) }.map.set_host_paced(on);
+}
+
+/// `mapBeginHostFrame(map, frameTimeNanos, transaction: SurfaceControl.Transaction)`: starts drawing the map's frame
+/// for this UI frame into `transaction`; `mapFinishHostFrame` waits for it. Returns false (and starts nothing) before
+/// Android 14.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapBeginHostFrame<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    frame_time_ns: jlong,
+    transaction: JObject<'caller>,
+) -> jboolean {
+    env.with_env(|env| -> jni::errors::Result<bool> {
+        // SAFETY: live map handle.
+        let map = unsafe { map(handle) };
+        // One frame at a time: a frame begun and never finished is finished first.
+        if let Some((frame, _)) = map.host_frame.take() {
+            frame.wait();
+        }
+        // Kept alive until the frame is in it (`mapFinishHostFrame`).
+        let global = env.new_global_ref(&transaction)?;
+        // SAFETY: `env` is this thread's JNIEnv; `global` keeps the transaction alive while the frame goes into it.
+        let native = unsafe { HostTransaction::from_java(env.get_raw().cast(), global.as_raw().cast()) };
+        let Some(native) = native else { return Ok(false) };
+        let frame = map.map.host_frame(frame_time_ns.max(0) as u64, native);
+        map.host_frame = Some((frame, global));
+        Ok(true)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `mapFinishHostFrame(map)`: waits until the frame begun by `mapBeginHostFrame` is in its transaction. Returns bits:
+/// 1 the map's frame is in it (else the map is unchanged), 2 the map wants another frame.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapFinishHostFrame(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jint {
+    // SAFETY: live map handle.
+    let map = unsafe { map(handle) };
+    let Some((frame, _transaction)) = map.host_frame.take() else { return 0 };
+    let result = frame.wait();
+    i32::from(result.presented) | (i32::from(result.wants_more) << 1)
 }

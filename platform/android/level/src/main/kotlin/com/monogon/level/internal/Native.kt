@@ -77,6 +77,24 @@ internal object Native {
 
     @JvmStatic external fun engineRemoveIcon(engine: Long, name: String): Boolean
 
+    /** The largest side an icon can have, in px. */
+    @JvmStatic external fun engineMaxIconSide(engine: Long): Int
+
+    /** Whether icon surfaces work: 0 while the GPU isn't ready, then 1 yes, 2 no (the CPU path is used). */
+    @JvmStatic external fun engineIconSurfaces(engine: Long): Int
+
+    /**
+     * A surface [width] × [height] px whose every frame becomes the icon [name] at [pixelRatio] px per dp. Returns a
+     * handle for [iconSurfaceWindow] and [iconSurfaceFree], or 0 if it can't be made.
+     */
+    @JvmStatic external fun iconSurfaceNew(engine: Long, name: String, width: Int, height: Int, pixelRatio: Float): Long
+
+    /** The surface to draw into; null if it can't be made. */
+    @JvmStatic external fun iconSurfaceWindow(surface: Long): Surface?
+
+    /** No more frames from the surface: its icon keeps the last one. */
+    @JvmStatic external fun iconSurfaceFree(surface: Long)
+
     @JvmStatic external fun mapNew(engine: Long, lng: Double, lat: Double, zoom: Double, bearing: Double, pitch: Double): Long
     @JvmStatic external fun mapFree(map: Long)
     @JvmStatic external fun mapAttachSurface(map: Long, surface: Surface, width: Int, height: Int, density: Float)
@@ -212,4 +230,32 @@ internal object Native {
      * there are.
      */
     @JvmStatic external fun mapMarkerLayout(map: Long, frameTimeNanos: Long, ids: LongArray, values: FloatArray): Int
+
+    /** The markers shown at ([x], [y]) dp now, topmost first, into [ids] as far as it has room. Returns how many. */
+    @JvmStatic external fun mapMarkersAt(map: Long, x: Double, y: Double, ids: LongArray): Int
+
+    /** ([x], [y]) dp on the map in marker [id]'s content (dp from its top-left, unrotated) into [out]; false if hidden. */
+    @JvmStatic external fun mapMarkerPoint(map: Long, id: Long, x: Double, y: Double, out: FloatArray): Boolean
+
+    /** Where marker [id] is now: x, y, width, height (dp), rotation (degrees), opacity into [out]; false if hidden. */
+    @JvmStatic external fun mapMarkerPlace(map: Long, id: Long, out: FloatArray): Boolean
+
+    /** The map presents through the compositor (Android 14+, Vulkan): its frames can go into the UI's. */
+    @JvmStatic external fun mapCanSync(map: Long): Boolean
+
+    /** The UI drives the map's frames ([mapBeginHostFrame]), so they reach the screen with the UI's. */
+    @JvmStatic external fun mapSetHostPaced(map: Long, on: Boolean)
+
+    /**
+     * Starts drawing the map's frame for the UI frame at [frameTimeNanos] into [transaction]; [mapFinishHostFrame]
+     * waits for it. False before Android 14.
+     */
+    @JvmStatic external fun mapBeginHostFrame(
+        map: Long,
+        frameTimeNanos: Long,
+        transaction: android.view.SurfaceControl.Transaction,
+    ): Boolean
+
+    /** Waits for the frame [mapBeginHostFrame] started. Bits: 1 it's in the transaction, 2 the map wants more. */
+    @JvmStatic external fun mapFinishHostFrame(map: Long): Int
 }

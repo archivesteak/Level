@@ -12,6 +12,7 @@
 //! | `click`, `long_press` | `map`, `x`, `y` (logical px), and `lng`, `lat` unless above the horizon |
 //! | `marker_click` | `map`, `marker` (the id from `lvl_map_add_marker`) |
 //! | `source_error` | `map`, `source` (the source's id), `message` |
+//! | `frame_wanted` | `map`: a host-paced map needs a frame (Android) |
 
 use level::{ChangeReason, Event, MapTap};
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ pub(crate) fn event(event: &Event) -> String {
         Event::Click(tap) => tap_json("click", tap),
         Event::LongPress(tap) => tap_json("long_press", tap),
         Event::MarkerClick { map, marker } => json!({ "type": "marker_click", "map": map.0, "marker": marker.0 }),
+        Event::FrameWanted(map) => json!({ "type": "frame_wanted", "map": map.0 }),
         Event::SourceError { map, source, message } => {
             json!({ "type": "source_error", "map": map.0, "source": source, "message": message })
         }

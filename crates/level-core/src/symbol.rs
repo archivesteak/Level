@@ -428,14 +428,15 @@ impl Default for SymbolScratch {
 }
 
 impl SymbolScratch {
-    /// The id and size of the icon named `name`, if it is registered.
+    /// The id and size of the icon named `name`, if it is registered. Either way, the atlas notes that tiles use the
+    /// name, so they're rebuilt when it changes.
     fn icon(&mut self, atlas: &Mutex<IconAtlas>, name: &str) -> Option<(IconId, [f32; 2])> {
         if let Some(&found) = self.icons.get(name) {
             return found;
         }
         let found = {
-            let atlas = lock_atlas(atlas);
-            atlas.find(name).and_then(|id| atlas.get(id).map(|entry| (id, entry.size_dp)))
+            let (id, entry) = lock_atlas(atlas).lookup(name);
+            entry.map(|entry| (id, entry.size_dp))
         };
         if found.is_none() {
             log::debug!("icon {name:?} is not registered");
