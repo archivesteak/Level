@@ -248,8 +248,8 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// The camera's limits. The camera moves inside new limits at once.
-    public var constraints: LevelCameraConstraints {
+    /// The camera's limits. The camera moves inside new limits at once. (Not `constraints`: that's UIView's layout.)
+    public var cameraConstraints: LevelCameraConstraints {
         get {
             var c = LvlConstraints()
             _ = lvl_map_constraints(handle.pointer, &c)
