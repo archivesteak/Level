@@ -144,6 +144,13 @@ pub(crate) enum Msg {
         transaction: crate::compositor::HostTransaction,
         done: Sender<HostFrameResult>,
     },
+    /// A frame of a host-paced map, for the host's UI frame at `frame_time_ns`: drawn, and handed back to present.
+    #[cfg(all(target_vendor = "apple", feature = "metal"))]
+    HostFrame {
+        map: MapId,
+        frame_time_ns: u64,
+        done: Sender<(HostFrameResult, Option<crate::apple::HostPresent>)>,
+    },
     /// Icon surfaces come and go, and have frames (see [`crate::icon_surface`]).
     #[cfg(all(target_os = "android", feature = "vulkan"))]
     IconSurface(crate::icon_surface::IconSurfaceMsg),
@@ -189,6 +196,9 @@ enum Via {
     /// Into the host's transaction for its UI frame.
     #[cfg(all(target_os = "android", feature = "vulkan"))]
     Host(crate::compositor::HostTransaction),
+    /// Into a drawable the host presents with its Core Animation transaction (`MapState::host_present`).
+    #[cfg(all(target_vendor = "apple", feature = "metal"))]
+    Host,
 }
 
 /// One source of one map.
@@ -250,8 +260,17 @@ struct MapState {
     /// A `FrameWanted` event went out since the last host frame.
     frame_wanted_sent: bool,
     /// The last frame drawn went into the host's transaction.
-    #[cfg_attr(not(all(target_os = "android", feature = "vulkan")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(all(target_os = "android", feature = "vulkan"), all(target_vendor = "apple", feature = "metal"))),
+        allow(dead_code)
+    )]
     presented_host_frame: bool,
+    /// The map's Metal layer, whose drawables present at once or in the host's transaction.
+    #[cfg(all(target_vendor = "apple", feature = "metal"))]
+    metal_layer: Option<crate::apple::PresentingLayer>,
+    /// The last host frame, drawn, for the host to present.
+    #[cfg(all(target_vendor = "apple", feature = "metal"))]
+    host_present: Option<crate::apple::HostPresent>,
     /// The window a desktop surface draws on, kept alive until after the surface (so declared after it).
     surface_owner: Option<Box<dyn Any + Send>>,
     renderer: Option<MapRenderer>,
@@ -309,6 +328,10 @@ impl MapState {
             host_paced: false,
             frame_wanted_sent: false,
             presented_host_frame: false,
+            #[cfg(all(target_vendor = "apple", feature = "metal"))]
+            metal_layer: None,
+            #[cfg(all(target_vendor = "apple", feature = "metal"))]
+            host_present: None,
             surface_owner: None,
             renderer: None,
             snapshot_renderer: None,
@@ -377,6 +400,12 @@ impl MapState {
 
     /// Lets go of the surface, then of the window it was on.
     fn release_surface(&mut self) {
+        #[cfg(all(target_vendor = "apple", feature = "metal"))]
+        {
+            // A drawable goes back before its layer.
+            self.host_present = None;
+            self.metal_layer = None;
+        }
         self.target = None;
         self.control.lock().composited = false;
         self.surface_owner = None;
@@ -670,8 +699,15 @@ impl GpuThread {
             }
             #[cfg(all(target_os = "android", feature = "vulkan"))]
             Msg::HostFrame { map, frame_time_ns, transaction, done } => {
-                let result = self.host_frame(map, frame_time_ns, transaction);
+                let result = self.host_frame(map, frame_time_ns, Via::Host(transaction));
                 let _ = done.send(result);
+            }
+            #[cfg(all(target_vendor = "apple", feature = "metal"))]
+            Msg::HostFrame { map, frame_time_ns, done } => {
+                let result = self.host_frame(map, frame_time_ns, Via::Host);
+                let present = self.maps.get_mut(&map).and_then(|state| state.host_present.take());
+                // Not waited for (the host gave up on it): the drawable goes back unshown.
+                let _ = done.send((result, present));
             }
             #[cfg(all(target_os = "android", feature = "vulkan"))]
             Msg::IconSurface(msg) => {
@@ -720,6 +756,17 @@ impl GpuThread {
             self.shows_at_scale(pixel_ratio);
             return;
         }
+        // A Metal layer's drawables can also present with the host's Core Animation transactions.
+        #[cfg(all(target_vendor = "apple", feature = "metal"))]
+        let metal_layer = match &source {
+            // SAFETY: the host keeps the layer alive until it's attached (`SurfaceSource::metal_layer`).
+            SurfaceSource::MetalLayer(layer) => unsafe { crate::apple::PresentingLayer::new(layer.0) },
+            _ => None,
+        };
+        #[cfg(all(target_vendor = "apple", feature = "metal"))]
+        let presents_with_host = metal_layer.is_some();
+        #[cfg(not(all(target_vendor = "apple", feature = "metal")))]
+        let presents_with_host = false;
         let target = source.create(&ctx.instance).and_then(|created| {
             let target = SurfaceTarget::new(ctx, created.surface, width, height).map_err(|e| e.to_string())?;
             Ok((target, created.owner))
@@ -728,7 +775,11 @@ impl GpuThread {
             Ok((target, owner)) => {
                 state.target = Some(Target::Swapchain(target));
                 state.surface_owner = owner;
-                state.control.lock().composited = false;
+                #[cfg(all(target_vendor = "apple", feature = "metal"))]
+                {
+                    state.metal_layer = metal_layer;
+                }
+                state.control.lock().composited = presents_with_host;
                 state.set_size(width, height, pixel_ratio);
                 self.shows_at_scale(pixel_ratio);
             }
@@ -793,16 +844,11 @@ impl GpuThread {
         self.schedule_frame();
     }
 
-    /// Draws host-paced map `map` for the host's UI frame at `frame_time_ns`, into the host's `transaction`.
-    #[cfg(all(target_os = "android", feature = "vulkan"))]
-    fn host_frame(
-        &mut self,
-        map: MapId,
-        frame_time_ns: u64,
-        transaction: crate::compositor::HostTransaction,
-    ) -> HostFrameResult {
+    /// Draws host-paced map `map` for the host's UI frame at `frame_time_ns`, shown as `via` says (a `Via::Host`).
+    #[cfg(any(all(target_os = "android", feature = "vulkan"), all(target_vendor = "apple", feature = "metal")))]
+    fn host_frame(&mut self, map: MapId, frame_time_ns: u64, via: Via) -> HostFrameResult {
         let Some(state) = self.maps.get_mut(&map) else { return HostFrameResult::default() };
-        if self.paused || !matches!(state.target, Some(Target::Compositor(_))) {
+        if self.paused || state.target.is_none() || !state.control.lock().composited {
             return HostFrameResult { presented: false, wants_more: state.wants_frame() };
         }
         state.frame_wanted_sent = false;
@@ -810,7 +856,7 @@ impl GpuThread {
         if !state.wants_frame() {
             return HostFrameResult::default();
         }
-        self.draw_maps(frame_time_ns, vec![(map, Via::Host(transaction))]);
+        self.draw_maps(frame_time_ns, vec![(map, via)]);
         let state = self.maps.get(&map);
         let presented = state.is_some_and(|s| s.presented_host_frame);
         let wants_more = state.is_some_and(MapState::wants_frame);
@@ -1341,10 +1387,14 @@ fn draw(
         sources,
         symbols,
         presented_host_frame,
+        #[cfg(all(target_vendor = "apple", feature = "metal"))]
+        metal_layer,
+        #[cfg(all(target_vendor = "apple", feature = "metal"))]
+        host_present,
         ..
     } = state;
-    // Only Android's compositor shows frames other than at once.
-    #[cfg(not(all(target_os = "android", feature = "vulkan")))]
+    // Only Android's compositor and Metal layers show frames other than at once.
+    #[cfg(not(any(all(target_os = "android", feature = "vulkan"), all(target_vendor = "apple", feature = "metal"))))]
     let _ = (via, presented_host_frame);
     let scene = Scene {
         transform,
@@ -1360,6 +1410,13 @@ fn draw(
     match target {
         None => DrawOutcome::Skipped,
         Some(Target::Swapchain(target)) => {
+            // A host frame's drawable presents with the host's transaction, the map's own at once.
+            #[cfg(all(target_vendor = "apple", feature = "metal"))]
+            let to_host = matches!(via, Via::Host);
+            #[cfg(all(target_vendor = "apple", feature = "metal"))]
+            if let Some(layer) = metal_layer {
+                layer.set_with_transaction(to_host);
+            }
             let surface_frame = match target.acquire(ctx) {
                 Acquired::Frame(frame) => frame,
                 Acquired::Reconfigured => return DrawOutcome::Retry,
@@ -1369,6 +1426,12 @@ fn draw(
             let renderer = renderer_for(ctx, pipelines, renderer, target.format());
             encode(ctx, arena, renderer, &scene, &target.views(&surface_frame), &mut encoder);
             ctx.queue.submit([encoder.finish()]);
+            #[cfg(all(target_vendor = "apple", feature = "metal"))]
+            if to_host {
+                *host_present = Some(crate::apple::HostPresent::new(surface_frame.into_texture(), ctx.queue.clone()));
+                *presented_host_frame = true;
+                return DrawOutcome::Presented { complete };
+            }
             surface_frame.present(ctx);
             DrawOutcome::Presented { complete }
         }

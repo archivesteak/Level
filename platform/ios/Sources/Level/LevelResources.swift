@@ -13,7 +13,7 @@ public struct LevelError: Error, CustomStringConvertible, Sendable {
 ///
 /// `viewBox` is the area of path coordinates shown (an SVG `viewBox`), stretched over `size` (in points). `paths` are
 /// drawn bottom to top.
-public struct LevelVectorIcon {
+public struct LevelVectorIcon: Hashable {
     public var size: CGSize
     public var viewBox: CGRect
     public var paths: [LevelVectorPath]
@@ -23,12 +23,19 @@ public struct LevelVectorIcon {
         self.viewBox = viewBox
         self.paths = paths
     }
+
+    public func hash(into hasher: inout Hasher) {
+        for value in [size.width, size.height, viewBox.minX, viewBox.minY, viewBox.width, viewBox.height] {
+            hasher.combine(value)
+        }
+        hasher.combine(paths)
+    }
 }
 
 /// One path of a `LevelVectorIcon`: SVG path data (`data`, the `d` attribute) in view box coordinates, filled with
 /// `fill` (nil: not filled; `evenOdd` picks the even-odd rule) and outlined with `stroke`, `strokeWidth` view box units
 /// wide (`roundStroke`: round caps and joins).
-public struct LevelVectorPath {
+public struct LevelVectorPath: Hashable {
     public var data: String
     public var fill: UIColor?
     public var evenOdd: Bool

@@ -12,7 +12,7 @@
 //! | `click`, `long_press` | `map`, `x`, `y` (logical px), and `lng`, `lat` unless above the horizon |
 //! | `marker_click` | `map`, `marker` (the id from `lvl_map_add_marker`) |
 //! | `source_error` | `map`, `source` (the source's id), `message` |
-//! | `frame_wanted` | `map`: a host-paced map needs a frame (Android) |
+//! | `frame_wanted` | `map`: a host-paced map needs a frame (`lvl_map_set_host_paced`) |
 
 use level::{ChangeReason, Event, MapTap};
 use serde_json::{Value, json};

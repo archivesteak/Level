@@ -3,6 +3,8 @@
 //! An [`Engine`] is created once per process. It owns the GPU device, the worker threads and the caches. Each map view
 //! on screen is a [`Map`] created from the engine. The design is in `docs/PLAN.md`.
 
+#[cfg(all(target_vendor = "apple", feature = "metal"))]
+mod apple;
 pub mod cache;
 pub mod clock;
 #[cfg(all(target_os = "android", feature = "vulkan"))]
@@ -29,7 +31,7 @@ pub mod worker;
 
 #[cfg(all(target_os = "android", feature = "vulkan"))]
 pub use compositor::HostTransaction;
-#[cfg(all(target_os = "android", feature = "vulkan"))]
+#[cfg(any(all(target_os = "android", feature = "vulkan"), all(target_vendor = "apple", feature = "metal")))]
 pub use engine::HostFrame;
 pub use engine::{
     Engine, EngineConfig, Event, FrameClock, HostFrameResult, Map, MapId, MapTap, Snapshot, VsyncRequester, VsyncSink,

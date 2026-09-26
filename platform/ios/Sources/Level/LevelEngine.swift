@@ -19,6 +19,30 @@ public final class LevelEngine {
     private let logger = Logger(subsystem: "com.monogon.level", category: "engine")
     private var observers: [NSObjectProtocol] = []
 
+    /// A live map view, held weakly: a map that's gone stops getting events.
+    private struct Listener {
+        weak var view: LevelMapView?
+    }
+
+    /// Each map's view, by map id, for its events.
+    private var listeners: [UInt64: Listener] = [:]
+
+    /// Icons registered for markers, by what they were made from, with how many markers use each.
+    var sharedIcons: [MarkerIconKey: SharedIcon] = [:]
+    private var nextIcon: UInt64 = 0
+
+    /// A fresh name for an icon the SDK registers.
+    func newIconName() -> String {
+        nextIcon += 1
+        return "level.marker.\(nextIcon)"
+    }
+
+    /// Sends the events of map `map` to `view` while it lives.
+    func listen(map: UInt64, view: LevelMapView) {
+        listeners = listeners.filter { $0.value.view != nil }
+        listeners[map] = Listener(view: view)
+    }
+
     private init() {
         let host = EngineHost()
         let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -55,6 +79,9 @@ public final class LevelEngine {
                 logger.error("Level sent an event that isn't JSON: \(text, privacy: .public)")
                 continue
             }
+            if let map = (object["map"] as? NSNumber)?.uint64Value, let view = listeners[map]?.view {
+                view.receive(event: object)
+            }
             switch object["type"] as? String {
             case "gpu_ready":
                 let name = object["backend"] as? String
@@ -65,6 +92,8 @@ public final class LevelEngine {
                 logger.error("Level failed: \(object["message"] as? String ?? "", privacy: .public)")
             case "first_frame":
                 logger.info("First complete frame of map \(String(describing: object["map"] ?? "?"), privacy: .public)")
+            case "camera_changed", "camera_idle", "frame_wanted":
+                break
             default:
                 logger.debug("\(text, privacy: .public)")
             }

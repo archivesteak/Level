@@ -202,6 +202,25 @@ impl HostFrame {
     }
 }
 
+/// A frame the host asked for with [`Map::host_frame`], being drawn.
+#[cfg(all(target_vendor = "apple", feature = "metal"))]
+#[derive(Debug)]
+pub struct HostFrame(crossbeam_channel::Receiver<(HostFrameResult, Option<crate::apple::HostPresent>)>);
+
+#[cfg(all(target_vendor = "apple", feature = "metal"))]
+impl HostFrame {
+    /// Waits until the frame is drawn (or wasn't needed) and presents it with the calling thread's Core Animation
+    /// transaction: it reaches the screen when that commits, with whatever else the transaction changes. Says what
+    /// happened.
+    pub fn wait(self) -> HostFrameResult {
+        let (result, present) = self.0.recv().unwrap_or_default();
+        if let Some(present) = present {
+            present.present();
+        }
+        result
+    }
+}
+
 /// A picture of a map, from [`Map::snapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -712,8 +731,8 @@ impl Map {
         let _ = wait.recv();
     }
 
-    /// Whether the map presents through the platform compositor, so its frames can go into the host's UI frames
-    /// ([`host_frame`](Self::host_frame)): Android 14+ on Vulkan, once a surface is attached. Otherwise the map
+    /// Whether the map's frames can go into the host's UI frames ([`host_frame`](Self::host_frame)), once a surface is
+    /// attached: on Android 14+ with Vulkan (through the compositor), and on a `CAMetalLayer`. Otherwise the map
     /// always shows frames itself.
     pub fn can_present_with_host(&self) -> bool {
         self.control.lock().composited
@@ -722,12 +741,24 @@ impl Map {
     /// Hands the map's frame pacing to the host (`true`), or back to the engine (`false`, the default).
     ///
     /// A host-paced map shows frames only when the host asks, with [`host_frame`](Self::host_frame) for each of its
-    /// own UI frames, and they reach the screen in the same compositor transaction as the host's UI: views the host
-    /// places on the map (with [`marker_layout`](Self::marker_layout) for the same frame time) and the map move
-    /// together, exactly. When it needs a frame the map sends [`Event::FrameWanted`]. The map's latency is then the
-    /// UI's, so hosts pace maps only while they show views on them.
+    /// own UI frames, and they reach the screen in the same transaction as the host's UI (the compositor's on
+    /// Android, Core Animation's on Apple platforms): views the host places on the map (with
+    /// [`marker_layout`](Self::marker_layout) for the same frame time) and the map move together, exactly. When it
+    /// needs a frame the map sends [`Event::FrameWanted`]. The map's latency is then the UI's, so hosts pace maps only
+    /// while they show views on them.
     pub fn set_host_paced(&self, host_paced: bool) {
         self.shared.send(Msg::SetHostPaced { map: self.id, on: host_paced });
+    }
+
+    /// Draws the frame for the host's UI frame at `frame_time_ns` (the display link's target time). Returns at once:
+    /// [`HostFrame::wait`], later in the same run loop pass on the same thread, presents it with that thread's Core
+    /// Animation transaction, so it reaches the screen with the views the pass moves. The map must be
+    /// [host-paced](Self::set_host_paced) and [able to](Self::can_present_with_host).
+    #[cfg(all(target_vendor = "apple", feature = "metal"))]
+    pub fn host_frame(&self, frame_time_ns: u64) -> HostFrame {
+        let (done, wait) = crossbeam_channel::bounded(1);
+        self.shared.send(Msg::HostFrame { map: self.id, frame_time_ns, done });
+        HostFrame(wait)
     }
 
     /// Draws the frame for the host's UI frame at `frame_time_ns` (Choreographer's frame time) into `transaction`,

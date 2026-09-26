@@ -47,6 +47,10 @@ libc.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["std"] }
 
+# Host frames presented in Core Animation transactions (src/apple.rs), with the objc2 wgpu-hal uses.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6.4"
+
 [dev-dependencies]
 # End-to-end tests run on WARP, Windows' built-in software GPU (docs/PLAN.md §7).
 wgpu = { workspace = true, features = ["dx12", "vulkan", "metal"] }

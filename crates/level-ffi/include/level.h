@@ -499,6 +499,43 @@ void lvl_map_surface_resize(const struct LvlMap *map, uint32_t width, uint32_t h
 // `map` must be a live map.
 void lvl_map_surface_detach(const struct LvlMap *map);
 
+// Whether the map's frames can go into the host's own frames (`lvl_map_set_host_paced`): on a `CAMetalLayer`, once
+// it's attached.
+//
+// # Safety
+// `map` must be a live map.
+bool lvl_map_can_present_with_host(const struct LvlMap *map);
+
+// Hands the map's frame pacing to the host (`true`), or back to the engine (`false`, the default).
+//
+// A host-paced map draws only when the host asks (`lvl_map_host_frame_begin`, in each of its display-link frames),
+// and its frames reach the screen in the same Core Animation transaction as the host's views: views placed with
+// `lvl_map_marker_layout` for the same time move exactly with the map. It sends a `frame_wanted` event when it needs a
+// frame. Its latency is then the UI's, so hosts pace a map only while it shows views.
+//
+// # Safety
+// `map` must be a live map.
+void lvl_map_set_host_paced(const struct LvlMap *map,
+                            bool host_paced);
+
+// Starts drawing a host-paced map's frame for the host's display-link frame at `frame_time_ns` (the link's target
+// time, as `lvl_engine_vsync` takes): the GPU thread draws it while the host lays out its views. Finish it with
+// `lvl_map_host_frame_finish` on the same thread, in the same run loop pass. Returns false, starting nothing, where
+// the map can't present with its host (`lvl_map_can_present_with_host`) or a frame is already begun.
+//
+// # Safety
+// `map` must be a live map.
+bool lvl_map_host_frame_begin(const struct LvlMap *map,
+                              uint64_t frame_time_ns);
+
+// Waits for the frame `lvl_map_host_frame_begin` started and presents it with the calling thread's Core Animation
+// transaction, so it reaches the screen with the views that transaction moves. Returns bits: 1 the map's frame was
+// presented, 2 the map wants another frame (it's moving or loading: keep driving frames). 0 if none was begun.
+//
+// # Safety
+// `map` must be a live map.
+uint32_t lvl_map_host_frame_finish(const struct LvlMap *map);
+
 // Sets the colour drawn behind everything (sRGB components, 0–1).
 //
 // # Safety

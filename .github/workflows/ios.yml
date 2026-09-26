@@ -48,6 +48,8 @@ jobs:
             -skipPackagePluginValidation -quiet build CODE_SIGNING_ALLOWED=NO ARCHS=arm64
       - name: Run the demo in the simulator
         run: ./scripts/ios-sim-smoke.sh platform/ios/Demo/build/Build/Products/Debug-iphonesimulator/LevelDemo.app
+      - name: View markers move exactly with the map (simulator recording)
+        run: ./scripts/ios-sim-sync.sh
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -55,6 +57,7 @@ jobs:
           path: |
             ios-demo.png
             ios-demo.log
+            ios-sync.mp4
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v7
         with:

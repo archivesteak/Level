@@ -28,10 +28,12 @@ public struct LevelCamera: Equatable, Sendable {
             && a.bearing == b.bearing && a.pitch == b.pitch
     }
 
-    var native: LvlCamera {
+    /// The native camera, with `padding` (the map's content inset: every move keeps it).
+    func native(padding: UIEdgeInsets = .zero) -> LvlCamera {
         LvlCamera(
             lng: center.longitude, lat: center.latitude, zoom: zoom, bearing: bearing, pitch: pitch,
-            padding_top: 0, padding_right: 0, padding_bottom: 0, padding_left: 0
+            padding_top: padding.top, padding_right: padding.right, padding_bottom: padding.bottom,
+            padding_left: padding.left
         )
     }
 
@@ -39,6 +41,94 @@ public struct LevelCamera: Equatable, Sendable {
         self.init(center: CLLocationCoordinate2D(latitude: c.lat, longitude: c.lng), zoom: c.zoom, bearing: c.bearing,
                   pitch: c.pitch)
     }
+}
+
+/// The area between two meridians and two parallels, in degrees. `west` > `east` crosses the antimeridian.
+public struct LevelBounds: Equatable, Sendable {
+    public var west: Double
+    public var south: Double
+    public var east: Double
+    public var north: Double
+
+    public init(west: Double, south: Double, east: Double, north: Double) {
+        self.west = west
+        self.south = south
+        self.east = east
+        self.north = north
+    }
+}
+
+/// How a camera move gets there.
+public enum LevelCameraTransition: Sendable {
+    /// At once.
+    case jump
+    /// Eased, with the platform's curve.
+    case ease
+    /// Zooming out and back in on the way for long distances.
+    case fly
+
+    var native: LvlTransition {
+        switch self {
+        case .jump: LVL_TRANSITION_JUMP
+        case .ease: LVL_TRANSITION_EASE
+        case .fly: LVL_TRANSITION_FLY
+        }
+    }
+}
+
+/// Why the camera moved.
+public enum LevelCameraChangeReason: Sendable {
+    /// The user: a gesture, its momentum, or an animation a gesture started (a double-tap zoom).
+    case gesture
+    /// An animation the app started (`ease`, `fly`, an animated fit).
+    case animation
+    /// An immediate change the app made (a jump, new constraints or content inset).
+    case api
+}
+
+/// Limits for the camera: its zoom and pitch ranges, and the bounds its centre stays in (the edges of the view may go
+/// past them).
+public struct LevelCameraConstraints: Equatable, Sendable {
+    public var minZoom: Double
+    public var maxZoom: Double
+    public var minPitch: Double
+    public var maxPitch: Double
+    public var bounds: LevelBounds?
+
+    public init(minZoom: Double = 0, maxZoom: Double = 22, minPitch: Double = 0, maxPitch: Double = 60,
+                bounds: LevelBounds? = nil) {
+        self.minZoom = minZoom
+        self.maxZoom = maxZoom
+        self.minPitch = minPitch
+        self.maxPitch = maxPitch
+        self.bounds = bounds
+    }
+}
+
+/// Which gestures move the map. Taps and long presses are always reported.
+public struct LevelGestures: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    // The `LVL_GESTURE_*` bits.
+    public static let pan = LevelGestures(rawValue: 1)
+    public static let zoom = LevelGestures(rawValue: 1 << 1)
+    public static let rotate = LevelGestures(rawValue: 1 << 2)
+    public static let pitch = LevelGestures(rawValue: 1 << 3)
+    public static let doubleTapZoom = LevelGestures(rawValue: 1 << 4)
+    public static let twoFingerTapZoom = LevelGestures(rawValue: 1 << 5)
+    /// Tap, then hold and drag up or down.
+    public static let oneFingerZoom = LevelGestures(rawValue: 1 << 6)
+
+    /// Every gesture but pitch.
+    public static let standard: LevelGestures = [.pan, .zoom, .rotate, .doubleTapZoom, .twoFingerTapZoom, .oneFingerZoom]
+    public static let all: LevelGestures = [.standard, .pitch]
+}
+
+/// A tap or long press on the map: where in the view, and where on the map (nil above the horizon).
+public struct LevelMapTap: Sendable {
+    public let point: CGPoint
+    public let coordinate: CLLocationCoordinate2D?
 }
 
 /// What a map draws: a style that ships with Level, or a Level Style document.
@@ -60,11 +150,11 @@ public struct LevelSnapshot: @unchecked Sendable {
 }
 
 /// Owns a native map; frees it when the view goes away.
-private final class MapHandle: @unchecked Sendable {
+final class MapHandle: @unchecked Sendable {
     let pointer: OpaquePointer
 
     init(engine: OpaquePointer, camera: LevelCamera) {
-        var native = camera.native
+        var native = camera.native()
         guard let map = lvl_map_new(engine, &native) else { fatalError("lvl_map_new failed") }
         pointer = map
     }
@@ -76,14 +166,32 @@ private final class MapHandle: @unchecked Sendable {
 
 /// A Level map as a UIKit view. It renders into its own `CAMetalLayer`. Pans, pinches, rotation, double taps and
 /// flings come from UIKit's recognisers and move the map through the engine, like every other platform.
+///
+/// Camera calls apply at once: `camera`, `point(for:)` and `coordinate(for:)` see them straight away, and the map
+/// shows them in its next frame. Markers (`addMarker`, `addMarkerView`) put the app's own things on the map.
 @MainActor
 public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
     override public class var layerClass: AnyClass { CAMetalLayer.self }
 
-    private let handle: MapHandle
+    let handle: MapHandle
+    let engine: LevelEngine
     private var attached = false
     private var pixelSize: (width: UInt32, height: UInt32) = (0, 0)
-    private var singleTap: UITapGestureRecognizer!
+    private var discreteRecognizers: [UIGestureRecognizer] = []
+
+    /// Holds the view markers, above the map.
+    let markerLayer = MarkerLayerView()
+    /// Icon markers' tap handlers, by marker id.
+    var iconTaps: [UInt64: () -> Void] = [:]
+    /// View markers, by marker id.
+    var markerViews: [UInt64: MarkerHost] = [:]
+    /// Moves the view markers with the map, frame by frame.
+    lazy var follower = MarkerFollower(map: self)
+    /// Icons this view's markers use, released when they go.
+    var markerIcons: [UInt64: MarkerIconKey] = [:]
+    /// The SwiftUI markers this view shows, by their identity (see `LevelMap`).
+    var items: [AnyHashable: ShownItem] = [:]
+    weak var controller: LevelMapController?
 
     /// Overrides the style's background colour when set.
     public var mapBackgroundColor: UIColor? {
@@ -117,20 +225,77 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
 
     private var shownTheme: String?
 
-    /// The camera as of the last frame drawn.
+    /// The camera now.
     public var camera: LevelCamera {
-        var native = LvlCamera()
-        _ = lvl_map_camera(handle.pointer, &native)
-        return LevelCamera(native)
+        LevelCamera(nativeCamera)
     }
 
-    /// Called with each confirmed single tap, in the view's coordinates.
-    public var onTap: ((CGPoint) -> Void)?
+    private var nativeCamera: LvlCamera {
+        var native = LvlCamera()
+        _ = lvl_map_camera(handle.pointer, &native)
+        return native
+    }
+
+    /// The space the app's UI covers (a sheet, a toolbar): the camera's centre is the centre of the rest, and fits
+    /// keep clear of it. Changing it keeps the camera, so the map shifts, and stops animations.
+    public var contentInset: UIEdgeInsets = .zero {
+        didSet {
+            guard contentInset != oldValue else { return }
+            var insets = LvlInsets(top: contentInset.top, right: contentInset.right, bottom: contentInset.bottom,
+                                   left: contentInset.left)
+            lvl_map_set_padding(handle.pointer, &insets)
+            cameraMoved()
+        }
+    }
+
+    /// The camera's limits. The camera moves inside new limits at once.
+    public var constraints: LevelCameraConstraints {
+        get {
+            var c = LvlConstraints()
+            _ = lvl_map_constraints(handle.pointer, &c)
+            return LevelCameraConstraints(
+                minZoom: c.min_zoom, maxZoom: c.max_zoom, minPitch: c.min_pitch, maxPitch: c.max_pitch,
+                bounds: c.has_bounds ? LevelBounds(west: c.west, south: c.south, east: c.east, north: c.north) : nil
+            )
+        }
+        set {
+            let b = newValue.bounds
+            var c = LvlConstraints(
+                min_zoom: newValue.minZoom, max_zoom: newValue.maxZoom, min_pitch: newValue.minPitch,
+                max_pitch: newValue.maxPitch, has_bounds: b != nil, west: b?.west ?? 0, south: b?.south ?? 0,
+                east: b?.east ?? 0, north: b?.north ?? 0
+            )
+            lvl_map_set_constraints(handle.pointer, &c)
+            cameraMoved()
+        }
+    }
+
+    /// Which gestures move the map.
+    public var gestures: LevelGestures {
+        get { LevelGestures(rawValue: lvl_map_gestures(handle.pointer)) }
+        set { lvl_map_set_gestures(handle.pointer, newValue.rawValue) }
+    }
+
+    /// The camera is moving: a gesture, momentum or an animation. False once everything has settled.
+    public private(set) var isMoving = false
+
+    /// Called when the camera moves, at most once a frame, with why.
+    public var onCameraChange: ((LevelCameraChangeReason) -> Void)?
+
+    /// Called when the camera has settled after moving.
+    public var onCameraIdle: (() -> Void)?
+
+    /// Called with each tap on the map (after the double-tap timeout; taps on markers go to the markers).
+    public var onTap: ((LevelMapTap) -> Void)?
+
+    /// Called with each long press on the map.
+    public var onLongPress: ((LevelMapTap) -> Void)?
 
     public init(frame: CGRect = .zero, camera: LevelCamera = .world, style: LevelStyle = .light,
                 theme: String? = nil, language: String? = Locale.preferredLanguages.first,
                 engine: LevelEngine = .shared) {
         handle = MapHandle(engine: engine.handle, camera: camera)
+        self.engine = engine
         self.style = style
         shownTheme = theme
         self.language = language
@@ -140,6 +305,10 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
         let layer = self.layer as! CAMetalLayer
         layer.isOpaque = true
         layer.framebufferOnly = true
+        markerLayer.frame = bounds
+        markerLayer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(markerLayer)
+        engine.listen(map: lvl_map_id(handle.pointer), view: self)
         // Before the style, so its first tiles are built in the right language.
         applyLanguage()
         applyStyle()
@@ -197,11 +366,132 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
         fatalError("LevelMapView is created in code")
     }
 
+    // MARK: Camera
+
     /// Moves the camera at once, stopping any animation or fling.
     public func jump(to camera: LevelCamera) {
-        var native = camera.native
+        var native = camera.native(padding: contentInset)
         lvl_map_jump_to(handle.pointer, &native)
+        cameraMoved()
     }
+
+    /// Eases to `camera` over `duration` seconds (0: the platform's default). A touch stops it.
+    public func ease(to camera: LevelCamera, duration: TimeInterval = 0) {
+        var native = camera.native(padding: contentInset)
+        lvl_map_ease_to(handle.pointer, &native, milliseconds(duration))
+        cameraMoved()
+    }
+
+    /// Flies to `camera`, zooming out and back in on the way for long distances, over `duration` seconds (0: by the
+    /// distance). A touch stops it.
+    public func fly(to camera: LevelCamera, duration: TimeInterval = 0) {
+        var native = camera.native(padding: contentInset)
+        lvl_map_fly_to(handle.pointer, &native, milliseconds(duration))
+        cameraMoved()
+    }
+
+    /// Moves so that `bounds` fits the view inside the content inset plus `padding`, keeping the bearing, without
+    /// pitch.
+    public func fit(_ bounds: LevelBounds, padding: UIEdgeInsets = .zero, transition: LevelCameraTransition = .ease,
+                    duration: TimeInterval = 0) {
+        var insets = LvlInsets(top: padding.top, right: padding.right, bottom: padding.bottom, left: padding.left)
+        lvl_map_fit_bounds(handle.pointer, bounds.west, bounds.south, bounds.east, bounds.north, &insets,
+                           transition.native, milliseconds(duration))
+        cameraMoved()
+    }
+
+    /// Like `fit(_:padding:transition:duration:)` around `coordinates`. Does nothing if there are none.
+    public func fit(_ coordinates: [CLLocationCoordinate2D], padding: UIEdgeInsets = .zero,
+                    transition: LevelCameraTransition = .ease, duration: TimeInterval = 0) {
+        guard !coordinates.isEmpty else { return }
+        let lngLat = coordinates.flatMap { [$0.longitude, $0.latitude] }
+        var insets = LvlInsets(top: padding.top, right: padding.right, bottom: padding.bottom, left: padding.left)
+        _ = lngLat.withUnsafeBufferPointer {
+            lvl_map_fit_points(handle.pointer, $0.baseAddress, coordinates.count, &insets, transition.native,
+                               milliseconds(duration))
+        }
+        cameraMoved()
+    }
+
+    /// Stops any animation or fling where it is.
+    public func cancelAnimations() {
+        lvl_map_cancel_transitions(handle.pointer)
+        cameraMoved()
+    }
+
+    /// Where `coordinate` is in the view now, or nil if it's behind the camera.
+    public func point(for coordinate: CLLocationCoordinate2D) -> CGPoint? {
+        var x = 0.0, y = 0.0
+        guard lvl_map_project(handle.pointer, coordinate.longitude, coordinate.latitude, &x, &y) else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
+    /// The point on the map at `point` in the view, or nil above the horizon.
+    public func coordinate(for point: CGPoint) -> CLLocationCoordinate2D? {
+        var lng = 0.0, lat = 0.0
+        guard lvl_map_unproject(handle.pointer, point.x, point.y, &lng, &lat) else { return nil }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lng)
+    }
+
+    /// The smallest bounds holding everything in view now.
+    public var visibleBounds: LevelBounds {
+        var out = [0.0, 0.0, 0.0, 0.0]
+        _ = out.withUnsafeMutableBufferPointer { lvl_map_visible_bounds(handle.pointer, $0.baseAddress) }
+        return LevelBounds(west: out[0], south: out[1], east: out[2], north: out[3])
+    }
+
+    private func milliseconds(_ duration: TimeInterval) -> UInt32 {
+        UInt32(max(0, min(duration * 1000, Double(UInt32.max))).rounded())
+    }
+
+    /// The app moved the camera: view markers follow, and a controller sees the new camera.
+    private func cameraMoved() {
+        follower.wake()
+        controller?.refresh(from: self)
+    }
+
+    // MARK: Events
+
+    /// A map event for this map (see `lvl_engine_poll_event`).
+    func receive(event: [String: Any]) {
+        switch event["type"] as? String {
+        case "camera_changed":
+            let reason: LevelCameraChangeReason
+            switch event["reason"] as? String {
+            case "gesture": reason = .gesture
+            case "animation": reason = .animation
+            default: reason = .api
+            }
+            isMoving = true
+            follower.wake()
+            controller?.cameraChanged(self, reason: reason)
+            onCameraChange?(reason)
+        case "camera_idle":
+            isMoving = false
+            controller?.cameraIdle(self)
+            onCameraIdle?()
+        case "click":
+            onTap?(Self.tap(event))
+        case "long_press":
+            onLongPress?(Self.tap(event))
+        case "marker_click":
+            if let id = (event["marker"] as? NSNumber)?.uint64Value { iconTaps[id]?() }
+        case "frame_wanted":
+            // Host-paced (view markers are shown): the map's next frame comes with the follower's.
+            follower.wake()
+        default:
+            break
+        }
+    }
+
+    private static func tap(_ event: [String: Any]) -> LevelMapTap {
+        let number = { (key: String) in (event[key] as? NSNumber)?.doubleValue }
+        let point = CGPoint(x: number("x") ?? 0, y: number("y") ?? 0)
+        guard let lng = number("lng"), let lat = number("lat") else { return LevelMapTap(point: point, coordinate: nil) }
+        return LevelMapTap(point: point, coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lng))
+    }
+
+    // MARK: Rendering
 
     /// Renders the map once everything in view has loaded (or after `timeout` seconds) and returns the picture.
     /// Runs off the main thread.
@@ -231,9 +521,13 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
         if let window {
             contentScaleFactor = window.screen.scale
             setNeedsLayout()
-        } else if attached {
-            lvl_map_surface_detach(handle.pointer)
-            attached = false
+            follower.wake()
+        } else {
+            follower.stop()
+            if attached {
+                lvl_map_surface_detach(handle.pointer)
+                attached = false
+            }
         }
     }
 
@@ -249,6 +543,7 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
             attached = true
         } else if (width, height) != pixelSize {
             lvl_map_surface_resize(handle.pointer, width, height, Float(scale))
+            follower.wake()
         }
         pixelSize = (width, height)
     }
@@ -275,7 +570,6 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
         twoFingerTap.numberOfTouchesRequired = 2
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
         tap.require(toFail: doubleTap)
-        singleTap = tap
         // Tap, then hold and drag: one-finger zoom. A quick second tap is a double tap instead, and a plain drag is
         // a pan.
         let quickZoom = UILongPressGestureRecognizer(target: self, action: #selector(handleQuickZoom))
@@ -284,6 +578,7 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
         quickZoom.require(toFail: doubleTap)
         pan.require(toFail: quickZoom)
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress))
+        discreteRecognizers = [doubleTap, twoFingerTap, tap, longPress]
         for recognizer in [pan, pinch, rotate, doubleTap, twoFingerTap, tap, quickZoom, longPress] as [UIGestureRecognizer] {
             recognizer.delegate = self
             addGestureRecognizer(recognizer)
@@ -299,6 +594,12 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
             $0 is UIPanGestureRecognizer || $0 is UIPinchGestureRecognizer || $0 is UIRotationGestureRecognizer
         }
         return continuous(gestureRecognizer) && continuous(other)
+    }
+
+    public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // Taps and long presses on a view marker are the view's own; a drag that starts on one still pans the map.
+        guard discreteRecognizers.contains(where: { $0 === gestureRecognizer }), let view = touch.view else { return true }
+        return !view.isDescendant(of: markerLayer)
     }
 
     override public func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -332,10 +633,8 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleTap(_ r: UITapGestureRecognizer) {
-        let point = r.location(in: self)
-        send(LVL_GESTURE_KIND_TAP, r.state, at: point, taps: UInt8(r.numberOfTapsRequired),
+        send(LVL_GESTURE_KIND_TAP, r.state, at: r.location(in: self), taps: UInt8(r.numberOfTapsRequired),
              touches: UInt8(r.numberOfTouchesRequired))
-        if r === singleTap { onTap?(point) }
     }
 
     private func send(
@@ -356,5 +655,13 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
             taps: taps, touches: touches
         )
         lvl_map_gesture(handle.pointer, &gesture, lvl_clock_now_ns())
+        follower.wake()
+    }
+}
+
+/// The layer view markers live in: it takes only the touches that land on a marker, so the rest reach the map.
+final class MarkerLayerView: UIView {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        subviews.contains { !$0.isHidden && $0.alpha > 0.01 && $0.point(inside: convert(point, to: $0), with: event) }
     }
 }

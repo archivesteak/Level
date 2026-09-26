@@ -110,6 +110,11 @@ impl SurfaceFrame {
     pub fn present(self, ctx: &GpuContext) {
         ctx.queue.present(self.texture);
     }
+
+    /// The image, to present elsewhere (another thread, in its own time). Call after submitting the frame's commands.
+    pub fn into_texture(self) -> wgpu::SurfaceTexture {
+        self.texture
+    }
 }
 
 /// A window surface with the attachments a map frame needs.
