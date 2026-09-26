@@ -282,8 +282,8 @@ pub unsafe extern "C" fn lvl_fetch_complete(
 }
 
 /// Takes the next pending event as a string `kind\tdetail…` (`gpu_ready\t<backend>\t<adapter>`, `failed\t<message>`,
-/// `first_frame\t<map id>`), or null when there are none. Free it with `lvl_string_free`. Call from the main thread
-/// after the `wake` callback, until it returns null.
+/// `first_frame\t<map id>`, `source_error\t<map id>\t<source id>\t<message>`), or null when there are none. Free it
+/// with `lvl_string_free`. Call from the main thread after the `wake` callback, until it returns null.
 ///
 /// # Safety
 /// `engine` must be a live engine.
@@ -297,6 +297,7 @@ pub unsafe extern "C" fn lvl_engine_poll_event(engine: *const LvlEngine) -> *mut
             Event::GpuReady { backend, adapter } => format!("gpu_ready\t{backend}\t{adapter}"),
             Event::Failed { message } => format!("failed\t{message}"),
             Event::FirstFrame(map) => format!("first_frame\t{}", map.0),
+            Event::SourceError { map, source, message } => format!("source_error\t{}\t{source}\t{message}", map.0),
         };
         c_string(&text)
     })

@@ -190,6 +190,22 @@ cluster (it can read the point's properties, but not `zoom` or feature state):
 
 The names `cluster`, `cluster_id`, `point_count` and `point_count_abbreviated` are reserved.
 
+Cluster ids are numbered from 0 in each source's data, and change when the data changes. Clusters have no feature
+id, so feature state can't be set on them; use `cluster_id` to ask for a cluster's children or points.
+
+**Feature ids.** A feature's id is its `promote_id` property if the source sets one, otherwise its GeoJSON `id`. A
+whole number from 0 to 2^64 − 1 (`5` and `5.0` alike) is its own 64-bit key. Any other id (a string, or a negative,
+fractional or larger number) is hashed to a key with its top bit set, so it never equals a whole-number id below
+2^63: 64-bit FNV-1a over a type byte (`s` for a string, `n` for a number) followed by the string's UTF-8 bytes or
+the eight little-endian bytes of the number's IEEE 754 bits, then the splitmix64 finaliser. Feature state is keyed
+by this key, which is the same on every device and in every version. An id that is neither a number nor a string (or
+a missing one) leaves the feature without an id.
+
+**Loading.** Data from a URL is fetched with the app's fetcher every time the style loads and is not kept in the
+tile cache, since it names data that changes. Data that isn't GeoJSON is reported as a source error, and so are
+features that were skipped (for example a feature without a geometry); the other features still show. If new data
+is bad, the source keeps showing its previous data.
+
 ### 3.3 Reserved source types
 
 `"raster"` and `"pmtiles"` are reserved for later versions of the format. Using them is an error that says so. Any

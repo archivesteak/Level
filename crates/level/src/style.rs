@@ -69,16 +69,18 @@ impl MapStyle {
     }
 }
 
-/// Where a vector source's tiles are.
+/// Where a source's tiles are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SourceTiles {
     /// A TileJSON document names them (refreshed daily; the cached copy is used offline).
     TileJson(String),
     /// URL templates, used in turn by tile position.
     Templates(Vec<String>),
+    /// Cut on workers from the source's GeoJSON (see `gpu_thread::geojson`), which the style document holds.
+    GeoJson,
 }
 
-/// A vector source, ready for loading.
+/// A source, ready for loading.
 #[derive(Debug)]
 pub(crate) struct CompiledSource {
     /// The id layers use; also names its folder in the tile cache.
@@ -154,35 +156,41 @@ fn per_feature<T: PropertyType>(property: &Property<T>) -> bool {
 
 impl CompiledStyle {
     /// Prepares `style`, whose labels build with `symbols` in `language` (`None`: local names). Layers of types the
-    /// runtime doesn't draw yet (circles) and GeoJSON sources are skipped with a log message.
+    /// runtime doesn't draw yet (circles) are skipped with a log message.
     pub fn compile(style: &MapStyle, symbols: &Arc<SymbolResources>, language: Option<&str>) -> Self {
         let document = style.document();
         let palette = Arc::new(document.palette(style.theme()));
         let mut source_ids: Vec<&str> = Vec::new();
         let mut sources: Vec<CompiledSource> = Vec::new();
         for (id, source) in document.sources() {
-            match source {
+            let (tiles, min_zoom, max_zoom) = match source {
                 Source::Vector(vector) => {
-                    source_ids.push(id);
-                    sources.push(CompiledSource {
-                        id: id.clone(),
-                        tiles: match &vector.tiles {
-                            StyleTiles::TileJson(url) => SourceTiles::TileJson(url.clone()),
-                            StyleTiles::Templates(urls) => SourceTiles::Templates(urls.clone()),
-                        },
-                        min_zoom: vector.minzoom,
-                        max_zoom: vector.maxzoom,
-                        build: Arc::default(),
-                        samples_zoom: false,
-                        bakes_palette: false,
-                        uses_language: false,
-                        uses_fonts: false,
-                        uses_icons: false,
-                        has_symbols: false,
-                    });
+                    let tiles = match &vector.tiles {
+                        StyleTiles::TileJson(url) => SourceTiles::TileJson(url.clone()),
+                        StyleTiles::Templates(urls) => SourceTiles::Templates(urls.clone()),
+                    };
+                    (tiles, vector.minzoom, vector.maxzoom)
                 }
-                other => log::info!("source {id}: {} sources aren't drawn yet", other.type_name()),
-            }
+                Source::GeoJson(_) => (SourceTiles::GeoJson, None, None),
+                other => {
+                    log::info!("source {id}: {} sources aren't drawn yet", other.type_name());
+                    continue;
+                }
+            };
+            source_ids.push(id);
+            sources.push(CompiledSource {
+                id: id.clone(),
+                tiles,
+                min_zoom,
+                max_zoom,
+                build: Arc::default(),
+                samples_zoom: false,
+                bakes_palette: false,
+                uses_language: false,
+                uses_fonts: false,
+                uses_icons: false,
+                has_symbols: false,
+            });
         }
 
         let mut builds: Vec<Vec<LayerBuild>> = sources.iter().map(|_| Vec::new()).collect();
@@ -406,8 +414,10 @@ mod tests {
     #[test]
     fn splits_paint_by_evaluation_class() {
         let c = compiled();
-        assert_eq!(c.sources.len(), 1, "GeoJSON isn't drawn yet");
+        assert_eq!(c.sources.len(), 2);
         assert_eq!(c.sources[0].tiles, SourceTiles::Templates(vec!["https://t/{z}/{x}/{y}.pbf".into()]));
+        assert_eq!((c.sources[1].id.as_str(), &c.sources[1].tiles), ("points", &SourceTiles::GeoJson));
+        assert!(c.sources[1].build.is_empty(), "only a circle layer reads it, and circles aren't drawn yet");
         assert!(c.sources[0].samples_zoom, "road widths depend on zoom and class");
         assert!(!c.sources[0].bakes_palette, "landuse picks @land per feature: kept as a token");
         let draws: Vec<DrawKind> = c.layers.iter().map(|l| l.draw).collect();

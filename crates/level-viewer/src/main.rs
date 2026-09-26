@@ -571,7 +571,8 @@ impl ApplicationHandler<EngineWake> for App {
                     log::info!("first complete frame after {} ms", t.as_millis());
                     self.status.first_frame = Some(t);
                 }
-                Event::FirstFrame(_) => {}
+                // Logged above.
+                Event::FirstFrame(_) | Event::SourceError { .. } => {}
             }
         }
         if let Some(inspector) = &self.inspector {

@@ -310,6 +310,19 @@ impl TileSet {
         self.complete = false;
     }
 
+    /// Reloads every tile: the source's data changed (new GeoJSON). Like [`refresh`](Self::refresh), and tiles that
+    /// had no data, or bad data, are loaded again too. Tiles in view keep drawing until their replacements are
+    /// uploaded.
+    pub fn reload(&mut self) {
+        self.refresh();
+        for entry in self.entries.values_mut() {
+            if matches!(entry.slot, Slot::Empty | Slot::Corrupt) {
+                entry.slot = Slot::Unavailable { retry_at_ns: 0 };
+                entry.failures = 0;
+            }
+        }
+    }
+
     /// Records the outcome of a load, and returns whether it can change the picture: a tile in view, or a possible
     /// stand-in while the view is incomplete. Results for tiles that were cancelled meanwhile are dropped.
     pub fn loaded(&mut self, id: TileId, loaded: Loaded<BuiltTile>, now_ns: u64) -> bool {
@@ -909,6 +922,39 @@ mod tests {
         assert_eq!(deliver(&mut tiles, &rebuilds), rebuilds.len());
         let (result, loads) = update(&mut tiles, &view);
         assert!(result.complete && loads.iter().all(|l| l.2 < 0), "rebuilt once: {loads:?}");
+    }
+
+    #[test]
+    fn reloads_redo_the_view_including_tiles_that_had_nothing() {
+        let options = options();
+        let here = transform(12.3);
+        let view = View { transform: &here, predicted: None, options: &options, overzoom_eval: None };
+        let mut tiles = TileSet::default();
+        let (_, loads) = update(&mut tiles, &view);
+        let visible: Loads = loads.iter().copied().filter(|l| l.2 > 0).collect();
+        // The first tile has no data; the rest do.
+        let (empty, _, _) = visible[0];
+        assert!(tiles.loaded(empty, Loaded::Empty, 0));
+        deliver(&mut tiles, &visible[1..].to_vec());
+        assert!(update(&mut tiles, &view).0.complete);
+        let before = drawn(&tiles);
+
+        tiles.reload();
+        let (result, loads) = update(&mut tiles, &view);
+        assert!(!result.complete);
+        assert_eq!(drawn(&tiles), before, "the old data keeps drawing");
+        let reloads: Loads = loads.iter().copied().filter(|l| l.2 > 0).collect();
+        assert_eq!(reloads.len(), visible.len(), "the empty tile is loaded again too");
+        assert!(reloads.iter().any(|l| l.0 == empty));
+        // The new data has something where there was nothing, and nothing where the last tile was.
+        let (gone, _, _) = *visible.last().unwrap();
+        for &(tile, eval, _) in &reloads {
+            tiles.loaded(tile, if tile == gone { Loaded::Empty } else { built(eval) }, 0);
+        }
+        let (result, _) = update(&mut tiles, &view);
+        assert!(result.complete);
+        let shown: HashSet<TileId> = drawn(&tiles).into_iter().map(|d| d.0).collect();
+        assert!(shown.contains(&empty) && !shown.contains(&gone));
     }
 
     #[test]

@@ -180,6 +180,9 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_pollEvents<'caller
                 Event::GpuReady { backend, adapter } => format!("gpu_ready\t{backend}\t{adapter}"),
                 Event::Failed { message } => format!("failed\t{message}"),
                 Event::FirstFrame(map) => format!("first_frame\t{}", map.0),
+                Event::SourceError { map, source, message } => {
+                    format!("source_error\t{}\t{source}\t{message}", map.0)
+                }
             };
             let text = env.new_string(text)?;
             array.set_element(env, i, &text)?;

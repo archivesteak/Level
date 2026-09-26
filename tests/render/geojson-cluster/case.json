@@ -1,0 +1,13 @@
+{
+  "description": "A clustered GeoJSON source fetched from a URL, over a vector basemap (the Willamette and major roads): 40 points west of the river make a red \"40\" pill (a point has severity 5), 12 to the south-east a blue \"12\", and a MultiPoint of 1050 in the north-east a blue \"1.1k\". Alpha, Beta and Gamma are too far from anything to cluster, so they show as dots with their names.",
+  "center": [-122.6715, 45.527],
+  "zoom": 11.3,
+  "size": [384, 384],
+  "icons": {
+    "dot": {
+      "size": [9, 9],
+      "view_box": [0, 0, 9, 9],
+      "paths": [{ "d": "M 1 4.5 A 3.5 3.5 0 1 0 8 4.5 A 3.5 3.5 0 1 0 1 4.5 Z", "fill": "#333333", "stroke": "#ffffff", "stroke_width": 1.5 }]
+    }
+  }
+}

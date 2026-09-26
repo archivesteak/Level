@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "sources": {
+    "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 },
+    // Fetched through the host's fetcher, then indexed and clustered on a worker.
+    "incidents": {
+      "type": "geojson",
+      "data": "fixture://geojson/clusters.geojson",
+      "cluster": true,
+      "cluster_radius": 50,
+      "cluster_max_zoom": 14,
+      "cluster_properties": { "worst": { "op": "max", "value": "severity" } }
+    }
+  },
+  "fonts": { "default": ["Noto Sans Medium"] },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#f2efe9" },
+    { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "#d6e2ee" },
+    { "id": "roads", "type": "line", "source": "fixtures", "source_layer": "transportation",
+      "filter": "class in ['motorway', 'trunk', 'primary']", "color": "#ffffff", "width": 2 },
+    // Clusters as pills with their count, red when any of their points is severe.
+    { "id": "clusters", "type": "symbol", "source": "incidents", "filter": "has('point_count')",
+      "text": "point_count_abbreviated", "text_size": 13, "text_color": "#ffffff",
+      "text_background": { "color": "worst >= 4 ? #c0392b : #2b6cb0", "padding": [7, 3], "radius": 100 },
+      "allow_overlap": true },
+    // Points that aren't in a cluster: a dot and the name.
+    { "id": "incidents", "type": "symbol", "source": "incidents", "filter": "!has('point_count')",
+      "icon": "'dot'", "text": "name", "text_size": 12, "text_anchor": "top", "text_offset": [0, 0.5],
+      "text_color": "#222222", "halo_color": "#ffffff", "halo_width": 1.5 }
+  ]
+}

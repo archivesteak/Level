@@ -1,0 +1,13 @@
+{
+  "description": "An inline GeoJSON source over a vector basemap: a park with a pond (a hole) and a hall as fills with outlines, a tram line (red, with its name along it) and a dashed quay as lines, and four named points with a dot icon and the name below. The view is centred where four z14 tiles meet, so the park, the tram, the quay and three points' labels span tile borders, and the kiosk sits exactly on one: every shape must join seamlessly and every label show once.",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 14.5,
+  "size": [384, 384],
+  "icons": {
+    "dot": {
+      "size": [9, 9],
+      "view_box": [0, 0, 9, 9],
+      "paths": [{ "d": "M 1 4.5 A 3.5 3.5 0 1 0 8 4.5 A 3.5 3.5 0 1 0 1 4.5 Z", "fill": "#333333", "stroke": "#ffffff", "stroke_width": 1.5 }]
+    }
+  }
+}

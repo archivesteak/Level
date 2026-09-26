@@ -11,7 +11,7 @@ use std::time::Duration;
 mod support;
 
 use level::{
-    Camera, Engine, FetchCompletion, FetchRequest, Fetcher, GesturePhase, Image, LngLat, Map, MapStyle,
+    Camera, Engine, Event, FetchCompletion, FetchRequest, Fetcher, GeoJson, GesturePhase, Image, LngLat, Map, MapStyle,
     PlatformGesture, Pointer, RequestId, TouchEvent, TouchKind,
 };
 use parking_lot::Mutex;
@@ -580,6 +580,62 @@ fn snapshots_time_out_to_what_has_arrived() {
     let snapshot = map.snapshot(Duration::from_millis(300)).expect("snapshot");
     assert!(!snapshot.complete);
     assert_eq!(count(&snapshot.image, BACKGROUND), (SIZE * SIZE) as usize, "nothing arrived: only the background");
+}
+
+/// A red square 9° wide, west (`side < 0`) or east of the prime meridian.
+fn square(side: f64) -> serde_json::Value {
+    let (a, b) = if side < 0.0 { (-10.0, -1.0) } else { (1.0, 10.0) };
+    serde_json::json!({ "type": "Feature", "properties": {},
+        "geometry": { "type": "Polygon", "coordinates": [[[a, -4.0], [b, -4.0], [b, 4.0], [a, 4.0], [a, -4.0]]] } })
+}
+
+#[test]
+fn geojson_data_is_replaced_at_runtime() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let style = format!(
+        r##"{{
+          "version": 1,
+          "sources": {{ "shapes": {{ "type": "geojson", "data": {} }} }},
+          "layers": [
+            {{ "id": "background", "type": "background", "color": "#ffffff" }},
+            {{ "id": "shapes", "type": "fill", "source": "shapes", "color": "#ff0000" }}
+          ]
+        }}"##,
+        square(-1.0)
+    );
+    let map = engine.create_map(Camera::new(LngLat::new(0.0, 0.0), 3.0));
+    map.resize(SIZE, SIZE, 1.0);
+    map.set_style(MapStyle::from_jsonc(&style).expect("valid style"));
+    let (west, east) = ((SIZE / 4, SIZE / 2), (3 * SIZE / 4, SIZE / 2));
+    let image = snapshot(&map, "geojson-inline");
+    assert_eq!((pixel(&image, west.0, west.1), pixel(&image, east.0, east.1)), (BUILDING, BACKGROUND));
+
+    // New data: the snapshot waits until it's indexed and its tiles are up.
+    map.set_geojson("shapes", serde_json::json!({ "type": "FeatureCollection", "features": [square(1.0)] }));
+    let image = snapshot(&map, "geojson-replaced");
+    assert_eq!((pixel(&image, west.0, west.1), pixel(&image, east.0, east.1)), (BACKGROUND, BUILDING));
+    assert!(engine.poll_events().iter().all(|e| !matches!(e, Event::SourceError { .. })));
+
+    // Bad data is reported, and the last good data keeps showing; so does a source the style doesn't have.
+    map.set_geojson("shapes", GeoJson::Text("{ not json".into()));
+    let started = std::time::Instant::now();
+    let image = snapshot(&map, "geojson-bad");
+    // The map is loaded as soon as the data is found bad, not when the snapshot gives up waiting.
+    assert!(started.elapsed() < TIMEOUT / 4, "the snapshot waited {:?}", started.elapsed());
+    assert_eq!((pixel(&image, west.0, west.1), pixel(&image, east.0, east.1)), (BACKGROUND, BUILDING));
+    map.set_geojson("nowhere", GeoJson::Text("{}".into()));
+    snapshot(&map, "geojson-nowhere");
+    let errors: Vec<(String, String)> = engine
+        .poll_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::SourceError { map: id, source, message } if id == map.id() => Some((source, message)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].0 == "shapes" && errors[0].1.contains("invalid JSON"), "{errors:?}");
+    assert!(errors[1].0 == "nowhere" && errors[1].1.contains("no GeoJSON source"), "{errors:?}");
 }
 
 #[test]

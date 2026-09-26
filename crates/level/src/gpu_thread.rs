@@ -8,6 +8,8 @@
 //! which stand in for missing ones, then draw. Frames happen only while something changes; timers (a pending tap
 //! confirmation, a tile retry) wake the thread without a frame.
 
+pub(crate) mod geojson;
+
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -157,6 +159,19 @@ pub(crate) enum Msg {
         source: usize,
         loaded: Loaded<Resolved>,
     },
+    /// New data for a GeoJSON source (`Map::set_geojson`).
+    SetGeoJson {
+        map: MapId,
+        source: String,
+        data: geojson::GeoJson,
+    },
+    /// A GeoJSON source's data was indexed (see [`geojson`]).
+    GeoJsonIndexed {
+        map: MapId,
+        source: usize,
+        request: u64,
+        loaded: Loaded<Arc<level_core::geojson::GeoJsonIndex>>,
+    },
     Snapshot {
         map: MapId,
         timeout_ns: u64,
@@ -180,6 +195,8 @@ struct SourceState {
     tiles: TileSet,
     /// Every tile the last frame wanted had arrived (ready, empty or bad).
     complete: bool,
+    /// A GeoJSON source's data and index. (Its indexing uses `pending`, `retry_at_ns` and `failures`.)
+    geojson: Option<geojson::GeoJsonState>,
 }
 
 impl Drop for SourceState {
@@ -558,6 +575,16 @@ impl GpuThread {
                     state.dirty = true;
                 }
             }
+            Msg::SetGeoJson { map, source, data } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    geojson::set_data(state, &self.shared, map, &source, data);
+                }
+            }
+            Msg::GeoJsonIndexed { map, source, request, loaded } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    geojson::indexed(state, &self.shared, map, source, request, loaded);
+                }
+            }
             Msg::Snapshot { map, timeout_ns, done } => {
                 let error = match (&self.ctx, self.maps.get_mut(&map)) {
                     (None, _) => Some("the GPU isn't available"),
@@ -801,7 +828,7 @@ fn set_style(state: &mut MapState, style: &MapStyle, resources: &Resources) {
             SourceTiles::Templates(urls) => {
                 Some(Resolved::from_templates(urls.clone(), 0, 14).with_zoom_range(source.min_zoom, source.max_zoom))
             }
-            SourceTiles::TileJson(_) => None,
+            SourceTiles::TileJson(_) | SourceTiles::GeoJson => None,
         };
         let generation = state.next_generation();
         state.sources.push(SourceState {
@@ -812,6 +839,7 @@ fn set_style(state: &mut MapState, style: &MapStyle, resources: &Resources) {
             failures: 0,
             tiles: TileSet::default(),
             complete: false,
+            geojson: geojson::state_for(style, source),
         });
     }
     state.palette = compiled.palette.clone();
@@ -960,7 +988,12 @@ fn prepare(
                 deadline = Some(deadline.map_or(at, |d| d.min(at)));
             }
         }
+        // A GeoJSON source indexes its data (again, when it's new).
+        if let Some(at) = geojson::prepare(source, style, index, id, now_ns, loader, sender) {
+            deadline = Some(deadline.map_or(at, |d| d.min(at)));
+        }
         let Some(resolved) = &source.resolved else { continue };
+        let geojson_index = source.geojson.as_ref().and_then(|g| g.index().cloned());
 
         let options = TileCoverOptions {
             min_zoom: resolved.min_zoom,
@@ -968,16 +1001,20 @@ fn prepare(
             ..TileCoverOptions::default()
         };
         let mut load = |tile: TileId, eval_zoom: u8, priority: i32| {
+            let sender = sender.clone();
+            let done: Done<BuiltTile> = Arc::new(move |loaded| {
+                let _ = sender.send(Msg::TileLoaded { map: id, generation, source: index, tile, loaded });
+            });
+            let build = tile_build(spec.build.clone(), allocator.clone(), tile.z, eval_zoom);
+            if let Some(data) = &geojson_index {
+                return geojson::load_tile(loader, data, tile, priority, build, done);
+            }
             let request = LoadRequest {
                 key: resolved.cache_key(&spec.id, tile.z, tile.x, tile.y),
                 url: resolved.url(tile.z, tile.x, tile.y),
                 priority,
             };
-            let sender = sender.clone();
-            let done: Done<BuiltTile> = Arc::new(move |loaded| {
-                let _ = sender.send(Msg::TileLoaded { map: id, generation, source: index, tile, loaded });
-            });
-            loader.load(request, tile_build(spec.build.clone(), allocator.clone(), tile.z, eval_zoom), done)
+            loader.load(request, build, done)
         };
         let view = View {
             transform: &transform,
@@ -987,7 +1024,7 @@ fn prepare(
             overzoom_eval: (spec.samples_zoom || spec.has_symbols).then_some(data_zoom),
         };
         let update = source.tiles.update(&view, now_ns, &mut load, &mut uploader);
-        source.complete = update.complete;
+        source.complete = update.complete && geojson::settled(source);
         waiting_uploads |= update.waiting_uploads;
         if let Some(at) = update.next_retry_ns {
             deadline = Some(deadline.map_or(at, |d| d.min(at)));
