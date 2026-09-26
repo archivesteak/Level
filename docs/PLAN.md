@@ -527,7 +527,7 @@ StaticMap(style, camera = …, modifier = Modifier.height(220.dp))   // snapshot
   `LocationPuck`. It also has an `@Observable CameraState`, `StaticMap`, and a UIKit `LevelMapView` underneath.
 - **Host view.** A `UIView` with `layerClass = CAMetalLayer`. It sets `contentScaleFactor` from the screen, sends
   size × scale from `layoutSubviews`, and passes the layer to wgpu as `SurfaceTargetUnsafe::CoreAnimationLayer`.
-  `presentsWithTransaction` is on only during rotation.
+  `presentsWithTransaction` is on only for host frames, while view markers are shown (§4.13).
 - **Input.** UIKit recognisers. Coalesced touches are used for velocity; predicted touches are never used.
 - **Fetching.** A URLSession connection pool.
 - **Lifecycle.** The engine pauses on background and trims on memory warnings.
