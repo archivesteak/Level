@@ -12,8 +12,8 @@ pub use context::{
     BackendChoice, COLOR_FORMAT, DEPTH_FORMAT, FirstInstance, GpuCaps, GpuContext, GpuError, GpuOptions, TileIndex,
 };
 pub use map::{
-    Dash, FillPaint, Frame, FrameTile, LayerDraw, LinePaint, MAX_FRAME_TILES, MAX_PALETTE_COLORS, MapRenderer,
-    Pipelines, TILE_EXTENT, TileDraw,
+    CirclePaint, CircleShadow, Dash, FillPaint, Frame, FrameTile, LayerDraw, LinePaint, MAX_FRAME_TILES,
+    MAX_PALETTE_COLORS, MapRenderer, Pipelines, TILE_EXTENT, TileDraw,
 };
 pub use symbols::{
     AtlasPage, BoxInstance, PageWrite, PageWriteError, QuadBatch, QuadInstance, SymbolAtlases, SymbolFrame,

@@ -8,7 +8,8 @@
 //!    bare draw: an index range of one of the tile's meshes in the shared [`GeometryArena`], with the tile's index in
 //!    the frame telling the shader where the tile is. The shader reads the tile's placement and clip depth from the
 //!    frame's tile table and draws with depth test `Equal`, so a tile's geometry (which overhangs its square by the
-//!    MVT buffer) lands only where that tile won the prepass.
+//!    MVT buffer) lands only where that tile won the prepass. A circle layer draws the same way, but unclipped (see
+//!    **Circles** below).
 //! 3. **Symbols** ([`Frame::symbols`]): text background boxes, glyphs and icons, in screen space over everything,
 //!    unclipped (see [`symbols`](crate::symbols)).
 //!
@@ -23,10 +24,20 @@
 //! quarter step above the step value. Whether the GPU rounds or truncates when converting to 16 bits, and whatever
 //! rounding the perspective divide adds when pitched, the stored value is that step exactly, so `Equal` is exact.
 //!
-//! **Paint.** Each layer's paint ([`FillPaint`], [`LinePaint`]) is one uniform block at a dynamic offset. Meshes of the
-//! plain kinds ([`MeshKind::Fill`], [`MeshKind::Line`]) take everything from it; the paint kinds carry per-feature
-//! values at two zoom stops that combine with it as `level_geometry::vertex` describes, blended by the paint's `t`.
-//! Per-feature colours may name palette tokens, whose colours come from the frame's [`Frame::palette`].
+//! **Paint.** Each layer's paint ([`FillPaint`], [`LinePaint`], [`CirclePaint`]) is one uniform block at a dynamic
+//! offset. Meshes of the plain kinds ([`MeshKind::Fill`], [`MeshKind::Line`], [`MeshKind::Circle`]) take everything
+//! from it; the paint kinds carry per-feature values at two zoom stops that combine with it as `level_geometry::vertex`
+//! describes, blended by the paint's `t`. Per-feature colours may name palette tokens, whose colours come from the
+//! frame's [`Frame::palette`].
+//!
+//! **Circles** are quads that the shader turns to face the screen around each circle's centre, sized in dp: they stay
+//! round and the same size on screen at any bearing and pitch. Everything about their look is analytic, in the
+//! fragment shader (`shaders/circles.wgsl`): the antialiased edge, the stroke outside the radius, the blur, and a
+//! Gaussian drop shadow under each circle in the same draw. They aren't clipped to their tile, so a circle near a
+//! tile's edge is whole; to draw each once, tiles hold only the circles centred in their own extent, and where tiles of
+//! a clip group overlap (fallbacks while loading), a circle is dropped in the vertex shader when a tile later in the
+//! group covers its centre: the same tile wins as in the clip prepass. That test loops over the rest of the group per
+//! vertex, which costs the GPU a few operations per tile, and the CPU nothing per circle.
 //!
 //! **Translucent lines.** Line geometry overlaps itself on the inside of turns (see `level_geometry`), and a layer's
 //! lines may cross, so a translucent line drawn in one pass would blend twice there. A translucent line layer blends
@@ -94,12 +105,15 @@ fn clip_depth(id: u32) -> f32 {
     ((CLIP_BASE - id) as f32 + 0.25) / 65535.0
 }
 
+/// The shaders' `Globals` (`shaders/frame.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct Globals {
     world: [[f32; 4]; 4],
     pixel_ratio: f32,
-    _pad: [f32; 3],
+    _pad: f32,
+    /// 2 / the target's size in physical px.
+    px_to_clip: [f32; 2],
 }
 
 /// One layer's paint: the shader's `Paint`.
@@ -144,6 +158,45 @@ impl PaintUniform {
             line: [paint.width, paint.offset, paint.blur, paint.opacity],
             dash,
             dash_info,
+        }
+    }
+}
+
+/// One circle layer's paint: the circle shader's `CirclePaint`. It is written where other layers write their
+/// [`PaintUniform`], so it must fit in one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct CircleUniform {
+    /// Fill colour × opacity, straight alpha.
+    color: [f32; 4],
+    /// Stroke colour × stroke opacity.
+    stroke_color: [f32; 4],
+    /// Shadow colour (transparent without a shadow).
+    shadow_color: [f32; 4],
+    /// Radius and stroke width in dp, blur, shadow blur in dp.
+    size: [f32; 4],
+    /// Shadow offset in dp, then padding.
+    shadow_offset: [f32; 4],
+    /// Blend factors: fill colour, radius, stroke width, blur, stroke colour, shadow colour, shadow blur, shadow offset.
+    t: [f32; 8],
+    /// The end of the layer's clip group in the tile table, then padding.
+    group: [u32; 4],
+}
+
+const _: () = assert!(size_of::<CircleUniform>() <= size_of::<PaintUniform>());
+
+impl CircleUniform {
+    fn new(paint: &CirclePaint, group_end: u32) -> Self {
+        let with = |[r, g, b, a]: [f32; 4], opacity: f32| [r, g, b, a * opacity.clamp(0.0, 1.0)];
+        let shadow = paint.shadow.unwrap_or(CircleShadow { color: [0.0; 4], blur: 0.0, offset: [0.0; 2] });
+        Self {
+            color: with(paint.color, paint.opacity),
+            stroke_color: with(paint.stroke_color, paint.stroke_opacity),
+            shadow_color: shadow.color,
+            size: [paint.radius, paint.stroke_width, paint.blur, shadow.blur],
+            shadow_offset: [shadow.offset[0], shadow.offset[1], 0.0, 0.0],
+            t: paint.t,
+            group: [group_end, 0, 0, 0],
         }
     }
 }
@@ -202,6 +255,14 @@ const LINE_PAINT_ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_arra
     0 => Sint16x2, 1 => Sint8x4, 2 => Float32, 3 => Unorm8x4, 4 => Unorm8x4, 5 => Uint16x2, 6 => Sint16x2,
     7 => Uint16x2, 8 => Uint16x2
 ];
+/// `CircleVertex`: centre, corner + reserved.
+const CIRCLE_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Sint16x2, 1 => Sint8x4];
+/// `CirclePaintVertex`: a `CircleVertex`, fill, stroke and shadow colours at each zoom stop, fill and stroke tokens,
+/// shadow tokens, radius and stroke width, blur and shadow blur, shadow offsets.
+const CIRCLE_PAINT_ATTRIBUTES: [wgpu::VertexAttribute; 13] = wgpu::vertex_attr_array![
+    0 => Sint16x2, 1 => Sint8x4, 2 => Unorm8x4, 3 => Unorm8x4, 4 => Unorm8x4, 5 => Unorm8x4, 6 => Unorm8x4,
+    7 => Unorm8x4, 8 => Uint16x4, 9 => Uint16x2, 10 => Uint16x4, 11 => Uint16x4, 12 => Sint16x4
+];
 
 fn vertex_layout(kind: MeshKind) -> wgpu::VertexBufferLayout<'static> {
     let attributes: &'static [wgpu::VertexAttribute] = match kind {
@@ -209,6 +270,8 @@ fn vertex_layout(kind: MeshKind) -> wgpu::VertexBufferLayout<'static> {
         MeshKind::FillPaint => &FILL_PAINT_ATTRIBUTES,
         MeshKind::Line => &LINE_ATTRIBUTES,
         MeshKind::LinePaint => &LINE_PAINT_ATTRIBUTES,
+        MeshKind::Circle => &CIRCLE_ATTRIBUTES,
+        MeshKind::CirclePaint => &CIRCLE_PAINT_ATTRIBUTES,
     };
     wgpu::VertexBufferLayout {
         array_stride: u64::from(kind.vertex_bytes()),
@@ -231,6 +294,12 @@ fn tile_index_wgsl(tile_index: TileIndex) -> &'static str {
             "fn tile_index(instance: u32) -> u32 { return tile_base.x + instance; }\n",
         ),
     }
+}
+
+/// The WGSL of a layer shader module: `tile_index` for the device, what every layer shader shares
+/// (`shaders/frame.wgsl`), then `layers` (`shaders/tile.wgsl` or `shaders/circles.wgsl`).
+fn shader_source(tile_index: TileIndex, layers: &str) -> String {
+    [tile_index_wgsl(tile_index), include_str!("shaders/frame.wgsl"), layers].concat()
 }
 
 /// A pipeline's colour output: how it blends and which channels it writes.
@@ -273,6 +342,7 @@ impl Output {
 }
 
 /// Builds the pipelines that share one layout and shader module.
+#[derive(Clone, Copy)]
 struct PipelineBuilder<'a> {
     device: &'a wgpu::Device,
     layout: &'a wgpu::PipelineLayout,
@@ -350,6 +420,8 @@ pub struct Pipelines {
     line_mark: [wgpu::RenderPipeline; 2],
     /// Translucent lines, pass 2.
     line_once: [wgpu::RenderPipeline; 2],
+    /// Circles, per circle kind ([`circle_kind`]).
+    circle: [wgpu::RenderPipeline; 2],
     /// Boxes, glyphs and icons.
     symbols: SymbolPipelines,
 }
@@ -357,6 +429,11 @@ pub struct Pipelines {
 /// Index of a line kind in the line pipeline arrays.
 fn line_kind(kind: MeshKind) -> usize {
     usize::from(kind == MeshKind::LinePaint)
+}
+
+/// Index of a circle kind in the circle pipeline array.
+fn circle_kind(kind: MeshKind) -> usize {
+    usize::from(kind == MeshKind::CirclePaint)
 }
 
 pub(crate) fn uniform_entry(binding: u32, size: u64, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
@@ -402,11 +479,14 @@ impl Pipelines {
     pub fn new(ctx: &GpuContext, format: wgpu::TextureFormat) -> Self {
         let device = &ctx.device;
         let tile_index = ctx.caps.tile_index;
-        let source = [tile_index_wgsl(tile_index), include_str!("shaders/tile.wgsl")].concat();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("level tile"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = |label, layers| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(shader_source(tile_index, layers).into()),
+            })
+        };
+        let shader = module("level tile", include_str!("shaders/tile.wgsl"));
+        let circle_shader = module("level circles", include_str!("shaders/circles.wgsl"));
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("level frame"),
             entries: &[
@@ -475,6 +555,11 @@ impl Pipelines {
             builder.build(label, (entry_line(kind), fs), Some(kind), clipped.clone(), output)
         };
         let line_kinds = [MeshKind::Line, MeshKind::LinePaint];
+        // Circles: unclipped (whole even across tile edges), over what's below them in layer order.
+        let circles = PipelineBuilder { shader: &circle_shader, ..builder };
+        let circle = |kind: MeshKind, vs: &str| {
+            circles.build("level circle", (vs, "fs_circle"), Some(kind), depth(false, Always), Output::OVER)
+        };
         Self {
             format,
             tile_index,
@@ -512,6 +597,7 @@ impl Pipelines {
             line: line_kinds.map(|kind| line("level line", kind, "fs_line", Output::OVER)),
             line_mark: line_kinds.map(|kind| line("level line mark", kind, "fs_line_mark", Output::MARK)),
             line_once: line_kinds.map(|kind| line("level line once", kind, "fs_line_color", Output::ONCE)),
+            circle: [circle(MeshKind::Circle, "vs_circle"), circle(MeshKind::CirclePaint, "vs_circle_paint")],
             symbols: SymbolPipelines::new(ctx, format),
             frame_layout,
             paint_layout,
@@ -550,8 +636,8 @@ pub struct TileDraw<'a> {
     /// Index into [`Frame::tiles`].
     pub tile: u32,
     /// The mesh; its [`kind`](TileMesh::kind) picks the pipeline. A fill layer draws [`MeshKind::Fill`] and
-    /// [`MeshKind::FillPaint`] meshes, a line layer [`MeshKind::Line`] and [`MeshKind::LinePaint`] ones; draws of other
-    /// kinds are skipped.
+    /// [`MeshKind::FillPaint`] meshes, a line layer [`MeshKind::Line`] and [`MeshKind::LinePaint`] ones, a circle layer
+    /// [`MeshKind::Circle`] and [`MeshKind::CirclePaint`] ones; draws of other kinds are skipped.
     pub mesh: &'a TileMesh,
     /// The range, relative to the start of the mesh (as the tile build returns it).
     pub indices: Range<u32>,
@@ -661,6 +747,84 @@ impl Default for LinePaint {
     }
 }
 
+/// A circle layer's drop shadow in one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CircleShadow {
+    /// Gamma-space sRGB with straight alpha, 0–1.
+    pub color: [f32; 4],
+    /// Blur in dp: a Gaussian of σ = blur / 2, as CSS box shadows.
+    pub blur: f32,
+    /// Where the shadow is relative to its circle, in dp on screen (y down, not turned with the map).
+    pub offset: [f32; 2],
+}
+
+impl Default for CircleShadow {
+    /// The style's default shadow: 25% black, blurred by 4 dp, 1 dp down.
+    fn default() -> Self {
+        Self { color: [0.0, 0.0, 0.0, 0.25], blur: 4.0, offset: [0.0, 1.0] }
+    }
+}
+
+/// A circle layer's paint in one frame. Per-feature values in [`MeshKind::CirclePaint`] meshes combine with it: colours
+/// and opacities multiply, radius and stroke width multiply, blurs and the shadow offset add.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CirclePaint {
+    /// The radius in dp.
+    pub radius: f32,
+    /// Fill colour: gamma-space sRGB with straight alpha, 0–1.
+    pub color: [f32; 4],
+    /// Fill opacity, 0–1.
+    pub opacity: f32,
+    /// Stroke width in dp, outside the radius.
+    pub stroke_width: f32,
+    /// Stroke colour.
+    pub stroke_color: [f32; 4],
+    /// Stroke opacity, 0–1.
+    pub stroke_opacity: f32,
+    /// How far the edge fades inwards, as a fraction of the outer radius (to the stroke's outer edge), 0–1.
+    pub blur: f32,
+    /// A drop shadow under each circle, if any.
+    pub shadow: Option<CircleShadow>,
+    /// Blend factors between per-feature values' lower (0) and upper (1) zoom stop, per property: fill colour (with
+    /// opacity), radius, stroke width, blur, stroke colour (with stroke opacity), shadow colour, shadow blur, shadow
+    /// offset.
+    pub t: [f32; 8],
+}
+
+impl CirclePaint {
+    /// A circle of `radius` dp filled with `color`, without stroke, blur or shadow.
+    pub const fn solid(color: [f32; 4], radius: f32) -> Self {
+        Self {
+            radius,
+            color,
+            opacity: 1.0,
+            stroke_width: 0.0,
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            stroke_opacity: 1.0,
+            blur: 0.0,
+            shadow: None,
+            t: [0.0; 8],
+        }
+    }
+}
+
+impl CirclePaint {
+    fn is_visible(&self) -> bool {
+        let alpha = |[.., a]: [f32; 4], opacity: f32| a * opacity > 0.0;
+        self.radius + self.stroke_width > 0.0
+            && (alpha(self.color, self.opacity)
+                || (self.stroke_width > 0.0 && alpha(self.stroke_color, self.stroke_opacity))
+                || self.shadow.is_some_and(|shadow| alpha(shadow.color, 1.0)))
+    }
+}
+
+impl Default for CirclePaint {
+    /// A black circle 5 dp in radius, as in the style.
+    fn default() -> Self {
+        Self::solid([0.0, 0.0, 0.0, 1.0], 5.0)
+    }
+}
+
 /// One style layer's draws in a frame.
 #[derive(Clone, Debug)]
 pub enum LayerDraw<'a> {
@@ -685,6 +849,16 @@ pub enum LayerDraw<'a> {
         /// The paint.
         paint: LinePaint,
         /// The parts of tiles to stroke.
+        draws: Vec<TileDraw<'a>>,
+    },
+    /// Circles facing the screen, not clipped per tile. A tile's circle is dropped where a tile later in the clip group
+    /// covers its centre (that tile draws it).
+    Circle {
+        /// The clip group (index into [`Frame::groups`]) its tiles belong to.
+        group: u32,
+        /// The paint.
+        paint: CirclePaint,
+        /// The circles of tiles to draw.
         draws: Vec<TileDraw<'a>>,
     },
 }
@@ -723,13 +897,13 @@ struct DrawItem {
     tile: u32,
 }
 
-/// Collects a layer's valid draws of fill (or line) meshes into `items`, sorted by kind and page so pipelines and
-/// buffers change as rarely as possible.
-fn collect(items: &mut Vec<DrawItem>, tiles: &Range<u32>, draws: &[TileDraw], fill: bool) {
+/// Collects a layer's valid draws of the mesh kinds it draws (`draws_kind`) into `items`, sorted by kind and page so
+/// pipelines and buffers change as rarely as possible.
+fn collect(items: &mut Vec<DrawItem>, tiles: &Range<u32>, draws: &[TileDraw], draws_kind: fn(MeshKind) -> bool) {
     items.clear();
     for draw in draws {
         let mesh = draw.mesh;
-        if mesh.kind().is_fill() != fill || !tiles.contains(&draw.tile) {
+        if !draws_kind(mesh.kind()) || !tiles.contains(&draw.tile) {
             continue;
         }
         let end = draw.indices.end.min(mesh.index_count());
@@ -933,8 +1107,16 @@ impl MapRenderer {
         self.paint = Some((buffer, group));
     }
 
-    /// Writes the frame's uniforms: globals, the tile table, the palette (when it changed) and each layer's paint.
-    fn write_uniforms(&mut self, ctx: &GpuContext, frame: &Frame, groups: &[Range<u32>], tile_count: u32) {
+    /// Writes the frame's uniforms for a target of `size` physical px: globals, the tile table, the palette (when it
+    /// changed) and each layer's paint.
+    fn write_uniforms(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &Frame,
+        groups: &[Range<u32>],
+        tile_count: u32,
+        size: (u32, u32),
+    ) {
         self.table_staging.clear();
         self.table_staging
             .extend(frame.tiles[..tile_count as usize].iter().map(|t| [t.offset[0], t.offset[1], t.px_per_unit, 1.0]));
@@ -943,7 +1125,8 @@ impl MapRenderer {
                 self.table_staging[tile as usize][3] = clip_depth(i as u32 + 1);
             }
         }
-        let globals = Globals { world: frame.world, pixel_ratio: frame.pixel_ratio, _pad: [0.0; 3] };
+        let px_to_clip = [2.0 / size.0.max(1) as f32, 2.0 / size.1.max(1) as f32];
+        let globals = Globals { world: frame.world, pixel_ratio: frame.pixel_ratio, _pad: 0.0, px_to_clip };
         ctx.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         if !self.table_staging.is_empty() {
             ctx.queue.write_buffer(&self.table, 0, bytemuck::cast_slice(&self.table_staging));
@@ -965,6 +1148,15 @@ impl MapRenderer {
                 LayerDraw::Background { color } => PaintUniform::background(*color),
                 LayerDraw::Fill { paint, .. } => PaintUniform::fill(paint),
                 LayerDraw::Line { paint, .. } => PaintUniform::line(paint),
+                LayerDraw::Circle { paint, group, .. } => {
+                    // The binding is a `PaintUniform` long; the rest of it stays zero.
+                    let group_end = groups.get(*group as usize).map_or(0, |g| g.end);
+                    let circle = CircleUniform::new(paint, group_end);
+                    let mut uniform = PaintUniform::default();
+                    bytemuck::bytes_of_mut(&mut uniform)[..size_of::<CircleUniform>()]
+                        .copy_from_slice(bytemuck::bytes_of(&circle));
+                    uniform
+                }
             };
             self.paint_staging.extend_from_slice(bytemuck::bytes_of(&paint));
             self.paint_staging.resize(self.paint_staging.len().next_multiple_of(self.paint_stride as usize), 0);
@@ -995,7 +1187,7 @@ impl MapRenderer {
                 start..g.end.clamp(start, tile_count)
             })
             .collect();
-        self.write_uniforms(ctx, frame, &groups, tile_count);
+        self.write_uniforms(ctx, frame, &groups, tile_count, views.size);
         self.symbols.prepare(ctx, frame.symbols.as_ref(), frame.pixel_ratio);
 
         let Self { pipelines, frame_group, paint, paint_stride, draws: items, symbols, .. } = self;
@@ -1012,7 +1204,7 @@ impl MapRenderer {
 
         for (layer_index, layer) in frame.layers.iter().enumerate() {
             let paint_offset = (layer_index as u64 * *paint_stride) as u32;
-            let (group, draws, fill) = match layer {
+            let (group, draws, kinds): (u32, _, fn(MeshKind) -> bool) = match layer {
                 LayerDraw::Background { color } => {
                     if color[3] > 0.0 {
                         pass.set_pipeline(&pipelines.background);
@@ -1021,16 +1213,27 @@ impl MapRenderer {
                     }
                     continue;
                 }
-                LayerDraw::Fill { group, paint, draws } if paint.is_visible() => (*group, draws, true),
-                LayerDraw::Line { group, paint, draws } if paint.is_visible() => (*group, draws, false),
-                LayerDraw::Fill { .. } | LayerDraw::Line { .. } => continue,
+                LayerDraw::Fill { group, paint, draws } if paint.is_visible() => (*group, draws, MeshKind::is_fill),
+                LayerDraw::Line { group, paint, draws } if paint.is_visible() => (*group, draws, MeshKind::is_line),
+                LayerDraw::Circle { group, paint, draws } if paint.is_visible() => (*group, draws, MeshKind::is_circle),
+                LayerDraw::Fill { .. } | LayerDraw::Line { .. } | LayerDraw::Circle { .. } => continue,
             };
             let Some(tiles) = groups.get(group as usize) else { continue };
-            collect(items, tiles, draws, fill);
+            collect(items, tiles, draws, kinds);
             if items.is_empty() {
                 continue;
             }
 
+            if let LayerDraw::Circle { .. } = layer {
+                // Unclipped: no prepass needed. Circles of neighbouring tiles overlap (and shadow each other), so they
+                // draw in the frame's tile order, not the order tiles happen to sit in the arena's pages (which
+                // depends on when they arrived): the picture is the same however tiles load.
+                items.sort_unstable_by_key(|d| (d.tile, d.kind, d.first));
+                pass.set_bind_group(1, paint_group, &[paint_offset]);
+                let circle = &pipelines.circle;
+                draw_items(&mut pass, arena, &indexing, items, &mut bound_page, |k| &circle[circle_kind(k)]);
+                continue;
+            }
             if clipped_group != Some(group) {
                 if clipped_group.is_some() {
                     pass.set_pipeline(&pipelines.clear_depth);
@@ -1085,14 +1288,19 @@ mod tests {
     #[test]
     fn shader_translates_to_glsl_es_300() {
         // GLES 3.0 devices have no base instance: they pass tiles with immediates (where wgpu offers them, which
-        // enables the capability) or uniform offsets.
+        // enables the capability) or uniform offsets. Tiles: 12 entry points; circles: plain and per-feature vertex
+        // shaders and the fragment shader.
         use naga::valid::Capabilities;
         for (tile_index, capabilities) in
             [(TileIndex::Immediate, Capabilities::IMMEDIATES), (TileIndex::UniformOffset, Capabilities::empty())]
         {
-            let source = [tile_index_wgsl(tile_index), include_str!("shaders/tile.wgsl")].concat();
-            let entry_points = crate::symbols::translate_to_gles(&source, capabilities);
-            assert!(entry_points.as_ref().is_ok_and(|&n| n == 12), "{tile_index:?}: {entry_points:?}");
+            for (layers, expected) in
+                [(include_str!("shaders/tile.wgsl"), 12), (include_str!("shaders/circles.wgsl"), 3)]
+            {
+                let source = shader_source(tile_index, layers);
+                let entry_points = crate::symbols::translate_to_gles(&source, capabilities);
+                assert!(entry_points.as_ref().is_ok_and(|&n| n == expected), "{tile_index:?}: {entry_points:?}");
+            }
         }
     }
 
@@ -1100,6 +1308,51 @@ mod tests {
     fn paint_uniform_matches_the_shader() {
         // premul, color, t, line, dash[4], dash_info: 9 vec4s.
         assert_eq!(size_of::<PaintUniform>(), 9 * 16);
+        // color, stroke_color, shadow_color, size, shadow_offset, t[2], group: 8 vec4s.
+        assert_eq!(size_of::<CircleUniform>(), 8 * 16);
+        // world, then pixel_ratio at 64 and px_to_clip at 72 (a vec2 is 8-byte aligned).
+        assert_eq!(size_of::<Globals>(), 80);
+        assert_eq!(std::mem::offset_of!(Globals, px_to_clip), 72);
+    }
+
+    #[test]
+    fn circle_uniforms_fold_opacity_and_find_the_group() {
+        let paint = CirclePaint {
+            color: [1.0, 0.0, 0.0, 0.5],
+            opacity: 0.5,
+            stroke_width: 2.0,
+            stroke_opacity: 2.0,
+            shadow: Some(CircleShadow::default()),
+            ..CirclePaint::solid([0.0; 4], 6.0)
+        };
+        let uniform = CircleUniform::new(&paint, 7);
+        assert_eq!(uniform.color, [1.0, 0.0, 0.0, 0.25]);
+        assert_eq!(uniform.stroke_color, [0.0, 0.0, 0.0, 1.0], "opacities are clamped to 0–1");
+        assert_eq!(uniform.shadow_color, [0.0, 0.0, 0.0, 0.25]);
+        assert_eq!(uniform.size, [6.0, 2.0, 0.0, 4.0]);
+        assert_eq!(uniform.shadow_offset[..2], [0.0, 1.0]);
+        assert_eq!(uniform.group[0], 7);
+        // Without a shadow, the shader sees a transparent one.
+        let plain = CircleUniform::new(&CirclePaint::default(), 0);
+        assert_eq!((plain.shadow_color[3], plain.size[3]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn circle_visibility() {
+        let circle = CirclePaint::solid([0.0, 0.0, 0.0, 1.0], 4.0);
+        assert!(circle.is_visible());
+        assert!(!CirclePaint { radius: 0.0, ..circle }.is_visible());
+        // A stroke alone shows, around a radius of 0 too.
+        let ring = CirclePaint { opacity: 0.0, stroke_width: 2.0, ..circle };
+        assert!(ring.is_visible() && CirclePaint { radius: 0.0, ..ring }.is_visible());
+        assert!(!CirclePaint { stroke_opacity: 0.0, ..ring }.is_visible());
+        // So does a shadow alone.
+        let shadow = CirclePaint { opacity: 0.0, shadow: Some(CircleShadow::default()), ..circle };
+        assert!(shadow.is_visible());
+        assert!(
+            !CirclePaint { shadow: Some(CircleShadow { color: [0.0; 4], ..CircleShadow::default() }), ..shadow }
+                .is_visible()
+        );
     }
 
     #[test]

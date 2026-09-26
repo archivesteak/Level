@@ -1,14 +1,17 @@
 //! Building buckets from the real OpenMapTiles fixtures (downtown Portland) with Level Style layers: fills, outlines,
-//! lines, filters, and paint computed per feature.
+//! lines, circles, filters, and paint computed per feature. Synthetic tiles pin down where circles are built.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use level_core::bucket::{
-    BuildSpec, Builder, FillFeaturePaint, LayerBuild, LayerBuildKind, LineFeaturePaint, MeshKind, Part, TileBuckets,
+    BuildSpec, Builder, CircleFeaturePaint, EXTENT, FillFeaturePaint, LayerBuild, LayerBuildKind, LineFeaturePaint,
+    MeshKind, Part, TileBuckets,
 };
+use level_geometry::vertex::{CirclePaintVertex, CircleVertex};
 use level_geometry::{LineCap, LineJoin, LineStyle};
 use level_style::{Color, Expression, Palette, Property, PropertyType, Type};
 
@@ -52,6 +55,10 @@ fn line(index: u32, source_layer: &str) -> LayerBuild {
     layer(index, source_layer, LayerBuildKind::Line { style, paint: LineFeaturePaint::default() })
 }
 
+fn circle(index: u32, source_layer: &str) -> LayerBuild {
+    layer(index, source_layer, LayerBuildKind::Circle { paint: CircleFeaturePaint::default(), sort_key: None })
+}
+
 fn spec(layers: Vec<LayerBuild>) -> BuildSpec {
     BuildSpec { layers, palette: Arc::new(Palette::new()), ..BuildSpec::default() }
 }
@@ -62,8 +69,19 @@ fn base_style() -> BuildSpec {
     let mut outlined = fill(2, "park");
     outlined.kind =
         LayerBuildKind::Fill { paint: FillFeaturePaint::default(), outline: Some(LineFeaturePaint::default()) };
-    spec(vec![fill(0, "landcover"), fill(1, "landuse"), outlined, fill(3, "water"), fill(4, "building"), roads])
+    spec(vec![
+        fill(0, "landcover"),
+        fill(1, "landuse"),
+        outlined,
+        fill(3, "water"),
+        fill(4, "building"),
+        roads,
+        circle(6, "poi"),
+    ])
 }
+
+const KINDS: [MeshKind; 6] =
+    [MeshKind::Fill, MeshKind::FillPaint, MeshKind::Line, MeshKind::LinePaint, MeshKind::Circle, MeshKind::CirclePaint];
 
 fn index_count(b: &TileBuckets, kind: MeshKind) -> usize {
     match kind {
@@ -71,6 +89,8 @@ fn index_count(b: &TileBuckets, kind: MeshKind) -> usize {
         MeshKind::FillPaint => b.fill_paint.indices.len(),
         MeshKind::Line => b.line.indices.len(),
         MeshKind::LinePaint => b.line_paint.indices.len(),
+        MeshKind::Circle => b.circle.indices.len(),
+        MeshKind::CirclePaint => b.circle_paint.indices.len(),
     }
 }
 
@@ -85,8 +105,21 @@ fn assert_valid(b: &TileBuckets, what: &str) {
     check(&b.fill_paint.indices, b.fill_paint.vertices.len(), "fill_paint");
     check(&b.line.indices, b.line.vertices.len(), "line");
     check(&b.line_paint.indices, b.line_paint.vertices.len(), "line_paint");
+    check(&b.circle.indices, b.circle.vertices.len(), "circle");
+    check(&b.circle_paint.indices, b.circle_paint.vertices.len(), "circle_paint");
+    // Circles are whole quads: four corners around one centre, in quad order, two triangles each.
+    let quads = |corners: Vec<CircleVertex>, indices: &[u32], name: &str| {
+        assert!(corners.len().is_multiple_of(4) && indices.len() == corners.len() / 4 * 6, "{what}: {name} quads");
+        for (q, quad) in corners.chunks_exact(4).enumerate() {
+            assert_eq!(quad, CircleVertex::quad(quad[0].pos), "{what}: {name} quad {q}");
+            let base = 4 * q as u32;
+            assert_eq!(indices[6 * q..6 * q + 6], CircleVertex::QUAD_INDICES.map(|i| base + i), "{what}: {name}");
+        }
+    };
+    quads(b.circle.vertices.clone(), &b.circle.indices, "circle");
+    quads(b.circle_paint.vertices.iter().map(|v| v.circle).collect(), &b.circle_paint.indices, "circle_paint");
     assert!(b.layers.windows(2).all(|w| (w[0].layer, w[0].part) < (w[1].layer, w[1].part)), "{what}: unsorted");
-    for kind in [MeshKind::Fill, MeshKind::FillPaint, MeshKind::Line, MeshKind::LinePaint] {
+    for kind in KINDS {
         let mut ranges: Vec<Range<u32>> =
             b.layers.iter().filter(|r| r.kind == kind).map(|r| r.indices.clone()).collect();
         ranges.sort_by_key(|r| (r.start, r.end));
@@ -106,12 +139,15 @@ fn builds_every_fixture_with_valid_buffers() {
     let mut builder = Builder::new();
     let spec = base_style();
     let (mut water_tiles, mut building_triangles, mut road_triangles, mut outline_tiles) = (0, 0, 0, 0);
+    let mut circles = 0;
     for ((x, y), bytes) in z14_fixtures() {
         let b = builder.build(&spec, &bytes, 14.0).unwrap_or_else(|e| panic!("14/{x}/{y}: {e}"));
         assert_valid(&b, &format!("14/{x}/{y}"));
-        // Everything is in (or just around) the tile, within the MVT buffer.
+        // Everything is in (or just around) the tile, within the MVT buffer; circles strictly inside.
         assert!(b.fill.vertices.iter().all(|&[x, y]| (-4096..8192).contains(&x) && (-4096..8192).contains(&y)));
         assert!(b.line.vertices.iter().all(|v| (-4096..8192).contains(&v.pos[0]) && (-4096..8192).contains(&v.pos[1])));
+        assert!(b.circle.vertices.iter().all(|v| v.pos.iter().all(|c| (0..EXTENT as i16).contains(c))));
+        circles += b.circle.vertices.len() / 4;
         let triangles = |layer, part| {
             b.layers.iter().filter(|r| r.layer == layer && r.part == part).map(|r| r.indices.len() / 3).sum::<usize>()
         };
@@ -119,13 +155,17 @@ fn builds_every_fixture_with_valid_buffers() {
         building_triangles += triangles(4, Part::Fill);
         road_triangles += triangles(5, Part::Line);
         outline_tiles += usize::from(triangles(2, Part::Outline) > 0);
-        assert!(b.fill_paint.vertices.is_empty() && b.line_paint.vertices.is_empty(), "no per-feature paint asked");
+        assert!(
+            b.fill_paint.vertices.is_empty() && b.line_paint.vertices.is_empty() && b.circle_paint.vertices.is_empty(),
+            "no per-feature paint asked"
+        );
         assert_eq!(b.skipped_features, 0, "14/{x}/{y}: real tiles decode cleanly");
     }
     assert!(water_tiles >= 4, "the Willamette crosses these tiles (found water in {water_tiles})");
     assert!(building_triangles > 10_000, "downtown has lots of buildings ({building_triangles} triangles)");
     assert!(road_triangles > 10_000, "and streets ({road_triangles} triangles)");
     assert!(outline_tiles >= 4, "parks get outlines ({outline_tiles} tiles)");
+    assert!(circles > 500, "and points of interest ({circles} circles)");
 }
 
 #[test]
@@ -410,6 +450,321 @@ fn missing_layers_and_empty_specs_build_nothing() {
     let mut builder = Builder::new();
     assert!(builder.build(&spec(vec![fill(0, "no-such-layer")]), &bytes, 14.0).unwrap().is_empty());
     assert!(builder.build(&BuildSpec::default(), &bytes, 14.0).unwrap().is_empty());
+}
+
+/// A point feature of a synthetic tile: its points, and its `rank` (a whole number) and `kind` (a string).
+struct Point<'a> {
+    points: &'a [[i32; 2]],
+    rank: u32,
+    kind: &'a str,
+}
+
+/// An MVT tile with one layer, `name`, of point features (and one line string, which circle layers skip).
+fn synthetic_tile(name: &str, extent: u32, features: &[Point<'_>]) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+        varint(out, (field << 3) | 2);
+        varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+    fn number(out: &mut Vec<u8>, field: u64, v: u64) {
+        varint(out, field << 3);
+        varint(out, v);
+    }
+    fn packed(values: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        values.iter().for_each(|&v| varint(&mut out, u64::from(v)));
+        out
+    }
+    // A MoveTo per point from the cursor (zigzag deltas); a line string adds a LineTo.
+    let zigzag = |v: i32| ((v << 1) ^ (v >> 31)) as u32;
+    let geometry = |points: &[[i32; 2]], line: bool| {
+        let mut out = vec![if line { 1 | (1 << 3) } else { 1 | ((points.len() as u32) << 3) }];
+        let mut cursor = [0, 0];
+        for (i, p) in points.iter().enumerate() {
+            if line && i == 1 {
+                out.push(2 | (((points.len() - 1) as u32) << 3));
+            }
+            out.extend([zigzag(p[0] - cursor[0]), zigzag(p[1] - cursor[1])]);
+            cursor = *p;
+        }
+        out
+    };
+    let mut layer = Vec::new();
+    bytes(&mut layer, 1, name.as_bytes());
+    let mut values = Vec::new();
+    for (i, feature) in features.iter().enumerate() {
+        let mut message = Vec::new();
+        number(&mut message, 1, i as u64 + 1);
+        let (rank, kind) = (2 * i as u32, 2 * i as u32 + 1);
+        bytes(&mut message, 2, &packed(&[0, rank, 1, kind]));
+        number(&mut message, 3, 1);
+        bytes(&mut message, 4, &packed(&geometry(feature.points, false)));
+        bytes(&mut layer, 2, &message);
+        let mut value = Vec::new();
+        number(&mut value, 5, u64::from(feature.rank));
+        values.push(value);
+        let mut value = Vec::new();
+        bytes(&mut value, 1, feature.kind.as_bytes());
+        values.push(value);
+    }
+    let mut line = Vec::new();
+    number(&mut line, 3, 2);
+    bytes(&mut line, 4, &packed(&geometry(&[[100, 100], [200, 200]], true)));
+    bytes(&mut layer, 2, &line);
+    bytes(&mut layer, 3, b"rank");
+    bytes(&mut layer, 3, b"kind");
+    values.iter().for_each(|value| bytes(&mut layer, 4, value));
+    number(&mut layer, 5, u64::from(extent));
+    number(&mut layer, 15, 2);
+    let mut tile = Vec::new();
+    bytes(&mut tile, 3, &layer);
+    tile
+}
+
+/// The centres of the circles built, in draw order.
+fn centres(b: &TileBuckets) -> Vec<[i16; 2]> {
+    let plain = b.circle.vertices.chunks_exact(4).map(|quad| quad[0].pos);
+    plain.chain(b.circle_paint.vertices.chunks_exact(4).map(|quad| quad[0].circle.pos)).collect()
+}
+
+fn circle_with(index: u32, paint: CircleFeaturePaint, sort_key: Option<&str>) -> LayerBuild {
+    let sort_key = sort_key.map(|key| property(key, Type::Number, 0.0));
+    layer(index, "points", LayerBuildKind::Circle { paint, sort_key })
+}
+
+#[test]
+fn circles_are_built_at_points_inside_the_tile_only() {
+    let mut builder = Builder::new();
+    let points = |points: &'static [[i32; 2]], kind: &'static str| Point { points, rank: 0, kind };
+    let tile = synthetic_tile(
+        "points",
+        4096,
+        &[
+            // Both corners of the extent are the tile's own.
+            points(&[[0, 0]], "a"),
+            points(&[[4095, 4095]], "b"),
+            // In the buffer, on every side: the neighbouring tiles build these.
+            points(&[[-1, 100]], "c"),
+            points(&[[4096, 100]], "d"),
+            points(&[[100, -64]], "e"),
+            points(&[[2000, 4096]], "f"),
+            // A multipoint feature straddling the edge builds only its points inside.
+            points(&[[10, 10], [5000, 10], [20, 30]], "g"),
+        ],
+    );
+    let b = builder.build(&spec(vec![circle(3, "points")]), &tile, 14.0).unwrap();
+    assert_valid(&b, "synthetic");
+    assert_eq!(centres(&b), [[0, 0], [4095, 4095], [10, 10], [20, 30]], "the line string builds nothing");
+    assert!(b.circle_paint.vertices.is_empty());
+    assert_eq!(b.layers.len(), 1);
+    let range = &b.layers[0];
+    assert_eq!(
+        (range.layer, range.part, range.kind, range.indices.clone()),
+        (3, Part::Circle, MeshKind::Circle, 0..24)
+    );
+    assert_eq!(b.skipped_features, 0);
+
+    // A layer of another extent: tested in its own units, positions scaled to the tile extent.
+    let tile = synthetic_tile("points", 512, &[points(&[[511, 0], [512, 0], [0, 511], [-1, 7]], "a")]);
+    let b = builder.build(&spec(vec![circle(0, "points")]), &tile, 14.0).unwrap();
+    assert_eq!(centres(&b), [[4088, 0], [0, 4088]]);
+    // Filters apply per feature.
+    let mut filtered = circle(0, "points");
+    filtered.filter = Some(expr("kind == 'b'", Type::Bool));
+    let tile = synthetic_tile("points", 4096, &[points(&[[1, 2]], "a"), points(&[[3, 4]], "b")]);
+    assert_eq!(centres(&builder.build(&spec(vec![filtered]), &tile, 14.0).unwrap()), [[3, 4]]);
+}
+
+#[test]
+fn circles_are_ordered_by_sort_key_then_feature_order() {
+    let mut builder = Builder::new();
+    // Five features left to right, 100 units apart.
+    let ranks = [3, 1, 2, 1, 0];
+    let spots: Vec<[i32; 2]> = (0..ranks.len() as i32).map(|x| [100 * (x + 1), 50]).collect();
+    let features: Vec<Point> = spots
+        .iter()
+        .zip(ranks)
+        .map(|(spot, rank)| Point { points: std::slice::from_ref(spot), rank, kind: "a" })
+        .collect();
+    let tile = synthetic_tile("points", 4096, &features);
+    let at = |x: i16| [x, 50];
+
+    // Lower keys first (below); equal keys keep feature order (features 1 and 3).
+    let b = builder.build(&spec(vec![circle_with(0, CircleFeaturePaint::default(), Some("rank"))]), &tile, 14.0);
+    assert_eq!(centres(&b.unwrap()), [at(500), at(200), at(400), at(300), at(100)]);
+    // With per-feature paint too, whose vertices follow their circles.
+    let paint =
+        CircleFeaturePaint { radius: Some(property("rank + 1", Type::Number, 5.0)), ..CircleFeaturePaint::default() };
+    let b = builder.build(&spec(vec![circle_with(0, paint, Some("-rank"))]), &tile, 14.0).unwrap();
+    assert_valid(&b, "sorted paint");
+    assert_eq!(centres(&b), [at(100), at(300), at(200), at(400), at(500)]);
+    let radii: Vec<u16> = b.circle_paint.vertices.chunks_exact(4).map(|quad| quad[0].radius[0]).collect();
+    assert_eq!(radii, [64, 48, 32, 32, 16], "rank + 1 dp, in 1/16 dp");
+    // Without a key, feature order.
+    let b = builder.build(&spec(vec![circle(0, "points")]), &tile, 14.0).unwrap();
+    assert_eq!(centres(&b), [at(100), at(200), at(300), at(400), at(500)]);
+}
+
+#[test]
+fn per_feature_circle_paint_goes_into_the_vertices() {
+    let mut builder = Builder::new();
+    let tile = synthetic_tile(
+        "points",
+        4096,
+        &[Point { points: &[[10, 20]], rank: 2, kind: "big" }, Point { points: &[[30, 40]], rank: 1, kind: "small" }],
+    );
+    let palette: Palette = [("accent", Color::from_rgba8(0, 0, 200, 255))].into_iter().collect();
+    let paint = CircleFeaturePaint {
+        radius: Some(property("kind == 'big' ? 10 : 4", Type::Number, 5.0)),
+        color: Some(property("kind == 'big' ? @accent : #ff0000", Type::Color, Color::BLACK)),
+        opacity: Some(property("kind == 'big' ? 0.5 : 1", Type::Number, 1.0)),
+        // Zoom and feature: sampled at the stops of [14, 15].
+        stroke_width: Some(property("interpolate(linear, zoom, 14 => rank, 15 => rank * 2)", Type::Number, 0.0)),
+        stroke_color: Some(property("kind == 'big' ? #00ff00 : #0000ff", Type::Color, Color::BLACK)),
+        stroke_opacity: None,
+        blur: Some(property("rank / 4", Type::Number, 0.0)),
+        shadow_color: Some(property("kind == 'big' ? #00000080 : #00000040", Type::Color, Color::BLACK)),
+        shadow_blur: Some(property("rank * 3", Type::Number, 4.0)),
+        shadow_offset: Some(property("[rank, -rank * 1.5]", Type::number_array(Some(2)), [0.0, 1.0])),
+    };
+    let layer = circle_with(0, paint, None);
+    let tokens = BuildSpec { layers: vec![layer], palette: Arc::new(palette), ..BuildSpec::default() };
+    assert!(tokens.samples_zoom(), "the stroke width depends on zoom and data");
+    assert!(!tokens.bakes_palette(), "a token chosen per feature stays a token");
+    let b = builder.build(&tokens, &tile, 14.0).unwrap();
+    assert_valid(&b, "circle paint");
+    assert!(b.circle.vertices.is_empty());
+    assert_eq!(b.layers[0].kind, MeshKind::CirclePaint);
+    let [big, small] =
+        [0, 4].map(|i| CirclePaintVertex { circle: CircleVertex::default(), ..b.circle_paint.vertices[i] });
+    let expected_big = CirclePaintVertex {
+        circle: CircleVertex::default(),
+        // The accent token (slot 1) with the opacity in a white colour.
+        color: [[255, 255, 255, 128]; 2],
+        token: [1, 1],
+        stroke_color: [[0, 255, 0, 255]; 2],
+        stroke_token: [0, 0],
+        shadow_color: [[0, 0, 0, 128]; 2],
+        shadow_token: [0, 0],
+        radius: [160, 160],
+        stroke_width: [32, 64],
+        blur: [32768, 32768],
+        shadow_blur: [96, 96],
+        shadow_offset: [[32, -48]; 2],
+    };
+    assert_eq!(big, expected_big);
+    let expected_small = CirclePaintVertex {
+        color: [[255, 0, 0, 255]; 2],
+        token: [0, 0],
+        stroke_color: [[0, 0, 255, 255]; 2],
+        shadow_color: [[0, 0, 0, 64]; 2],
+        radius: [64, 64],
+        stroke_width: [16, 32],
+        blur: [16384, 16384],
+        shadow_blur: [48, 48],
+        shadow_offset: [[16, -24]; 2],
+        ..expected_big
+    };
+    assert_eq!(small, expected_small);
+    // Every corner of a circle carries its feature's paint.
+    assert!(
+        b.circle_paint.vertices[..4].iter().all(|v| CirclePaintVertex { circle: CircleVertex::default(), ..*v } == big)
+    );
+
+    // Properties that aren't per feature are neutral in the vertices: white, 1 dp multipliers, nothing added.
+    let only_radius =
+        CircleFeaturePaint { radius: Some(property("rank", Type::Number, 5.0)), ..CircleFeaturePaint::default() };
+    let b = builder.build(&spec(vec![circle_with(0, only_radius, None)]), &tile, 14.0).unwrap();
+    let v = b.circle_paint.vertices[0];
+    assert_eq!((v.color, v.stroke_color, v.shadow_color), ([[255; 4]; 2], [[255; 4]; 2], [[255; 4]; 2]));
+    assert_eq!(
+        (v.radius, v.stroke_width, v.blur, v.shadow_blur, v.shadow_offset),
+        ([32, 32], [16, 16], [0, 0], [0, 0], [[0; 2]; 2])
+    );
+}
+
+#[test]
+fn circle_layers_come_from_the_style() {
+    let style = level_style::Style::from_jsonc(
+        r##"{
+          "version": 1,
+          "sources": { "base": { "type": "vector", "tiles": ["https://t/{z}/{x}/{y}.pbf"] } },
+          "colors": { "pin": "#d6336c" },
+          "layers": [
+            { "id": "plain", "type": "circle", "source": "base", "source_layer": "poi", "radius": 6,
+              "color": "@pin", "shadow": { "blur": 3 }, "sort_key": 2 },
+            { "id": "data", "type": "circle", "source": "base", "source_layer": "poi",
+              "radius": "interpolate(linear, zoom, 10 => rank, 16 => rank * 2)", "shadow": { "offset": "[0, rank]" },
+              "sort_key": "rank" }
+          ]
+        }"##,
+    )
+    .unwrap();
+    let spec = BuildSpec::for_source(&style, "base", Arc::new(style.palette(None)));
+    let [plain, data] = &spec.layers[..] else { panic!("two circle layers: {:?}", spec.layers) };
+    let LayerBuildKind::Circle { paint, sort_key } = &plain.kind else { panic!("{plain:?}") };
+    assert!(paint.is_empty(), "nothing per feature: the plain format");
+    assert!(sort_key.is_none(), "a constant key keeps feature order");
+    let LayerBuildKind::Circle { paint, sort_key } = &data.kind else { panic!("{data:?}") };
+    assert!(paint.radius.is_some() && paint.shadow_offset.is_some() && paint.shadow_color.is_none());
+    assert!(sort_key.is_some());
+    assert!(data.samples_zoom() && !plain.samples_zoom());
+    assert!(!spec.bakes_palette());
+}
+
+#[test]
+fn circles_of_neighbouring_tiles_are_built_once() {
+    // Every point of interest in the 4 × 4 block of fixtures, by id and position in z14 units across the block. Each
+    // tile has those in its buffer too, which its neighbours build.
+    let origin = [2607 * EXTENT as i64, 5858 * EXTENT as i64];
+    let block = 0..4 * EXTENT as i64;
+    let mut wanted: HashSet<(u64, [i64; 2])> = HashSet::new();
+    let mut geometry = level_mvt::Geometry::new();
+    let fixtures = z14_fixtures();
+    for ((x, y), bytes) in &fixtures {
+        let tile = level_mvt::Tile::parse(bytes).unwrap();
+        let layer = tile.layer("poi").unwrap().expect("POIs");
+        assert_eq!(layer.extent(), EXTENT);
+        for feature in layer.features() {
+            let feature = feature.unwrap();
+            if feature.geom_type() != level_mvt::GeomType::Point {
+                continue;
+            }
+            feature.geometry(&mut geometry).unwrap();
+            for &[px, py] in geometry.points() {
+                let world = [
+                    i64::from(*x) * EXTENT as i64 + i64::from(px) - origin[0],
+                    i64::from(*y) * EXTENT as i64 + i64::from(py) - origin[1],
+                ];
+                if block.contains(&world[0]) && block.contains(&world[1]) {
+                    wanted.insert((feature.id().expect("an id"), world));
+                }
+            }
+        }
+    }
+    let mut builder = Builder::new();
+    let mut built: Vec<[i64; 2]> = Vec::new();
+    for ((x, y), bytes) in &fixtures {
+        let b = builder.build(&spec(vec![circle(0, "poi")]), bytes, 14.0).unwrap();
+        built.extend(centres(&b).iter().map(|&[px, py]| {
+            [
+                i64::from(*x) * EXTENT as i64 + i64::from(px) - origin[0],
+                i64::from(*y) * EXTENT as i64 + i64::from(py) - origin[1],
+            ]
+        }));
+    }
+    let mut wanted: Vec<[i64; 2]> = wanted.into_iter().map(|(_, world)| world).collect();
+    wanted.sort_unstable();
+    built.sort_unstable();
+    assert!(wanted.len() > 500, "{} points of interest", wanted.len());
+    assert_eq!(built, wanted, "each point once: none lost, none doubled");
 }
 
 #[test]

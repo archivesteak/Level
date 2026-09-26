@@ -39,7 +39,7 @@ const RETRY_MAX_NS: u64 = 60_000_000_000;
 const MAX_NEGATIVE_ENTRIES: usize = 2048;
 
 /// A tile's meshes, one per vertex format, indexed by [`mesh_index`].
-pub(crate) type Meshes<T> = [Option<T>; 4];
+pub(crate) type Meshes<T> = [Option<T>; 6];
 
 /// Where a tile keeps its mesh of vertex format `kind` in [`Meshes`].
 pub(crate) fn mesh_index(kind: MeshKind) -> usize {
@@ -48,6 +48,8 @@ pub(crate) fn mesh_index(kind: MeshKind) -> usize {
         MeshKind::FillPaint => 1,
         MeshKind::Line => 2,
         MeshKind::LinePaint => 3,
+        MeshKind::Circle => 4,
+        MeshKind::CirclePaint => 5,
     }
 }
 
@@ -666,7 +668,7 @@ mod tests {
         fn upload(&mut self, meshes: Meshes<PreparedMesh>) -> Meshes<TileMesh> {
             assert!(meshes.iter().all(Option::is_none));
             self.0 -= 1;
-            [None, None, None, None]
+            Default::default()
         }
     }
 
@@ -690,13 +692,8 @@ mod tests {
 
     /// A tile's build, with nothing to draw.
     fn built(eval_zoom: u8) -> Loaded<BuiltTile> {
-        let value = BuiltTile {
-            meshes: Box::new([None, None, None, None]),
-            layers: Vec::new(),
-            symbols: None,
-            eval_zoom,
-            build: next_build(),
-        };
+        let value =
+            BuiltTile { meshes: Box::default(), layers: Vec::new(), symbols: None, eval_zoom, build: next_build() };
         Loaded::Data { value, stale: false }
     }
 

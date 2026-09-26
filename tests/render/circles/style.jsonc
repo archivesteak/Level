@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#f2f2f2" },
+    { "id": "roads", "type": "line", "source": "fixtures", "source_layer": "transportation", "color": "#ffffff",
+      "width": 10, "join": "round", "cap": "round" },
+    // Soft glows: blurred all the way from the centre.
+    { "id": "parking", "type": "circle", "source": "fixtures", "source_layer": "poi", "filter": "class == 'parking'",
+      "radius": 16, "color": "#f08c00", "opacity": 0.6, "blur": 1 },
+    { "id": "food", "type": "circle", "source": "fixtures", "source_layer": "poi",
+      "filter": "class in ['cafe', 'restaurant', 'fast_food', 'bar', 'beer']",
+      "radius": 6, "color": "#c92a2a", "opacity": 0.85, "stroke_width": 2, "stroke_color": "#ffffff",
+      "shadow": { "color": "#00000066", "blur": 4, "offset": [0, 2] } }
+  ]
+}

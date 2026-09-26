@@ -11,13 +11,22 @@
 //! uses ([`LayerRange`]). Layers of a source layer whose parts with per-frame paint would come out the same (same
 //! filter, same geometry, same joins and caps; road casings and fills, typically) share one range. Symbol layers
 //! build labels instead ([`symbol`](crate::symbol)), from the same decoded features.
+//!
+//! **Circles** are one quad per point of a point feature: four [`CircleVertex`] corners around the point, which the
+//! shader moves out on screen. Only points inside the tile's own extent are built: a point in the tile's buffer is also
+//! in the neighbouring tile, which builds it, and circles aren't clipped to their tile (a circle near the edge reaches
+//! into the next tile), so building it twice would draw it twice. Within a layer, circles are ordered by their
+//! `sort_key` (lower first, so below), then by feature order.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use level_geometry::vertex::{FillPaintVertex, LinePaintVertex, MAX_PALETTE_TOKENS, dp_i16, dp_u16, palette_slot};
+use level_geometry::vertex::{
+    CirclePaintVertex, CircleVertex, FillPaintVertex, LinePaintVertex, MAX_PALETTE_TOKENS, dp_i16, dp_u16,
+    fraction_u16, palette_slot,
+};
 use level_geometry::{
     FillBuffers, FillTessellator, LineBuffers, LineCap as GeoCap, LineJoin as GeoJoin, LineStyle, LineTessellator,
     LineVertex,
@@ -76,6 +85,65 @@ impl LineFeaturePaint {
     }
 }
 
+/// Circle paint computed per feature. Each property is `Some` only when it depends on feature data; the shadow's only
+/// when the layer has a shadow.
+#[derive(Clone, Debug, Default)]
+pub struct CircleFeaturePaint {
+    /// The radius in dp.
+    pub radius: Option<Property<f64>>,
+    /// The fill colour.
+    pub color: Option<Property<Color>>,
+    /// The fill opacity (folded into the fill colour's alpha).
+    pub opacity: Option<Property<f64>>,
+    /// The stroke width in dp.
+    pub stroke_width: Option<Property<f64>>,
+    /// The stroke colour.
+    pub stroke_color: Option<Property<Color>>,
+    /// The stroke opacity (folded into the stroke colour's alpha).
+    pub stroke_opacity: Option<Property<f64>>,
+    /// The blur, as a fraction of the radius.
+    pub blur: Option<Property<f64>>,
+    /// The shadow's colour.
+    pub shadow_color: Option<Property<Color>>,
+    /// The shadow's blur in dp.
+    pub shadow_blur: Option<Property<f64>>,
+    /// The shadow's offset `[x, y]` in dp.
+    pub shadow_offset: Option<Property<[f64; 2]>>,
+}
+
+impl CircleFeaturePaint {
+    /// Whether nothing is computed per feature (the layer uses the plain circle format).
+    pub fn is_empty(&self) -> bool {
+        self.colors().iter().all(|p| p.is_none())
+            && self.numbers().iter().all(|p| p.is_none())
+            && self.shadow_offset.is_none()
+    }
+
+    /// The colours: fill, stroke and shadow.
+    fn colors(&self) -> [&Option<Property<Color>>; 3] {
+        [&self.color, &self.stroke_color, &self.shadow_color]
+    }
+
+    /// The numbers: radius, opacity, stroke width, stroke opacity, blur and shadow blur.
+    fn numbers(&self) -> [&Option<Property<f64>>; 6] {
+        [&self.radius, &self.opacity, &self.stroke_width, &self.stroke_opacity, &self.blur, &self.shadow_blur]
+    }
+
+    /// Calls `f` with the class of every property computed per feature.
+    fn classes(&self, mut f: impl FnMut(level_style::EvalClass)) {
+        self.colors().into_iter().flatten().for_each(|p| f(p.class()));
+        self.numbers().into_iter().flatten().for_each(|p| f(p.class()));
+        self.shadow_offset.iter().for_each(|p| f(p.class()));
+    }
+
+    /// Calls `f` with the expression of every property computed per feature.
+    fn expressions(&self, mut f: impl FnMut(Option<&Expression>)) {
+        self.colors().into_iter().flatten().for_each(|p| f(p.expression()));
+        self.numbers().into_iter().flatten().for_each(|p| f(p.expression()));
+        self.shadow_offset.iter().for_each(|p| f(p.expression()));
+    }
+}
+
 /// What a style layer builds.
 #[derive(Clone, Debug)]
 pub enum LayerBuildKind {
@@ -95,6 +163,14 @@ pub enum LayerBuildKind {
     },
     /// Labels.
     Symbol(Box<SymbolBuild>),
+    /// Circles at points.
+    Circle {
+        /// Per-feature circle paint.
+        paint: CircleFeaturePaint,
+        /// The order circles are drawn in within the tile (lower first, so below), when it depends on feature data;
+        /// otherwise they keep feature order.
+        sort_key: Option<Property<f64>>,
+    },
 }
 
 /// One style layer to build.
@@ -121,8 +197,7 @@ fn feature_part<T: PropertyType>(property: &Property<T>) -> Option<Property<T>> 
 
 impl LayerBuild {
     /// What style layer `layer`, at `index` in its style, builds into its source's tiles, with the style's font stacks
-    /// `fonts` (see [`Style::fonts`]). `None` for layers that build nothing from tiles: backgrounds, and circle layers
-    /// (not drawn yet).
+    /// `fonts` (see [`Style::fonts`]). `None` for layers that build nothing from tiles: backgrounds.
     pub fn from_style_layer(index: u32, layer: &Layer, fonts: &BTreeMap<String, Vec<String>>) -> Option<LayerBuild> {
         let kind = match &layer.kind {
             LayerKind::Symbol(symbol) => {
@@ -170,7 +245,26 @@ impl LayerBuild {
                     },
                 }
             }
-            LayerKind::Background(_) | LayerKind::Circle(_) => return None,
+            LayerKind::Circle(circle) => {
+                let (paint, shadow) = (&circle.paint, circle.paint.shadow.as_ref());
+                LayerBuildKind::Circle {
+                    paint: CircleFeaturePaint {
+                        radius: feature_part(&paint.radius),
+                        color: feature_part(&paint.color),
+                        opacity: feature_part(&paint.opacity),
+                        stroke_width: feature_part(&paint.stroke_width),
+                        stroke_color: feature_part(&paint.stroke_color),
+                        stroke_opacity: feature_part(&paint.stroke_opacity),
+                        blur: feature_part(&paint.blur),
+                        shadow_color: shadow.and_then(|s| feature_part(&s.color)),
+                        shadow_blur: shadow.and_then(|s| feature_part(&s.blur)),
+                        shadow_offset: shadow.and_then(|s| feature_part(&s.offset)),
+                    },
+                    // A key that is the same for every feature leaves them in feature order.
+                    sort_key: circle.layout.sort_key.as_ref().and_then(feature_part),
+                }
+            }
+            LayerKind::Background(_) => return None,
         };
         Some(LayerBuild {
             layer: index,
@@ -191,7 +285,7 @@ impl LayerBuild {
                 outline.as_ref().filter(|o| o.is_empty()).map(|_| key(Part::Outline, Some(LineStyle::default()))),
             ],
             LayerBuildKind::Line { style, paint } => [None, paint.is_empty().then(|| key(Part::Line, Some(*style)))],
-            LayerBuildKind::Symbol(_) => [None, None],
+            LayerBuildKind::Symbol(_) | LayerBuildKind::Circle { .. } => [None, None],
         }
     }
 
@@ -219,6 +313,10 @@ impl LayerBuild {
             }
             LayerBuildKind::Line { paint, .. } => line(paint),
             LayerBuildKind::Symbol(symbol) => symbol.expressions(&mut f),
+            LayerBuildKind::Circle { paint, sort_key } => {
+                paint.expressions(&mut f);
+                f(sort_key.as_ref().and_then(Property::expression));
+            }
         }
     }
 
@@ -238,6 +336,7 @@ impl LayerBuild {
             }
             LayerBuildKind::Line { paint, .. } => line(paint),
             LayerBuildKind::Symbol(symbol) => return symbol.samples_zoom(),
+            LayerBuildKind::Circle { paint, .. } => paint.classes(&mut check),
         }
         zoom
     }
@@ -263,6 +362,12 @@ impl LayerBuild {
                 }
                 LayerBuildKind::Line { paint, .. } => line(paint),
                 LayerBuildKind::Symbol(symbol) => symbol.bakes_palette(),
+                LayerBuildKind::Circle { paint, sort_key } => {
+                    paint.colors().into_iter().any(color)
+                        || paint.numbers().into_iter().any(number)
+                        || paint.shadow_offset.as_ref().is_some_and(Property::uses_palette)
+                        || sort_key.as_ref().is_some_and(Property::uses_palette)
+                }
             }
     }
 }
@@ -345,6 +450,10 @@ pub enum MeshKind {
     Line,
     /// [`LinePaintVertex`].
     LinePaint,
+    /// [`CircleVertex`].
+    Circle,
+    /// [`CirclePaintVertex`].
+    CirclePaint,
 }
 
 /// Which part of a style layer a range draws.
@@ -356,6 +465,8 @@ pub enum Part {
     Outline,
     /// A line layer's lines.
     Line,
+    /// A circle layer's circles.
+    Circle,
 }
 
 /// One part of one style layer in a tile's buffers. Layers that draw the same triangles share a range (see the
@@ -398,6 +509,10 @@ pub struct TileBuckets {
     pub line: LineBuffers,
     /// Lines and outlines with per-feature paint.
     pub line_paint: Buffers<LinePaintVertex>,
+    /// Circles with per-frame paint.
+    pub circle: Buffers<CircleVertex>,
+    /// Circles with per-feature paint.
+    pub circle_paint: Buffers<CirclePaintVertex>,
     /// Layer parts with triangles, sorted by layer, then part.
     pub layers: Vec<LayerRange>,
     /// The labels of symbol layers.
@@ -413,10 +528,14 @@ impl TileBuckets {
             + size_of_val(self.fill_paint.vertices.as_slice())
             + size_of_val(self.line.vertices.as_slice())
             + size_of_val(self.line_paint.vertices.as_slice())
+            + size_of_val(self.circle.vertices.as_slice())
+            + size_of_val(self.circle_paint.vertices.as_slice())
             + 4 * (self.fill.indices.len()
                 + self.fill_paint.indices.len()
                 + self.line.indices.len()
-                + self.line_paint.indices.len())
+                + self.line_paint.indices.len()
+                + self.circle.indices.len()
+                + self.circle_paint.indices.len())
     }
 
     /// Whether there is nothing to draw.
@@ -430,6 +549,8 @@ impl TileBuckets {
             MeshKind::FillPaint => self.fill_paint.indices.len(),
             MeshKind::Line => self.line.indices.len(),
             MeshKind::LinePaint => self.line_paint.indices.len(),
+            MeshKind::Circle => self.circle.indices.len(),
+            MeshKind::CirclePaint => self.circle_paint.indices.len(),
         }) as u32
     }
 }
@@ -581,6 +702,93 @@ impl<'p> LineSamplers<'p> {
     }
 }
 
+/// Samplers for one layer's per-feature circle paint.
+struct CircleSamplers<'p> {
+    radius: Option<Sampler<'p, f64>>,
+    color: Option<Sampler<'p, Color>>,
+    opacity: Option<Sampler<'p, f64>>,
+    stroke_width: Option<Sampler<'p, f64>>,
+    stroke_color: Option<Sampler<'p, Color>>,
+    stroke_opacity: Option<Sampler<'p, f64>>,
+    blur: Option<Sampler<'p, f64>>,
+    shadow_color: Option<Sampler<'p, Color>>,
+    shadow_blur: Option<Sampler<'p, f64>>,
+    shadow_offset: Option<Sampler<'p, [f64; 2]>>,
+}
+
+impl<'p> CircleSamplers<'p> {
+    fn new(paint: &'p CircleFeaturePaint, zoom: f64) -> Self {
+        let number = |p: &'p Option<Property<f64>>| p.as_ref().map(|p| Sampler::new(p, zoom));
+        let color = |p: &'p Option<Property<Color>>| p.as_ref().map(|p| Sampler::new(p, zoom));
+        Self {
+            radius: number(&paint.radius),
+            color: color(&paint.color),
+            opacity: number(&paint.opacity),
+            stroke_width: number(&paint.stroke_width),
+            stroke_color: color(&paint.stroke_color),
+            stroke_opacity: number(&paint.stroke_opacity),
+            blur: number(&paint.blur),
+            shadow_color: color(&paint.shadow_color),
+            shadow_blur: number(&paint.shadow_blur),
+            shadow_offset: paint.shadow_offset.as_ref().map(|p| Sampler::new(p, zoom)),
+        }
+    }
+
+    /// The per-feature part of a [`CirclePaintVertex`], with neutral values for per-frame properties. A circle is
+    /// usually a feature's only geometry, so only the properties that are per feature are worked out here (a feature's
+    /// colours are 30 roundings).
+    fn vertex(&self, palette: &Palette, feature: &dyn FeatureAccess) -> CirclePaintVertex {
+        let mut vertex = CirclePaintVertex {
+            color: [[255; 4]; 2],
+            stroke_color: [[255; 4]; 2],
+            shadow_color: [[255; 4]; 2],
+            radius: [16, 16],
+            stroke_width: [16, 16],
+            ..CirclePaintVertex::default()
+        };
+        let sample = |s: &Sampler<'_, f64>| s.sample(palette, feature);
+        if self.color.is_some() || self.opacity.is_some() {
+            let VertexColors { color, token } = colors(self.color.as_ref(), self.opacity.as_ref(), palette, feature);
+            (vertex.color, vertex.token) = (color, token);
+        }
+        if self.stroke_color.is_some() || self.stroke_opacity.is_some() {
+            let stroke = colors(self.stroke_color.as_ref(), self.stroke_opacity.as_ref(), palette, feature);
+            (vertex.stroke_color, vertex.stroke_token) = (stroke.color, stroke.token);
+        }
+        if self.shadow_color.is_some() {
+            let shadow = colors(self.shadow_color.as_ref(), None, palette, feature);
+            (vertex.shadow_color, vertex.shadow_token) = (shadow.color, shadow.token);
+        }
+        if let Some(radius) = &self.radius {
+            vertex.radius = sample(radius).map(dp_u16);
+        }
+        if let Some(width) = &self.stroke_width {
+            vertex.stroke_width = sample(width).map(dp_u16);
+        }
+        if let Some(blur) = &self.blur {
+            vertex.blur = sample(blur).map(fraction_u16);
+        }
+        if let Some(blur) = &self.shadow_blur {
+            vertex.shadow_blur = sample(blur).map(dp_u16);
+        }
+        if let Some(offset) = &self.shadow_offset {
+            vertex.shadow_offset = offset.sample(palette, feature).map(|xy| xy.map(dp_i16));
+        }
+        vertex
+    }
+}
+
+/// A circle waiting to be written, while a layer's circles are sorted.
+#[derive(Clone, Copy, Debug)]
+struct PendingCircle {
+    /// The feature's sort key.
+    key: f64,
+    /// The centre in tile units.
+    pos: [i16; 2],
+    /// Its feature's paint, in `Builder::circle_paint` (with per-feature paint).
+    paint: u32,
+}
+
 /// Reusable scratch memory for building tiles. Keep one per worker thread.
 #[derive(Debug, Default)]
 pub struct Builder {
@@ -591,6 +799,9 @@ pub struct Builder {
     pub(crate) rings: Vec<Range<usize>>,
     scratch_fill: FillBuffers,
     scratch_line: LineBuffers,
+    circles: Vec<PendingCircle>,
+    /// Per-feature paint of the pending circles' features.
+    circle_paint: Vec<CirclePaintVertex>,
     pub(crate) symbols: SymbolScratch,
 }
 
@@ -651,6 +862,10 @@ impl Builder {
                     self.build_symbols(layer, symbol, &mvt, &keys, scale, zoom, tile_zoom, spec, &mut out);
                     continue;
                 }
+                if let LayerBuildKind::Circle { .. } = &layer.kind {
+                    self.build_circles(layer, &mvt, &keys, scale, zoom, &spec.palette, &mut out);
+                    continue;
+                }
                 let shapes = layer.part_keys();
                 let reuse = shapes.each_ref().map(|shape| {
                     let shape = shape.as_ref()?;
@@ -703,12 +918,14 @@ impl Builder {
                 None,
                 Some(LineSamplers::new(paint, zoom)),
             ),
-            // Built by `build_symbols`.
-            LayerBuildKind::Symbol(_) => return,
+            // Built by `build_symbols` and `build_circles`.
+            LayerBuildKind::Symbol(_) | LayerBuildKind::Circle { .. } => return,
         };
         let line_style = match &layer.kind {
             // Outlines: thin closed rings; miter joins keep polygon corners sharp.
-            LayerBuildKind::Fill { .. } | LayerBuildKind::Symbol(_) => LineStyle::default(),
+            LayerBuildKind::Fill { .. } | LayerBuildKind::Symbol(_) | LayerBuildKind::Circle { .. } => {
+                LineStyle::default()
+            }
             LayerBuildKind::Line { style, .. } => *style,
         };
         let [reuse_fill, reuse_line] = reuse;
@@ -728,7 +945,7 @@ impl Builder {
             let wanted = match layer.kind {
                 LayerBuildKind::Fill { .. } => geom_type == GeomType::Polygon,
                 LayerBuildKind::Line { .. } => matches!(geom_type, GeomType::LineString | GeomType::Polygon),
-                LayerBuildKind::Symbol(_) => false,
+                LayerBuildKind::Symbol(_) | LayerBuildKind::Circle { .. } => false,
             };
             if !wanted {
                 continue;
@@ -787,7 +1004,100 @@ impl Builder {
                 push(Part::Outline, all_line, line_start, reuse_line);
             }
             LayerBuildKind::Line { .. } => push(Part::Line, all_line, line_start, reuse_line),
-            LayerBuildKind::Symbol(_) => {}
+            LayerBuildKind::Symbol(_) | LayerBuildKind::Circle { .. } => {}
+        }
+    }
+
+    /// Builds a circle layer's circles into `out`: a quad per point of its point features inside the tile's extent,
+    /// ordered by sort key, then feature order.
+    #[allow(clippy::too_many_arguments)]
+    fn build_circles(
+        &mut self,
+        layer: &LayerBuild,
+        mvt: &level_mvt::Layer<'_>,
+        keys: &[(String, Option<u32>)],
+        scale: f64,
+        zoom: f64,
+        palette: &Palette,
+        out: &mut TileBuckets,
+    ) {
+        let LayerBuildKind::Circle { paint, sort_key } = &layer.kind else { return };
+        let samplers = (!paint.is_empty()).then(|| CircleSamplers::new(paint, zoom));
+        let extent = i64::from(mvt.extent());
+        let inside = |v: i32| (0..extent).contains(&i64::from(v));
+        self.circles.clear();
+        self.circle_paint.clear();
+        for feature in mvt.features() {
+            let Ok(feature) = feature else {
+                out.skipped_features += 1;
+                continue;
+            };
+            if feature.geom_type() != GeomType::Point {
+                continue;
+            }
+            let access = MvtFeature { feature: &feature, keys };
+            let cx = EvalContext::new(palette).with_zoom(zoom).with_feature(&access);
+            if let Some(filter) = &layer.filter
+                && filter.eval_bool(&cx) != Some(true)
+            {
+                continue;
+            }
+            if feature.geometry(&mut self.geometry).is_err() {
+                out.skipped_features += 1;
+                continue;
+            }
+            // Points in the tile's buffer belong to the neighbouring tile, which builds them. Checked in the layer's
+            // own units, before rounding to the tile extent could move a point across the edge.
+            let first = self.circles.len();
+            let paint_index = self.circle_paint.len() as u32;
+            let key = sort_key.as_ref().map_or(0.0, |key| key.eval(&cx));
+            for &[x, y] in self.geometry.points() {
+                if inside(x) && inside(y) {
+                    // Within the extent, so within 0..=EXTENT: exact in i16.
+                    let pos = [x, y].map(|v| (f64::from(v) * scale).round() as i16);
+                    self.circles.push(PendingCircle { key, pos, paint: paint_index });
+                }
+            }
+            if let Some(samplers) = &samplers
+                && self.circles.len() > first
+            {
+                self.circle_paint.push(samplers.vertex(palette, &access));
+            }
+        }
+        if sort_key.is_some() {
+            // Stable: equal keys keep feature order.
+            self.circles.sort_by(|a, b| a.key.total_cmp(&b.key));
+        }
+
+        let kind = if samplers.is_some() { MeshKind::CirclePaint } else { MeshKind::Circle };
+        let start = out.index_len(kind);
+        let quad = |base: usize| CircleVertex::QUAD_INDICES.map(|i| base as u32 + i);
+        match kind {
+            MeshKind::CirclePaint => {
+                let buffers = &mut out.circle_paint;
+                buffers.vertices.reserve(4 * self.circles.len());
+                buffers.indices.reserve(6 * self.circles.len());
+                for circle in &self.circles {
+                    let paint = self.circle_paint[circle.paint as usize];
+                    buffers.indices.extend(quad(buffers.vertices.len()));
+                    buffers
+                        .vertices
+                        .extend(CircleVertex::quad(circle.pos).map(|circle| CirclePaintVertex { circle, ..paint }));
+                }
+            }
+            _ => {
+                let buffers = &mut out.circle;
+                buffers.vertices.reserve(4 * self.circles.len());
+                buffers.indices.reserve(6 * self.circles.len());
+                for circle in &self.circles {
+                    buffers.indices.extend(quad(buffers.vertices.len()));
+                    buffers.vertices.extend(CircleVertex::quad(circle.pos));
+                }
+            }
+        }
+        let end = out.index_len(kind);
+        if end > start {
+            out.layers.push(LayerRange { layer: layer.layer, part: Part::Circle, kind, indices: start..end });
         }
     }
 

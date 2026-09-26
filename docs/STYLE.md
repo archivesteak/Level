@@ -304,8 +304,8 @@ rebuilding geometry (see [Evaluation classes](#10-evaluation-classes) for the on
 
 ## 7. Layers
 
-`layers` is an ordered array: each layer is drawn over the ones before it. Circle and symbol layers are overlays: they
-are drawn above all background, fill and line layers, and in layer order among themselves.
+`layers` is an ordered array: each layer is drawn over the ones before it. Symbol layers are overlays: they are drawn
+above all other layers, and in layer order among themselves.
 
 ### 7.1 Common fields
 
@@ -611,7 +611,8 @@ A pill label with a shadow, and an icon:
 
 ### 8.5 circle
 
-Circles at points, with an analytic stroke, blur and drop shadow.
+Circles at points, with an analytic stroke, blur and drop shadow. Each point of a point feature gets a circle (a
+multipoint feature gets several); lines and polygons draw nothing.
 
 | Property | Type | Default | Units / range | Kind | Expressions |
 |---|---|---|---|---|---|
@@ -621,12 +622,18 @@ Circles at points, with an analytic stroke, blur and drop shadow.
 | `stroke_width` | number | `0` | dp, ≥ 0; drawn outside the radius | paint | Z F S |
 | `stroke_color` | color | `"#000000"` | | paint | Z F S |
 | `stroke_opacity` | number | `1` | 0–1 | paint | Z F S |
-| `blur` | number | `0` | 0–1, as a fraction of the radius | paint | Z F S |
-| `shadow` | object | none | a drop shadow | paint | Z F S |
+| `blur` | number | `0` | 0–1, as a fraction of the radius with the stroke: the edge fades inwards over that much, so `1` leaves only the centre fully opaque | paint | Z F S |
+| `shadow` | object | none | a drop shadow of the whole circle, under it | paint | Z F S |
 | `shadow.color` | color | `"#00000040"` | | paint | Z F S |
 | `shadow.blur` | number | `4` | dp, ≥ 0 | paint | Z F S |
-| `shadow.offset` | [number, number] | `[0, 1]` | dp, `[x, y]`, y down | paint | Z F S |
-| `sort_key` | number | none | lower values are drawn first (below) | layout | Z F |
+| `shadow.offset` | [number, number] | `[0, 1]` | dp, `[x, y]`, y down on the screen | paint | Z F S |
+| `sort_key` | number | none | lower values are drawn first (below), within each tile | layout | Z F |
+
+Circles face the screen: they stay round and keep their size in dp whatever the map's bearing and pitch (a pitched
+map doesn't shrink them in the distance), and their shadows fall down the screen. They are drawn in layer order, and a
+circle near a tile's edge is whole. The fill and the stroke each cover their own part of the circle, so a translucent
+fill doesn't show the stroke through it. The shadow is blurred like a CSS box shadow (a Gaussian of half the blur), and
+a circle's shadow falls on the circles drawn before it.
 
 ```jsonc layer
 {

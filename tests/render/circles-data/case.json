@@ -1,0 +1,6 @@
+{
+  "description": "Per-feature circle paint: radius and colour by class (palette tokens), the radius also by zoom (sampled at the tile's zoom and the next, blended halfway at z16.5), the stroke width by rank, and sort keys by class: fast food (blue) over restaurants (red) over everything else (small grey), though restaurants come later in the tiles. Building outlines after the circles draw across them: circles keep their place in the layer order.",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 16.5,
+  "size": [384, 384]
+}

@@ -1,0 +1,10 @@
+{
+  "description": "The circles case turned 30° and tilted 50°: circles face the screen, so they stay round and keep their size in dp near and far (more of them crowd towards the horizon, none shrink or flatten); shadows fall straight down the screen, and circles across tile edges are still whole.",
+  "style": "../circles/style.jsonc",
+  "tile_corner": [14, 2609, 5860],
+  "zoom": 16.2,
+  "bearing": 30,
+  "pitch": 50,
+  "size": [512, 384],
+  "pixel_ratio": 2
+}

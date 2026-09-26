@@ -54,6 +54,18 @@ fn level_light(theme: Option<&str>, fonts: &Arc<FontLibrary>) -> BuildSpec {
     spec
 }
 
+/// A circle layer over the `poi` source layer, with `paint` (the layer's other keys, as a JSON object).
+fn circles(paint: &str) -> BuildSpec {
+    let layer = paint.trim().strip_prefix('{').expect("an object");
+    let text = format!(
+        r##"{{ "version": 1, "sources": {{ "openmaptiles": {{ "type": "vector", "tiles": ["https://t/{{z}}/{{x}}/{{y}}"] }} }},
+            "colors": {{ "food": "#b03a2e", "other": "#1f3b73" }},
+            "layers": [{{ "id": "pois", "type": "circle", "source": "openmaptiles", "source_layer": "poi", {layer} ] }}"##
+    );
+    let style = Style::from_jsonc(&text).expect("valid style");
+    BuildSpec::for_source(&style, "openmaptiles", Arc::new(style.palette(None)))
+}
+
 fn build(c: &mut Criterion) {
     let fonts = fonts();
     let spec = level_light(None, &fonts);
@@ -90,12 +102,37 @@ fn build(c: &mut Criterion) {
         LayerBuildKind::Fill { .. } => "fill layers",
         LayerBuildKind::Line { .. } => "line layers",
         LayerBuildKind::Symbol(_) => "labels",
+        LayerBuildKind::Circle { .. } => "circle layers",
     };
     for name in ["fill layers", "line layers", "labels"] {
         let mut part = spec.clone();
         part.layers.retain(|layer| kind(&layer.kind) == name);
         c.bench_function(&format!("level light: densest z14 tile, {name} only"), |b| {
             b.iter(|| black_box(builder.build(&part, black_box(&densest), 14.0).unwrap()));
+        });
+    }
+    // Circles at every point of interest (Level Light has none; the densest tile has 2655): with paint that is the same
+    // for every circle; with radius, colours, opacity, stroke, shadow and order per feature (radius and stroke also by
+    // zoom); and with one per-feature property or the order alone.
+    for (name, style) in [
+        (
+            "plain",
+            r##"{ "radius": 5, "color": "#d6336c", "stroke_width": 1.5, "stroke_color": "#ffffff", "shadow": {} }"##,
+        ),
+        (
+            "data-driven",
+            r##"{ "radius": "interpolate(linear, zoom, 14 => rank, 18 => rank * 3)",
+                "color": "match(class, ['cafe', 'restaurant'] => @food, _ => @other)", "opacity": "rank > 20 ? 0.6 : 1",
+                "stroke_width": "interpolate(linear, zoom, 14 => 1, 18 => rank / 10)", "stroke_color": "#ffffff",
+                "shadow": { "color": "class == 'cafe' ? #00000060 : #00000030", "offset": "[0, rank / 20]" },
+                "sort_key": "-rank" }"##,
+        ),
+        ("radius by feature", r##"{ "radius": "rank" }"##),
+        ("order by feature", r##"{ "sort_key": "-rank" }"##),
+    ] {
+        let spec = circles(style);
+        c.bench_function(&format!("circles, {name}: densest z14 tile"), |b| {
+            b.iter(|| black_box(builder.build(&spec, black_box(&densest), 14.0).unwrap()));
         });
     }
     // Labels with an empty atlas: every glyph rasterised (the first tiles after start-up).
