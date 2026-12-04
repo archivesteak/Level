@@ -223,7 +223,7 @@ extension LevelMapView {
 }
 
 /// `color` as straight sRGB components, 0–1.
-private func srgb(_ color: UIColor) -> (Float, Float, Float, Float) {
+func srgb(_ color: UIColor) -> (Float, Float, Float, Float) {
     guard let space = CGColorSpace(name: CGColorSpace.sRGB),
           let converted = color.cgColor.converted(to: space, intent: .defaultIntent, options: nil),
           let c = converted.components, c.count >= 4 else { return (0, 0, 0, 1) }

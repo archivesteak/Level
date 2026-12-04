@@ -17,7 +17,7 @@
 //!
 //! All maths is f64, relative to the camera centre, so nothing loses precision at zoom 22.
 
-use glam::{DMat4, DVec2};
+use glam::{DMat3, DMat4, DVec2, DVec3};
 
 use crate::camera::{Camera, Viewport};
 use crate::coords::{LngLat, LngLatBounds, MAX_LATITUDE, MercatorPoint, meters_per_pixel, world_size};
@@ -298,6 +298,25 @@ impl Transform {
         (tile.mercator_origin() - self.center) * self.world_size
     }
 
+    /// The ground around `origin` (no wrapping) as seen on screen: the homography taking `(x, y, 1)`, a ground offset
+    /// from `origin` in world px (x east, y south), to `w · (sx, sy, 1)`, where `(sx, sy)` is where the point is on
+    /// screen in logical px (as [`mercator_to_screen`](Self::mercator_to_screen) puts it, unclamped) and `w` is its
+    /// depth relative to the camera centre's: 1 there, and positive exactly for points in front of the camera. Built
+    /// in f64 relative to `origin`, so it is exact near `origin` at any zoom; its inverse takes screen points back to
+    /// the ground, with `1 / w` as the third component.
+    #[must_use]
+    pub fn ground_homography(&self, origin: MercatorPoint) -> DMat3 {
+        let o = (origin.to_dvec2() - self.center) * self.world_size;
+        let (cos_b, sin_b, sin_p, cos_p) = (self.cos_b, self.sin_b, self.sin_p, self.cos_p);
+        // As `project_offset`: turned by the bearing, then divided by the depth, all affine in the offset.
+        let x_r = DVec3::new(cos_b, sin_b, cos_b * o.x + sin_b * o.y);
+        let y_r = DVec3::new(-sin_b, cos_b, -sin_b * o.x + cos_b * o.y);
+        let w = (DVec3::Z * self.distance - y_r * sin_p) / self.distance;
+        let sx = w * self.focal.x + x_r;
+        let sy = w * self.focal.y + y_r * cos_p;
+        DMat3::from_cols_array_2d(&[[sx.x, sy.x, w.x], [sx.y, sy.y, w.y], [sx.z, sy.z, w.z]])
+    }
+
     /// Maps screen logical px (origin top-left, `y` down, depth 0) to clip space, for screen-space overlays.
     /// Column-major.
     #[must_use]
@@ -355,8 +374,10 @@ impl Transform {
         LngLatBounds::from_edges(west, south, east, north)
     }
 
-    /// The copy of `lng_lat` (in normalised Mercator) nearest the camera centre.
-    fn nearest_copy(&self, lng_lat: LngLat) -> MercatorPoint {
+    /// The copy of `lng_lat` (in normalised Mercator, unwrapped) nearest the camera centre: the one
+    /// [`project`](Self::project) shows.
+    #[must_use]
+    pub fn nearest_copy(&self, lng_lat: LngLat) -> MercatorPoint {
         let p = lng_lat.to_mercator();
         let dx = p.x - self.center.x;
         let dx = dx - (dx + 0.5).floor();
@@ -483,6 +504,35 @@ mod tests {
         assert!(t.project_checked(LngLat::new(f64::NAN, 0.0)).is_none());
         assert!(t.project(LngLat::new(f64::NAN, 0.0)).is_nan());
         assert!(t.unproject(DVec2::new(f64::NAN, 1.0)).is_none());
+    }
+
+    #[test]
+    fn the_ground_homography_projects_as_the_transform_does() {
+        let pad = EdgeInsets::new(120.0, 10.0, 214.0, 30.0);
+        for (zoom, bearing, pitch) in [(3.0, 0.0, 0.0), (14.3, 37.0, 0.0), (16.7, -120.0, 55.0), (22.0, 179.0, 85.0)] {
+            let t = transform(LngLat::new(-122.68, 45.52), zoom, bearing, pitch, pad);
+            // Somewhere off the camera centre, in view.
+            let origin = t.screen_to_mercator(DVec2::new(300.0, 600.0)).expect("ground");
+            let h = t.ground_homography(origin);
+            for offset in [DVec2::ZERO, DVec2::new(1.0, 0.0), DVec2::new(-37.5, 81.25), DVec2::new(400.0, -900.0)] {
+                let p = h * DVec3::new(offset.x, offset.y, 1.0);
+                let point = MercatorPoint::from(origin.to_dvec2() + offset / t.world_size());
+                let screen = t.mercator_to_screen_checked(point);
+                assert_eq!(p.z > 0.0, screen.is_some(), "z{zoom} {offset}: w {}", p.z);
+                if let Some(screen) = screen.filter(|s| s.abs().max_element() < 1e6) {
+                    let s = DVec2::new(p.x, p.y) / p.z;
+                    assert!((s - screen).length() < 1e-6 * (1.0 + screen.length()), "z{zoom} {offset}: {s} {screen}");
+                }
+            }
+            // Its inverse takes the screen back to the ground.
+            let back = h.inverse() * DVec3::new(300.0, 600.0, 1.0);
+            assert!((DVec2::new(back.x, back.y) / back.z).length() < 1e-6, "{back}");
+            // Depth 1 at the camera centre.
+            let centre = t.ground_homography(t.center_mercator()) * DVec3::Z;
+            assert!(
+                (centre.z - 1.0).abs() < 1e-12 && (DVec2::new(centre.x, centre.y) - t.focal_point()).length() < 1e-9
+            );
+        }
     }
 
     #[test]

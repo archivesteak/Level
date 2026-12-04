@@ -1,0 +1,9 @@
+{
+  "description": "Level's default location puck over Level Light on a 2× screen: a 75 m accuracy circle (a translucent blue disc with a thin line on its edge, a radius of 127 dp at z16.5), a heading cone pointing 60° east of north and fading out over 48 dp, and the dot: 6 dp blue in a 2.5 dp white ring with a soft shadow. Every edge is crisp (one physical px). The puck is over the labels. The dot is on Southwest Market Street, whose name (see level-light-overzoom) gives way to it; the labels under the circle stay where they are.",
+  "builtin": "level-light",
+  "tile_corner": [15, 5217, 11721],
+  "zoom": 16.5,
+  "size": [512, 512],
+  "pixel_ratio": 2,
+  "location": { "position": [-122.68488, 45.51389], "accuracy": 75, "heading": 60 }
+}

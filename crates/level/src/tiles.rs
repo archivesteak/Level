@@ -15,6 +15,10 @@
 //! the source's maximum zoom whose paint samples zoom, the zoom level it's shown at. Ready tiles are **rebuilt** when
 //! that changes, or when a theme switch changes colours they bake in ([`TileSet::refresh`]); the old build keeps
 //! drawing until the new one is uploaded.
+//!
+//! A runtime layout edit rebuilds only the edited layers ([`TileSet::rebuild_layers`]): a **patch** builds just those
+//! layers from the tile's data, and goes into the ready tile as another mesh set, in place of their old ranges (and
+//! labels). Until it's uploaded the tile draws its old buckets, so nothing blinks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -53,7 +57,8 @@ pub(crate) fn mesh_index(kind: MeshKind) -> usize {
     }
 }
 
-/// A tile built on a worker: its geometry, prepared for upload, and each style layer part's index range.
+/// A tile built on a worker: its geometry, prepared for upload, and each style layer part's index range. Style layers
+/// are known by their keys (see `style::Slots`), which runtime edits don't change.
 #[derive(Debug)]
 pub(crate) struct BuiltTile {
     /// Boxed: builds travel in messages and wait in tile slots, which stay small.
@@ -61,10 +66,23 @@ pub(crate) struct BuiltTile {
     pub layers: Vec<LayerRange>,
     /// Its labels and icons, if it has any.
     pub symbols: Option<Arc<TileSymbols>>,
+    /// The (inflated) MVT bytes it was built from, for rendered-feature queries.
+    pub data: Option<Arc<[u8]>>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
     /// Unique for every build, so a rebuilt tile's labels are told from the old ones.
     pub build: u64,
+    /// A build of only some style layers, to go into the ready tile in place of theirs; `None` for the whole tile.
+    pub patch: Option<Patch>,
+}
+
+/// The style layers a patch rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Patch {
+    /// Their keys.
+    pub layers: Arc<[u32]>,
+    /// Some of them are symbol layers: the tile's labels of those layers are replaced by the patch's.
+    pub symbols: bool,
 }
 
 /// A number no other tile build has.
@@ -76,28 +94,101 @@ pub(crate) fn next_build() -> u64 {
 /// A tile on the GPU.
 #[derive(Debug)]
 pub(crate) struct ReadyTile {
-    pub meshes: Meshes<TileMesh>,
+    /// Its mesh sets: the tile's build, then patches of single layers (runtime edits) since.
+    pub meshes: Vec<Meshes<TileMesh>>,
     /// Sorted by layer, then part.
-    pub layers: Vec<LayerRange>,
+    pub layers: Vec<ReadyRange>,
     /// Its labels and icons, placed and drawn each frame on the CPU side; they keep their glyphs in the atlas. Shared,
     /// so labels can still fade out once the tile is gone.
     pub symbols: Option<Arc<TileSymbols>>,
+    /// The MVT bytes it was built from ([`BuiltTile::data`]).
+    pub data: Option<Arc<[u8]>>,
     /// The zoom its paint was evaluated at.
     pub eval_zoom: u8,
-    /// Which build this is ([`BuiltTile::build`]).
+    /// Which build this is ([`BuiltTile::build`]); a patch with labels makes it the patch's.
     pub build: u64,
 }
 
+/// A style layer part in a ready tile: its range, in mesh set `set`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReadyRange {
+    pub set: usize,
+    pub range: LayerRange,
+}
+
 impl ReadyTile {
-    fn bytes(&self) -> u64 {
-        self.meshes.iter().flatten().map(TileMesh::bytes).sum()
+    fn new(meshes: Meshes<TileMesh>, built: BuiltTile) -> Self {
+        Self {
+            meshes: vec![meshes],
+            layers: built.layers.into_iter().map(|range| ReadyRange { set: 0, range }).collect(),
+            symbols: built.symbols,
+            data: built.data,
+            eval_zoom: built.eval_zoom,
+            build: built.build,
+        }
     }
 
-    /// The mesh and index range of `part` of style layer `layer`, if this tile has any of it.
+    /// What it holds: its meshes on the GPU and its data (for queries), which the cache's budget counts alike.
+    fn bytes(&self) -> u64 {
+        self.meshes.iter().flatten().flatten().map(TileMesh::bytes).sum::<u64>()
+            + self.data.as_ref().map_or(0, |d| d.len() as u64)
+    }
+
+    /// The mesh and index range of `part` of style layer `layer` (its key), if this tile has any of it.
     pub fn part(&self, layer: u32, part: Part) -> Option<(&TileMesh, &LayerRange)> {
-        let i = self.layers.binary_search_by_key(&(layer, part), |r| (r.layer, r.part)).ok()?;
-        let range = &self.layers[i];
-        Some((self.meshes[mesh_index(range.kind)].as_ref()?, range))
+        let i = self.layers.binary_search_by_key(&(layer, part), |r| (r.range.layer, r.range.part)).ok()?;
+        let ReadyRange { set, range } = &self.layers[i];
+        Some((self.meshes[*set][mesh_index(range.kind)].as_ref()?, range))
+    }
+
+    /// Puts `built`, a patch uploaded as `meshes`, in place of its layers' buckets (and labels).
+    fn apply_patch(&mut self, patch: &Patch, meshes: Meshes<TileMesh>, built: BuiltTile) {
+        self.layers.retain(|r| !patch.layers.contains(&r.range.layer));
+        let set = self.meshes.len();
+        self.meshes.push(meshes);
+        self.layers.extend(built.layers.into_iter().map(|range| ReadyRange { set, range }));
+        self.layers.sort_by_key(|r| (r.range.layer, r.range.part));
+        self.free_unused_sets();
+        if patch.symbols {
+            let old = self.symbols.take();
+            let symbols = match (old, built.symbols) {
+                (Some(old), Some(new)) => Some(Arc::new(old.replace_layers(&patch.layers, &new))),
+                (Some(old), None) => Some(Arc::new(old.replace_layers(&patch.layers, &TileSymbols::default()))),
+                (None, new) => new,
+            };
+            self.symbols = symbols.filter(|s| !s.is_empty());
+            // Its labels changed: they're indexed again, keeping the ids of those that stayed.
+            self.build = built.build;
+        }
+    }
+
+    /// Forgets the buckets of the style layers `layers` (removed or hidden at runtime).
+    fn drop_layers(&mut self, layers: &[u32]) {
+        self.layers.retain(|r| !layers.contains(&r.range.layer));
+        self.free_unused_sets();
+    }
+
+    /// Frees the mesh sets no range is in any more.
+    fn free_unused_sets(&mut self) {
+        let mut used = vec![false; self.meshes.len()];
+        for range in &self.layers {
+            used[range.set] = true;
+        }
+        if used.iter().all(|&u| u) {
+            return;
+        }
+        let mut moved = vec![0; used.len()];
+        let mut kept = Vec::with_capacity(used.len());
+        for (i, meshes) in self.meshes.drain(..).enumerate() {
+            if used[i] {
+                moved[i] = kept.len();
+                kept.push(meshes);
+            }
+        }
+        self.meshes = kept;
+        for range in &mut self.layers {
+            range.set = moved[range.set];
+        }
     }
 }
 
@@ -115,19 +206,65 @@ enum Slot {
     Corrupt,
 }
 
-/// A ready tile being rebuilt. The old build keeps drawing until the new one is uploaded, so nothing flashes.
+/// A ready tile being rebuilt, whole or only some layers (`layers`: their keys, `None` for the whole tile). The old
+/// build keeps drawing until the new one is uploaded, so nothing flashes.
 enum Refresh {
     /// Load it (again, after a failure) from this time.
     Wanted {
         retry_at_ns: u64,
+        layers: Option<Arc<[u32]>>,
     },
-    Loading(LoadHandle),
-    Built(BuiltTile),
+    Loading(LoadHandle, Option<Arc<[u32]>>),
+    /// Built, and waiting to go up; then the layers `then` are rebuilt (they were edited after it was started).
+    Built(BuiltTile, Option<Arc<[u32]>>),
+}
+
+impl Refresh {
+    /// A whole rebuild, as soon as possible.
+    const WHOLE: Refresh = Refresh::Wanted { retry_at_ns: 0, layers: None };
+
+    /// The layers it rebuilds (`None`: all of them).
+    fn layers(&self) -> Option<Arc<[u32]>> {
+        match self {
+            Refresh::Wanted { layers, .. } | Refresh::Loading(_, layers) => layers.clone(),
+            Refresh::Built(built, then) => {
+                let built = built.patch.as_ref().map(|p| p.layers.clone());
+                if then.is_some() { union(built, then.clone()) } else { built }
+            }
+        }
+    }
+
+    /// This rebuild, redone for an edit of `layers` (`None`: every layer) made while it was on its way.
+    fn redo(self, layers: Option<Arc<[u32]>>) -> Refresh {
+        match (self, layers) {
+            // A build that arrived is still good for the layers not edited: it goes up, then those are rebuilt.
+            (Refresh::Built(built, then), Some(layers)) => {
+                let then = if then.is_some() { union(then, Some(layers)) } else { Some(layers) };
+                Refresh::Built(built, then)
+            }
+            // One still loading was started with the old build step: it starts again, with these layers too.
+            (pending, layers) => {
+                if let Refresh::Loading(handle, _) = &pending {
+                    handle.cancel();
+                }
+                Refresh::Wanted { retry_at_ns: 0, layers: union(pending.layers(), layers) }
+            }
+        }
+    }
+}
+
+/// The layers of both rebuilds (`None`: every layer).
+fn union(a: Option<Arc<[u32]>>, b: Option<Arc<[u32]>>) -> Option<Arc<[u32]>> {
+    let (a, b) = (a?, b?);
+    let mut layers: Vec<u32> = a.iter().chain(b.iter()).copied().collect();
+    layers.sort_unstable();
+    layers.dedup();
+    Some(layers.into())
 }
 
 struct Entry {
     slot: Slot,
-    /// Only for [`Slot::Ready`] tiles.
+    /// Only for [`Slot::Ready`] tiles, and for a patch, [`Slot::Built`] ones waiting to go up.
     refresh: Option<Refresh>,
     /// The ready tile bakes in colours of a palette that's no longer shown.
     palette_stale: bool,
@@ -155,7 +292,7 @@ impl Drop for Entry {
         if let Slot::Loading(handle) = &self.slot {
             handle.cancel();
         }
-        if let Some(Refresh::Loading(handle)) = &self.refresh {
+        if let Some(Refresh::Loading(handle, _)) = &self.refresh {
             handle.cancel();
         }
     }
@@ -240,8 +377,9 @@ impl View<'_> {
     }
 }
 
-/// Starts loading a tile: its id, evaluation zoom and priority.
-pub(crate) type Load<'a> = dyn FnMut(TileId, u8, i32) -> LoadHandle + 'a;
+/// Starts loading a tile: its id, evaluation zoom and priority, and the style layers to build (their keys; `None`:
+/// the whole tile).
+pub(crate) type Load<'a> = dyn FnMut(TileId, u8, i32, Option<Arc<[u32]>>) -> LoadHandle + 'a;
 
 #[derive(Default)]
 pub(crate) struct TileSet {
@@ -284,29 +422,73 @@ impl TileSet {
     /// Tiles in view keep drawing until their rebuilds are uploaded; the others are dropped. Loads in flight restart.
     /// The caller also gives the source a new generation, so results of the old build step are ignored.
     pub fn refresh(&mut self) {
-        let shown: HashSet<TileId> = self.wanted.iter().chain(&self.draw).map(|t| t.id).collect();
+        self.rebuild(None, true);
+    }
+
+    /// Rebuilds the style layers `layers` (their keys) of every tile, with the source's new build step: a runtime edit
+    /// changed what they build. Like [`refresh`](Self::refresh), but tiles only build those layers again (a patch),
+    /// and draw their old buckets until the patch is uploaded; and prefetched tiles are patched too (after the view's),
+    /// rather than dropped and loaded again whole.
+    pub fn rebuild_layers(&mut self, layers: &[u32]) {
+        self.rebuild(Some(layers.into()), false);
+    }
+
+    /// Forgets the buckets of the style layers `layers` (their keys) in every ready tile: the layers were removed or
+    /// hidden. Mesh sets only they used are freed.
+    pub fn drop_layers(&mut self, layers: &[u32]) {
+        for entry in self.entries.values_mut() {
+            if let Slot::Ready(ready) = &mut entry.slot {
+                let before = ready.bytes();
+                ready.drop_layers(layers);
+                self.ready_bytes -= before - ready.bytes();
+            }
+        }
+    }
+
+    /// Has the tiles in view (and for a patch, those prefetched) rebuild `layers` (every layer for `None`) while their
+    /// old builds keep drawing, drops the other ready tiles, and restarts loads in flight. `palette`: the colours tiles
+    /// bake in are stale too.
+    fn rebuild(&mut self, layers: Option<Arc<[u32]>>, palette: bool) {
+        let mut shown: HashSet<TileId> = self.wanted.iter().chain(&self.draw).map(|t| t.id).collect();
+        if layers.is_some() {
+            shown.extend(&self.prefetch_ids);
+        }
         let mut freed = 0;
-        self.entries.retain(|id, entry| match &entry.slot {
-            Slot::Ready(ready) if !shown.contains(id) => {
-                freed += ready.bytes();
-                false
+        self.entries.retain(|id, entry| {
+            let pending = entry.refresh.take();
+            let rebuilds = match &entry.slot {
+                Slot::Ready(_) => shown.contains(id),
+                // Built, but not uploaded yet: for a patch, it goes up as it is, then takes the patch.
+                Slot::Built(_) => layers.is_some(),
+                _ => false,
+            };
+            if rebuilds {
+                entry.refresh = Some(match pending {
+                    Some(pending) => pending.redo(layers.clone()),
+                    None => Refresh::Wanted { retry_at_ns: 0, layers: layers.clone() },
+                });
+                entry.palette_stale |= palette;
+                return true;
             }
-            Slot::Ready(_) => {
-                if let Some(Refresh::Loading(handle)) = entry.refresh.replace(Refresh::Wanted { retry_at_ns: 0 }) {
-                    handle.cancel();
+            if let Some(Refresh::Loading(handle, _)) = &pending {
+                handle.cancel();
+            }
+            match &entry.slot {
+                Slot::Ready(ready) => {
+                    freed += ready.bytes();
+                    false
                 }
-                entry.palette_stale = true;
-                true
-            }
-            Slot::Loading(_) | Slot::Built(_) => {
-                if let Slot::Loading(handle) = std::mem::replace(&mut entry.slot, Slot::Unavailable { retry_at_ns: 0 })
-                {
-                    handle.cancel();
+                // Loads in flight start again, and so do builds that haven't gone up.
+                Slot::Loading(_) | Slot::Built(_) => {
+                    let slot = std::mem::replace(&mut entry.slot, Slot::Unavailable { retry_at_ns: 0 });
+                    if let Slot::Loading(handle) = slot {
+                        handle.cancel();
+                    }
+                    entry.failures = 0;
+                    true
                 }
-                entry.failures = 0;
-                true
+                Slot::Unavailable { .. } | Slot::Empty | Slot::Corrupt => true,
             }
-            Slot::Unavailable { .. } | Slot::Empty | Slot::Corrupt => true,
         });
         self.ready_bytes -= freed;
         self.complete = false;
@@ -330,8 +512,11 @@ impl TileSet {
     pub fn loaded(&mut self, id: TileId, loaded: Loaded<BuiltTile>, now_ns: u64) -> bool {
         let shows = self.wanted_ids.contains(&id) || !self.complete;
         let Some(entry) = self.entries.get_mut(&id) else { return false };
-        let refreshing = matches!(entry.refresh, Some(Refresh::Loading(_)));
-        if !refreshing && !matches!(entry.slot, Slot::Loading(_)) {
+        let refreshing = match &entry.refresh {
+            Some(Refresh::Loading(_, layers)) => Some(layers.clone()),
+            _ => None,
+        };
+        if refreshing.is_none() && !matches!(entry.slot, Slot::Loading(_)) {
             return false;
         }
         let slot = match loaded {
@@ -360,14 +545,14 @@ impl TileSet {
                 Slot::Corrupt
             }
         };
-        if !refreshing {
+        let Some(layers) = refreshing else {
             entry.slot = slot;
             return shows;
-        }
+        };
         entry.refresh = match slot {
-            Slot::Built(built) => Some(Refresh::Built(built)),
+            Slot::Built(built) => Some(Refresh::Built(built, None)),
             // The old build keeps drawing until a retry succeeds.
-            Slot::Unavailable { retry_at_ns } => Some(Refresh::Wanted { retry_at_ns }),
+            Slot::Unavailable { retry_at_ns } => Some(Refresh::Wanted { retry_at_ns, layers }),
             // The tile has no (readable) data any more.
             gone => {
                 if let Slot::Ready(ready) = std::mem::replace(&mut entry.slot, gone) {
@@ -420,38 +605,57 @@ impl TileSet {
             entry.last_used = frame;
             if let Slot::Unavailable { retry_at_ns } = entry.slot {
                 if now_ns >= retry_at_ns {
-                    entry.slot = Slot::Loading(load(tile.id, eval_zoom, priority));
+                    entry.slot = Slot::Loading(load(tile.id, eval_zoom, priority, None));
                 } else {
                     retry(retry_at_ns);
                 }
             }
-            // A ready tile built for another evaluation zoom, or with an old palette baked in, is rebuilt.
+            // A ready tile built for another evaluation zoom, or with an old palette baked in, is rebuilt whole.
             if let Slot::Ready(ready) = &entry.slot {
                 let rebuild = entry.palette_stale || ready.eval_zoom != eval_zoom;
                 match &entry.refresh {
-                    None if rebuild => entry.refresh = Some(Refresh::Wanted { retry_at_ns: 0 }),
-                    Some(Refresh::Built(built)) if built.eval_zoom != eval_zoom => {
-                        entry.refresh = rebuild.then_some(Refresh::Wanted { retry_at_ns: 0 });
+                    None if rebuild => entry.refresh = Some(Refresh::WHOLE),
+                    // A patch goes into the build it was made for; the whole rebuild redoes its layers too.
+                    Some(pending) if rebuild && pending.layers().is_some() => {
+                        if let Some(Refresh::Loading(handle, _)) = &entry.refresh {
+                            handle.cancel();
+                        }
+                        entry.refresh = Some(Refresh::WHOLE);
+                    }
+                    Some(Refresh::Built(built, _)) if built.eval_zoom != eval_zoom => {
+                        entry.refresh = rebuild.then_some(Refresh::WHOLE);
                     }
                     _ => {}
                 }
             }
-            if let Some(Refresh::Wanted { retry_at_ns }) = entry.refresh {
-                if now_ns >= retry_at_ns {
-                    entry.refresh = Some(Refresh::Loading(load(tile.id, eval_zoom, priority)));
+            if let Some(Refresh::Wanted { retry_at_ns, layers }) = &entry.refresh {
+                if now_ns >= *retry_at_ns {
+                    let layers = layers.clone();
+                    // A patch is built for the build it goes into.
+                    let eval_zoom = layers.as_ref().and_then(|_| built_eval_zoom(&entry.slot)).unwrap_or(eval_zoom);
+                    entry.refresh = Some(Refresh::Loading(load(tile.id, eval_zoom, priority, layers.clone()), layers));
                 } else {
-                    retry(retry_at_ns);
+                    retry(*retry_at_ns);
                 }
             }
         }
-        // Then prefetches, below every visible tile. Failed ones are retried when a frame comes anyway.
+        // Then prefetches, below every visible tile, and their layer patches. Failed ones are retried when a frame
+        // comes anyway.
         for (rank, tile) in self.prefetch.iter().enumerate() {
             let entry = self.entries.entry(tile.id).or_insert_with(|| Entry::new(frame));
             entry.last_used = frame;
+            let priority = -1 - rank as i32;
             if let Slot::Unavailable { retry_at_ns } = entry.slot
                 && now_ns >= retry_at_ns
             {
-                entry.slot = Slot::Loading(load(tile.id, view.eval_zoom(tile.id), -1 - rank as i32));
+                entry.slot = Slot::Loading(load(tile.id, view.eval_zoom(tile.id), priority, None));
+            }
+            if let Some(Refresh::Wanted { retry_at_ns, layers: Some(layers) }) = &entry.refresh
+                && let Some(eval_zoom) = built_eval_zoom(&entry.slot)
+                && now_ns >= *retry_at_ns
+            {
+                let layers = Some(layers.clone());
+                entry.refresh = Some(Refresh::Loading(load(tile.id, eval_zoom, priority, layers.clone()), layers));
             }
         }
 
@@ -513,13 +717,15 @@ impl TileSet {
             }
         }
         // Tiles waiting for a rebuild only stay while they're in view: out of view, their old colours would show if
-        // they came back as stand-ins. Stand-ins don't get rebuilt.
+        // they came back as stand-ins. Stand-ins don't get rebuilt. Prefetched tiles waiting for a layer patch stay:
+        // the patch is less work than loading them again.
         if self.entries.values().any(|e| e.refresh.is_some()) {
             let drawn: HashSet<TileId> = draw.iter().map(|t| t.id).collect();
-            let wanted = &self.wanted_ids;
+            let (wanted, prefetch) = (&self.wanted_ids, &self.prefetch_ids);
             let mut freed = 0;
             self.entries.retain(|id, entry| {
-                if entry.refresh.is_none() || wanted.contains(id) {
+                let Some(refresh) = &entry.refresh else { return true };
+                if wanted.contains(id) || (prefetch.contains(id) && refresh.layers().is_some()) {
                     return true;
                 }
                 if !drawn.contains(id) {
@@ -528,9 +734,10 @@ impl TileSet {
                     }
                     return false;
                 }
-                if let Some(Refresh::Loading(handle)) = &entry.refresh {
+                if let Some(Refresh::Loading(handle, layers)) = &entry.refresh {
                     handle.cancel();
-                    entry.refresh = Some(Refresh::Wanted { retry_at_ns: 0 });
+                    let layers = layers.clone();
+                    entry.refresh = Some(Refresh::Wanted { retry_at_ns: 0, layers });
                 }
                 true
             });
@@ -628,35 +835,58 @@ fn upload_tiles(
 ) -> bool {
     for tile in tiles {
         let Some(entry) = entries.get_mut(&tile.id) else { continue };
-        let rebuilt = matches!(entry.refresh, Some(Refresh::Built(_)));
-        if !rebuilt && !matches!(entry.slot, Slot::Built(_)) {
-            continue;
-        }
-        if uploader.spent() {
-            return true;
-        }
-        let built = if rebuilt {
-            let Some(Refresh::Built(built)) = entry.refresh.take() else { unreachable!() };
-            entry.palette_stale = false;
-            built
-        } else {
-            let Slot::Built(built) = std::mem::replace(&mut entry.slot, Slot::Empty) else { unreachable!() };
-            built
-        };
-        let meshes = uploader.upload(*built.meshes);
-        let ready = ReadyTile {
-            meshes,
-            layers: built.layers,
-            symbols: built.symbols,
-            eval_zoom: built.eval_zoom,
-            build: built.build,
-        };
-        *ready_bytes += ready.bytes();
-        if let Slot::Ready(old) = std::mem::replace(&mut entry.slot, Slot::Ready(ready)) {
-            *ready_bytes -= old.bytes();
+        // The tile's build goes up before its patch (one made after a layer edit, while it waited).
+        loop {
+            let rebuilt = matches!(entry.refresh, Some(Refresh::Built(..)));
+            let first = matches!(entry.slot, Slot::Built(_));
+            if !rebuilt && !first {
+                break;
+            }
+            if uploader.spent() {
+                return true;
+            }
+            let mut built = if first {
+                let Slot::Built(built) = std::mem::replace(&mut entry.slot, Slot::Empty) else { unreachable!() };
+                built
+            } else {
+                let Some(Refresh::Built(built, then)) = entry.refresh.take() else { unreachable!() };
+                // A patch leaves the rest of the tile as it was, old palette and all.
+                if built.patch.is_none() {
+                    entry.palette_stale = false;
+                }
+                // Layers edited since it was started are built again.
+                entry.refresh = then.map(|layers| Refresh::Wanted { retry_at_ns: 0, layers: Some(layers) });
+                built
+            };
+            let meshes = uploader.upload(std::mem::take(&mut *built.meshes));
+            match (built.patch.clone(), &mut entry.slot) {
+                (Some(patch), Slot::Ready(ready)) => {
+                    let before = ready.bytes();
+                    ready.apply_patch(&patch, meshes, built);
+                    *ready_bytes = *ready_bytes - before + ready.bytes();
+                }
+                // Patches only start for ready (or built) tiles, which stay so while they load.
+                (Some(_), _) => {}
+                (None, slot) => {
+                    let ready = ReadyTile::new(meshes, built);
+                    *ready_bytes += ready.bytes();
+                    if let Slot::Ready(old) = std::mem::replace(slot, Slot::Ready(ready)) {
+                        *ready_bytes -= old.bytes();
+                    }
+                }
+            }
         }
     }
     false
+}
+
+/// The evaluation zoom of the tile's build, if it has one (ready, or built and waiting to go up).
+fn built_eval_zoom(slot: &Slot) -> Option<u8> {
+    match slot {
+        Slot::Ready(ready) => Some(ready.eval_zoom),
+        Slot::Built(built) => Some(built.eval_zoom),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -686,16 +916,30 @@ mod tests {
     }
 
     type Loads = Vec<(TileId, u8, i32)>;
+    /// Loads with the layers they build (`None`: the whole tile).
+    type Patches = Vec<(TileId, u8, i32, Option<Arc<[u32]>>)>;
 
-    /// Runs a frame's update at `now_ns` with `budget`, returning the loads it started as (tile, eval zoom, priority).
-    fn frame(tiles: &mut TileSet, view: &View<'_>, now_ns: u64, budget: &mut Budget) -> (UpdateResult, Loads) {
+    /// Runs a frame's update at `now_ns` with `budget`, returning the loads it started as (tile, eval zoom, priority,
+    /// layers).
+    fn frame_patches(
+        tiles: &mut TileSet,
+        view: &View<'_>,
+        now_ns: u64,
+        budget: &mut Budget,
+    ) -> (UpdateResult, Patches) {
         let mut loads = Vec::new();
-        let mut load = |tile, eval, priority| {
-            loads.push((tile, eval, priority));
+        let mut load = |tile, eval, priority, layers| {
+            loads.push((tile, eval, priority, layers));
             LoadHandle::detached()
         };
         let result = tiles.update(view, now_ns, &mut load, budget);
         (result, loads)
+    }
+
+    /// Runs a frame's update at `now_ns` with `budget`, returning the loads it started as (tile, eval zoom, priority).
+    fn frame(tiles: &mut TileSet, view: &View<'_>, now_ns: u64, budget: &mut Budget) -> (UpdateResult, Loads) {
+        let (result, loads) = frame_patches(tiles, view, now_ns, budget);
+        (result, loads.into_iter().map(|(tile, eval, priority, _)| (tile, eval, priority)).collect())
     }
 
     /// A frame with an unlimited budget.
@@ -705,9 +949,41 @@ mod tests {
 
     /// A tile's build, with nothing to draw.
     fn built(eval_zoom: u8) -> Loaded<BuiltTile> {
-        let value =
-            BuiltTile { meshes: Box::default(), layers: Vec::new(), symbols: None, eval_zoom, build: next_build() };
+        built_layers(eval_zoom, &[], None, 0)
+    }
+
+    /// A build of style layers `layers` (a fill range each, starting at index `first`), with nothing to draw: the
+    /// whole tile, or `patch`.
+    fn built_layers(eval_zoom: u8, layers: &[u32], patch: Option<Patch>, first: u32) -> Loaded<BuiltTile> {
+        let layers = layers
+            .iter()
+            .map(|&layer| LayerRange { layer, part: Part::Fill, kind: MeshKind::Fill, indices: first..first + 3 })
+            .collect();
+        let value = BuiltTile {
+            meshes: Box::default(),
+            layers,
+            symbols: None,
+            data: None,
+            eval_zoom,
+            build: next_build(),
+            patch,
+        };
         Loaded::Data { value, stale: false }
+    }
+
+    /// Each ready tile's layer ranges as (layer, mesh set, first index), by tile.
+    fn ranges(tiles: &TileSet) -> HashMap<TileId, Vec<(u32, usize, u32)>> {
+        tiles
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| match &entry.slot {
+                Slot::Ready(ready) => {
+                    let ranges = ready.layers.iter().map(|r| (r.range.layer, r.set, r.range.indices.start)).collect();
+                    Some((*id, ranges))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Delivers a build for every load, at its evaluation zoom. Returns how many deliveries could change the picture.
@@ -972,5 +1248,149 @@ mod tests {
         assert!(tiles.loaded(tile, Loaded::Unavailable("offline".into()), RETRY_BASE_NS));
         let (result, _) = frame(&mut tiles, &view, RETRY_BASE_NS, &mut Budget(9));
         assert_eq!(result.next_retry_ns, Some(3 * RETRY_BASE_NS));
+    }
+
+    /// A tile set whose view (at z12.3) is ready, every tile with style layers 0, 1 and 2 in mesh set 0.
+    fn ready_with_three_layers(view: &View<'_>) -> TileSet {
+        let mut tiles = TileSet::default();
+        let (_, loads) = update(&mut tiles, view);
+        for &(tile, eval, _) in &loads {
+            tiles.loaded(tile, built_layers(eval, &[0, 1, 2], None, 0), 0);
+        }
+        assert!(update(&mut tiles, view).0.complete);
+        tiles.upload_prefetched(&mut Budget(u32::MAX));
+        tiles
+    }
+
+    /// How many mesh sets ready tile `id` has.
+    fn sets(tiles: &TileSet, id: TileId) -> usize {
+        match &tiles.entries[&id].slot {
+            Slot::Ready(ready) => ready.meshes.len(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn layer_edits_rebuild_only_those_layers_while_the_old_buckets_draw() {
+        let options = options();
+        let here = transform(12.3);
+        let view = View { transform: &here, predicted: None, options: &options, overzoom_eval: None };
+        let mut tiles = ready_with_three_layers(&view);
+        let before = drawn(&tiles);
+        let visible: Vec<TileId> = tiles.wanted.iter().map(|t| t.id).collect();
+        let budget = || Budget(u32::MAX);
+
+        // Layer 1 is edited: the view's tiles build it alone, and draw their old buckets meanwhile.
+        tiles.rebuild_layers(&[1]);
+        let (result, loads) = frame_patches(&mut tiles, &view, 0, &mut budget());
+        assert!(!result.complete);
+        assert_eq!(drawn(&tiles), before, "the old buckets keep drawing");
+        let patches: Patches = loads.iter().filter(|l| l.2 > 0).cloned().collect();
+        assert_eq!(patches.len(), visible.len());
+        assert!(patches.iter().all(|l| l.3.as_deref() == Some(&[1][..])), "{patches:?}");
+        // Prefetched parents are patched too, after the view.
+        let parents: Patches = loads.iter().filter(|l| l.2 < 0).cloned().collect();
+        assert_eq!(parents.len(), tiles.prefetch.len());
+        assert!(parents.iter().all(|l| l.3.as_deref() == Some(&[1][..])), "{parents:?}");
+
+        for (round, first) in [(0, 100), (1, 200)] {
+            if round > 0 {
+                tiles.rebuild_layers(&[1]);
+                frame_patches(&mut tiles, &view, 0, &mut budget());
+            }
+            let patch = Patch { layers: Arc::from([1]), symbols: false };
+            for &id in &visible {
+                assert!(tiles.loaded(id, built_layers(before[0].1, &[1], Some(patch.clone()), first), 0));
+            }
+            let (result, loads) = frame_patches(&mut tiles, &view, 0, &mut budget());
+            assert!(result.complete && loads.iter().all(|l| l.2 < 0), "patched once: {loads:?}");
+            let ranges = ranges(&tiles);
+            for id in &visible {
+                // Layer 1 from the patch; 0 and 2 as they were. The first patch's set went with the second.
+                assert_eq!(ranges[id], [(0, 0, 0), (1, 1, first), (2, 0, 0)]);
+                assert_eq!(sets(&tiles, *id), 2);
+            }
+        }
+
+        // Removed: its buckets go, and so does the set only it used.
+        tiles.drop_layers(&[1]);
+        let ranges = ranges(&tiles);
+        for id in &visible {
+            assert_eq!(ranges[id], [(0, 0, 0), (2, 0, 0)]);
+            assert_eq!(sets(&tiles, *id), 1);
+        }
+        assert_eq!(drawn(&tiles), before);
+    }
+
+    #[test]
+    fn layer_edits_add_up_and_whole_rebuilds_take_over() {
+        let options = options();
+        let here = transform(12.3);
+        let view = View { transform: &here, predicted: None, options: &options, overzoom_eval: None };
+        let mut tiles = ready_with_three_layers(&view);
+        let visible = |loads: &Patches| -> Vec<Option<Arc<[u32]>>> {
+            loads.iter().filter(|l| l.2 > 0).map(|l| l.3.clone()).collect()
+        };
+        tiles.rebuild_layers(&[2]);
+        let (_, loads) = frame_patches(&mut tiles, &view, 0, &mut Budget(u32::MAX));
+        assert!(visible(&loads).iter().all(|l| l.as_deref() == Some(&[2][..])));
+        // Another edit while those load: they start again, with both layers.
+        tiles.rebuild_layers(&[0]);
+        let (_, loads) = frame_patches(&mut tiles, &view, 0, &mut Budget(u32::MAX));
+        let both = visible(&loads);
+        assert!(!both.is_empty() && both.iter().all(|l| l.as_deref() == Some(&[0, 2][..])), "{both:?}");
+        // Patches that arrived stay good for the layers not edited since: they go up, then only the new edit is built.
+        let first = both.len() / 2;
+        let wanted: Vec<TileId> = tiles.wanted.iter().map(|t| t.id).collect();
+        let patch = Patch { layers: Arc::from([0, 2]), symbols: false };
+        for &id in &wanted[..first] {
+            assert!(tiles.loaded(id, built_layers(12, &[0, 2], Some(patch.clone()), 100), 0));
+        }
+        tiles.rebuild_layers(&[1]);
+        // (The patches go up in the first frame, and their tiles' loads start in the next.)
+        let (_, mut loads) = frame_patches(&mut tiles, &view, 0, &mut Budget(u32::MAX));
+        loads.extend(frame_patches(&mut tiles, &view, 0, &mut Budget(u32::MAX)).1);
+        for (i, id) in wanted.iter().enumerate() {
+            let load: Vec<_> = loads.iter().filter(|l| l.0 == *id).map(|l| l.3.as_deref()).collect();
+            let expected: &[u32] = if i < first { &[1] } else { &[0, 1, 2] };
+            assert_eq!(load, [Some(expected)], "tile {i}");
+        }
+        assert!(ranges(&tiles)[&wanted[0]].contains(&(0, 1, 100)), "the patch went up");
+        // A theme switch that changes baked colours rebuilds the whole tile, which includes those layers.
+        tiles.refresh();
+        let (_, loads) = frame_patches(&mut tiles, &view, 0, &mut Budget(u32::MAX));
+        let whole = visible(&loads);
+        assert!(!whole.is_empty() && whole.iter().all(Option::is_none), "{whole:?}");
+        // A layer edit after that doesn't make it a patch again.
+        tiles.rebuild_layers(&[1]);
+        let (_, loads) = frame_patches(&mut tiles, &view, 0, &mut Budget(u32::MAX));
+        let whole = visible(&loads);
+        assert!(!whole.is_empty() && whole.iter().all(Option::is_none), "{whole:?}");
+    }
+
+    #[test]
+    fn tiles_built_before_a_layer_edit_go_up_then_take_their_patch() {
+        let options = options();
+        let here = transform(12.3);
+        let view = View { transform: &here, predicted: None, options: &options, overzoom_eval: None };
+        let mut tiles = TileSet::default();
+        let (_, loads) = update(&mut tiles, &view);
+        let (tile, eval, _) = loads[0];
+        // Built, and waiting to go up (the frame's budget is spent) when layer 1 is edited.
+        assert!(tiles.loaded(tile, built_layers(eval, &[0, 1, 2], None, 0), 0));
+        tiles.rebuild_layers(&[1]);
+        let (_, loads) = frame_patches(&mut tiles, &view, 0, &mut Budget(0));
+        let again: Patches = loads.into_iter().filter(|l| l.0 == tile).collect();
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].1, again[0].3.as_deref()), (eval, Some(&[1][..])), "only layer 1 is built again");
+
+        let patch = Patch { layers: Arc::from([1]), symbols: false };
+        assert!(tiles.loaded(tile, built_layers(eval, &[1], Some(patch), 100), 0));
+        // Both go up in one frame: the build, then the patch in place of its layer 1.
+        let mut budget = Budget(2);
+        frame_patches(&mut tiles, &view, 0, &mut budget);
+        assert_eq!(budget.0, 0);
+        assert_eq!(ranges(&tiles)[&tile], [(0, 0, 0), (1, 1, 100), (2, 0, 0)]);
+        assert!(tiles.entries[&tile].refresh.is_none());
     }
 }

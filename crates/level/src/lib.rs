@@ -16,9 +16,11 @@ mod gpu_thread;
 #[cfg(all(target_os = "android", feature = "vulkan"))]
 mod icon_surface;
 mod loader;
+mod location;
 mod markers;
 #[cfg(target_os = "android")]
 mod ndk;
+pub mod query;
 mod resources;
 mod source;
 mod style;
@@ -34,7 +36,8 @@ pub use compositor::HostTransaction;
 #[cfg(any(all(target_os = "android", feature = "vulkan"), all(target_vendor = "apple", feature = "metal")))]
 pub use engine::HostFrame;
 pub use engine::{
-    Engine, EngineConfig, Event, FrameClock, HostFrameResult, Map, MapId, MapTap, Snapshot, VsyncRequester, VsyncSink,
+    Engine, EngineConfig, Event, FrameClock, HostFrameResult, Map, MapId, MapTap, Snapshot, TileBuilds, VsyncRequester,
+    VsyncSink,
 };
 pub use fetch::{FetchCompletion, FetchRequest, FetchResult, Fetcher, RequestId};
 pub use gpu_thread::geojson::GeoJson;
@@ -46,9 +49,11 @@ pub use level_geo::{
     TouchHistory, TouchKind, Transition, ZoomLimitBehavior,
 };
 pub use level_render::{BackendChoice, FirstInstance, GpuOptions, Image};
-pub use level_style::{Diagnostic, Severity, StyleError};
+pub use level_style::{Diagnostic, Severity, StyleChange, StyleError};
 pub use level_text::{FontError, IconError, IconImage, VectorIcon, VectorPath, VectorStroke};
+pub use location::{GLIDE_NS, Location, PuckStyle};
 pub use markers::{Marker, MarkerContent, MarkerId, MarkerPlace};
+pub use query::{QueryRegion, RenderedFeature};
 pub use style::MapStyle;
 pub use surface::{MetalLayer, RawSurface, SurfaceSource, WindowSurface};
 

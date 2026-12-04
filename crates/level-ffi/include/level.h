@@ -245,6 +245,51 @@ typedef struct LvlConstraints {
   double north;
 } LvlConstraints;
 
+// Where the user is. Start from `lvl_location`, which fills in the defaults.
+typedef struct LvlLocation {
+  // Degrees. A position that isn't finite hides the puck.
+  double lng;
+  double lat;
+  // How far off the position may be, in metres: the radius of the accuracy circle. NaN, 0 or less: no circle.
+  double accuracy;
+  // Degrees clockwise from true north that the user faces or moves. NaN: no heading.
+  double heading;
+  // The puck glides here over 500 ms from where it is shown, the heading turning the short way round. The first
+  // location, and one that isn't animated, show at once.
+  bool animated;
+} LvlLocation;
+
+// How the location puck looks. Colours are sRGB 0–1 with straight alpha; sizes are points. Start from
+// `lvl_puck_style`, Level's own puck (a blue dot).
+typedef struct LvlPuckStyle {
+  // The dot's colour; it also tints an SDF `dot_icon`.
+  float dot_color[4];
+  // The dot's radius, inside the ring.
+  float dot_radius;
+  // The ring around the dot, and how wide it is outside the dot's radius.
+  float ring_color[4];
+  float ring_width;
+  // A soft glow (or shadow) around the ring, and about how far past the ring it reaches (the ring's disc blurred by
+  // a Gaussian of σ = half the width).
+  float halo_color[4];
+  float halo_width;
+  // The accuracy circle's fill, and the line along its edge (centred on it) with its width.
+  float accuracy_fill[4];
+  float accuracy_stroke[4];
+  float accuracy_stroke_width;
+  // The heading cone's colour at the dot (it fades out towards its end; it also tints an SDF `heading_icon`), how
+  // far it reaches from the location, and how wide it is in degrees.
+  float heading_color[4];
+  float heading_length;
+  float heading_spread;
+  // The name (UTF-8) of an icon registered with the engine to draw in place of the dot, ring and halo, upright and
+  // centred on the location; null for Level's dot. Until an icon of that name is registered, nothing is drawn there.
+  const char *dot_icon;
+  // The name of an icon to draw in place of the heading cone, centred on the location with its top along the
+  // heading; null for Level's cone. Until an icon of that name is registered, nothing is drawn there.
+  const char *heading_icon;
+} LvlPuckStyle;
+
 // A marker. Start from `lvl_marker_icon` or `lvl_marker_view`, which fill in the defaults.
 typedef struct LvlMarker {
   // Where it is, degrees.
@@ -760,6 +805,35 @@ bool lvl_map_unproject(const struct LvlMap *map,
 bool lvl_map_visible_bounds(const struct LvlMap *map,
                             double *out);
 
+// A location at `lng`, `lat` without accuracy or heading, gliding there.
+struct LvlLocation lvl_location(double lng, double lat);
+
+// Shows the location puck at `location`, or hides it (null). The puck isn't drawn until the map has a style.
+//
+// # Safety
+// `map` must be a live map; `location` null or valid.
+void lvl_map_set_location(const struct LvlMap *map,
+                          const struct LvlLocation *location);
+
+// The location as last set (not where the puck is during a glide), into `out`: no accuracy or heading as NaN. False
+// (and `out` left alone) while the puck is hidden or if `out` is null.
+//
+// # Safety
+// `map` must be a live map; `out` null or writable.
+bool lvl_map_location(const struct LvlMap *map,
+                      struct LvlLocation *out);
+
+// Level's own puck: a 6 pt blue dot in a 2.5 pt white ring with a soft shadow, a translucent blue accuracy circle and
+// a blue heading cone 48 pt long and 60° wide, without icons.
+struct LvlPuckStyle lvl_puck_style(void);
+
+// Sets how the location puck looks (null: Level's own puck). The icon names are copied.
+//
+// # Safety
+// `map` must be a live map; `style` null or valid, its icon names null or valid NUL-terminated strings.
+void lvl_map_set_puck_style(const struct LvlMap *map,
+                            const struct LvlPuckStyle *style);
+
 // An icon marker at `lng`, `lat` showing `icon` (the pointer is kept, not copied: it must stay valid while the struct
 // is used), centred, at its own size, visible, clickable, blocking labels, without collisions.
 struct LvlMarker lvl_marker_icon(double lng,
@@ -836,6 +910,114 @@ bool lvl_map_marker_point(const struct LvlMap *map,
 // # Safety
 // `map` must be a live map; `out` writable.
 bool lvl_map_marker_place(const struct LvlMap *map, uint64_t id, struct LvlMarkerPlace *out);
+
+// The features the map draws within `radius` points of `x`, `y` now, topmost layer first, as a JSON array of
+// `{"layer", "source", "source_layer", "id", "geometry", "properties"}` (`source_layer` and `id` null when there's
+// none; `geometry` is `"point"`, `"line"` or `"polygon"`). Free it with `lvl_string_free`. Only the `layer_count`
+// layers named in `layers` (UTF-8 ids) are searched; null `layers` searches them all. Markers aren't features (see
+// `lvl_map_markers_at`). **Blocks** until the GPU thread answers: at most about a frame.
+//
+// # Safety
+// `map` must be a live map; `layers` null or valid for `layer_count` NUL-terminated strings.
+char *lvl_map_query_point(const struct LvlMap *map,
+                          double x,
+                          double y,
+                          double radius,
+                          const char *const *layers,
+                          size_t layer_count);
+
+// The features the map draws in the box with corners `x0`, `y0` and `x1`, `y1` (points) now, as
+// `lvl_map_query_point` gives them.
+//
+// # Safety
+// `map` must be a live map; `layers` null or valid for `layer_count` NUL-terminated strings.
+char *lvl_map_query_box(const struct LvlMap *map,
+                        double x0,
+                        double y0,
+                        double x1,
+                        double y1,
+                        const char *const *layers,
+                        size_t layer_count);
+
+// Adds a layer from JSONC (UTF-8): one layer object, as in a style's `layers`. It goes below the layer `before`, or on
+// top when `before` is null. The tiles in view build it alone, and the rest of each tile stays as it is.
+//
+// # Safety
+// `map` must be a live map; `json` null (an error) or a valid NUL-terminated string; `before` null or one; `error`
+// null or writable.
+bool lvl_map_add_layer(const struct LvlMap *map,
+                       const char *json,
+                       const char *before,
+                       char **error);
+
+// Removes the layer `id`. Its buckets are dropped; nothing is rebuilt.
+//
+// # Safety
+// `map` must be a live map; `id` null (an error) or a valid NUL-terminated string; `error` null or writable.
+bool lvl_map_remove_layer(const struct LvlMap *map,
+                          const char *id,
+                          char **error);
+
+// Sets a property (or common field) of layer `layer` to `value`, JSON text (UTF-8): `"\"#ff0000\""` (a string keeps
+// its quotes), `"2.5"`, `"false"`, `"[2, 1]"`, an expression as a string such as `"\"get('lanes') * 2\""`, or
+// `"null"` to reset it to its default (a null `value` does the same). `name` is any layer key except `id`, `type` and
+// `source`; nested keys use dots (`text_background.radius`), and unknown keys are errors.
+//
+// A paint value fades from the old one over the layer's `transition`, with no tile work. Other changes rebuild the
+// layer alone in the tiles in view, which draw the old version until then.
+//
+// # Safety
+// `map` must be a live map; `layer` and `name` null (an error) or valid NUL-terminated strings; `value` null or one;
+// `error` null or writable.
+bool lvl_map_set_layer_property(const struct LvlMap *map,
+                                const char *layer,
+                                const char *name,
+                                const char *value,
+                                char **error);
+
+// Sets the filter of layer `layer` from expression text (UTF-8), such as `class == 'park'`. Null or an empty string
+// removes it. The layer is rebuilt alone in the tiles in view.
+//
+// # Safety
+// `map` must be a live map; `layer` null (an error) or a valid NUL-terminated string; `filter` null or one; `error`
+// null or writable.
+bool lvl_map_set_filter(const struct LvlMap *map,
+                        const char *layer,
+                        const char *filter,
+                        char **error);
+
+// Adds the source `id` from JSONC (UTF-8): one source object, as in a style's `sources` (a vector source from a
+// TileJSON URL or URL templates, or GeoJSON). It loads nothing until a layer draws it.
+//
+// # Safety
+// `map` must be a live map; `id` and `json` null (an error) or valid NUL-terminated strings; `error` null or writable.
+bool lvl_map_add_source(const struct LvlMap *map,
+                        const char *id,
+                        const char *json,
+                        char **error);
+
+// Removes the source `id`, and its tiles. Layers that draw it must be removed first (the error names them).
+//
+// # Safety
+// `map` must be a live map; `id` null (an error) or a valid NUL-terminated string; `error` null or writable.
+bool lvl_map_remove_source(const struct LvlMap *map,
+                           const char *id,
+                           char **error);
+
+// Replaces the data of the style's GeoJSON source `source` with `len` bytes of GeoJSON text (UTF-8; a
+// `FeatureCollection`, a `Feature` or a geometry). The bytes are copied. Returns at once: the data is parsed and
+// indexed on a worker, and the map keeps showing the old data until the new data's tiles are ready.
+//
+// Bad data, or a source the style doesn't have, is reported as a `source_error` event (`lvl_engine_poll_event`), and
+// the old data keeps showing. The data lasts until the style is replaced or the source removed.
+//
+// # Safety
+// `map` must be a live map; `source` null (logged, nothing happens) or a valid NUL-terminated string; `json` null
+// (only with `len` 0) or `len` readable bytes.
+void lvl_map_set_geojson(const struct LvlMap *map,
+                         const char *source,
+                         const uint8_t *json,
+                         size_t len);
 
 #ifdef __cplusplus
 }  // extern "C"

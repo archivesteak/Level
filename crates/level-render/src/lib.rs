@@ -4,6 +4,7 @@
 pub mod arena;
 pub mod context;
 pub mod map;
+pub mod puck;
 pub mod symbols;
 pub mod target;
 
@@ -15,6 +16,7 @@ pub use map::{
     CirclePaint, CircleShadow, Dash, FillPaint, Frame, FrameTile, LayerDraw, LinePaint, MAX_FRAME_TILES,
     MAX_PALETTE_COLORS, MapRenderer, Pipelines, TILE_EXTENT, TileDraw,
 };
+pub use puck::{PuckPart, PuckShape};
 pub use symbols::{
     AtlasPage, BoxInstance, PageWrite, PageWriteError, QuadBatch, QuadInstance, SymbolAtlases, SymbolFrame,
 };

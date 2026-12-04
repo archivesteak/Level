@@ -234,11 +234,40 @@ internal object Native {
     /** The markers shown at ([x], [y]) dp now, topmost first, into [ids] as far as it has room. Returns how many. */
     @JvmStatic external fun mapMarkersAt(map: Long, x: Double, y: Double, ids: LongArray): Int
 
+    /**
+     * The features drawn within [radius] dp of ([x], [y]) now, as JSON (`json.rs`); [layers] null searches every
+     * layer. Blocks for at most about a frame.
+     */
+    @JvmStatic external fun mapQueryPoint(map: Long, x: Double, y: Double, radius: Double, layers: Array<String>?): String
+
+    /** Like [mapQueryPoint], in the box with corners ([x0], [y0]) and ([x1], [y1]) dp. */
+    @JvmStatic external fun mapQueryBox(
+        map: Long, x0: Double, y0: Double, x1: Double, y1: Double, layers: Array<String>?,
+    ): String
+
     /** ([x], [y]) dp on the map in marker [id]'s content (dp from its top-left, unrotated) into [out]; false if hidden. */
     @JvmStatic external fun mapMarkerPoint(map: Long, id: Long, x: Double, y: Double, out: FloatArray): Boolean
 
     /** Where marker [id] is now: x, y, width, height (dp), rotation (degrees), opacity into [out]; false if hidden. */
     @JvmStatic external fun mapMarkerPlace(map: Long, id: Long, out: FloatArray): Boolean
+
+    /**
+     * Shows the location puck at [lng], [lat], gliding there when [animated]. [accuracy] (metres) NaN or not positive:
+     * no accuracy circle; [heading] (degrees from north) NaN: no heading.
+     */
+    @JvmStatic external fun mapSetLocation(
+        map: Long, lng: Double, lat: Double, accuracy: Double, heading: Double, animated: Boolean,
+    )
+
+    /** Hides the location puck. */
+    @JvmStatic external fun mapClearLocation(map: Long)
+
+    /**
+     * How the puck looks. [floats]: dot r g b a, dot radius, ring r g b a, ring width, halo r g b a, halo width,
+     * accuracy fill r g b a, accuracy stroke r g b a, stroke width, heading r g b a, heading length, heading spread
+     * (sRGB 0–1 with straight alpha; dp; degrees). The icon names are null for Level's own dot and cone.
+     */
+    @JvmStatic external fun mapSetPuckStyle(map: Long, floats: FloatArray, dotIcon: String?, headingIcon: String?)
 
     /** The map presents through the compositor (Android 14+, Vulkan): its frames can go into the UI's. */
     @JvmStatic external fun mapCanSync(map: Long): Boolean
@@ -258,4 +287,27 @@ internal object Native {
 
     /** Waits for the frame [mapBeginHostFrame] started. Bits: 1 it's in the transaction, 2 the map wants more. */
     @JvmStatic external fun mapFinishHostFrame(map: Long): Int
+
+    // Runtime style editing (`android/style.rs`). Each edit returns null, or why it was refused (the style is then
+    // unchanged).
+
+    /** Adds a layer from JSONC below the layer [before] (null: on top). */
+    @JvmStatic external fun mapAddLayer(map: Long, json: String, before: String?): String?
+
+    @JvmStatic external fun mapRemoveLayer(map: Long, id: String): String?
+
+    /** Sets a layer property to [valueJson], the value as JSON text; `null` resets it to its default. */
+    @JvmStatic external fun mapSetLayerProperty(map: Long, layer: String, name: String, valueJson: String): String?
+
+    /** Sets a layer's filter from expression text; null or empty removes it. */
+    @JvmStatic external fun mapSetFilter(map: Long, layer: String, filter: String?): String?
+
+    /** Adds a source from JSONC. It loads nothing until a layer draws it. */
+    @JvmStatic external fun mapAddSource(map: Long, id: String, json: String): String?
+
+    /** Removes a source; layers that draw it must go first. */
+    @JvmStatic external fun mapRemoveSource(map: Long, id: String): String?
+
+    /** Replaces a GeoJSON source's data ([data]: GeoJSON text, UTF-8). Bad data comes as a `source_error` event. */
+    @JvmStatic external fun mapSetGeoJson(map: Long, source: String, data: ByteArray)
 }

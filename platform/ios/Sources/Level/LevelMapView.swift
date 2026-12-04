@@ -125,10 +125,97 @@ public struct LevelGestures: OptionSet, Sendable {
     public static let all: LevelGestures = [.standard, .pitch]
 }
 
-/// A tap or long press on the map: where in the view, and where on the map (nil above the horizon).
+/// A tap or long press on the map: where in the view, where on the map (nil above the horizon), and the `features`
+/// there of the style's `interactive` layers, topmost first.
 public struct LevelMapTap: Sendable {
     public let point: CGPoint
     public let coordinate: CLLocationCoordinate2D?
+    public let features: [LevelFeature]
+}
+
+/// A feature's id or property value, as in the map data.
+public enum LevelFeatureValue: Hashable, Sendable {
+    case string(String)
+    case int(Int64)
+    case double(Double)
+    case bool(Bool)
+    /// GeoJSON only.
+    case array([LevelFeatureValue])
+    /// GeoJSON only.
+    case object([String: LevelFeatureValue])
+    case null
+
+    /// The string, or nil if it's another kind of value.
+    public var stringValue: String? {
+        if case .string(let s) = self { s } else { nil }
+    }
+
+    /// The number (an `int` too), or nil if it's another kind of value.
+    public var doubleValue: Double? {
+        switch self {
+        case .int(let n): Double(n)
+        case .double(let n): n
+        default: nil
+        }
+    }
+
+    /// From `JSONSerialization`'s output.
+    init(json value: Any) {
+        switch value {
+        case let s as String:
+            self = .string(s)
+        case let n as NSNumber:
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                self = .bool(n.boolValue)
+            } else if CFNumberIsFloatType(n as CFNumber) {
+                self = .double(n.doubleValue)
+            } else {
+                self = .int(n.int64Value)
+            }
+        case let a as [Any]:
+            self = .array(a.map(LevelFeatureValue.init(json:)))
+        case let o as [String: Any]:
+            self = .object(o.mapValues(LevelFeatureValue.init(json:)))
+        default:
+            self = .null
+        }
+    }
+}
+
+/// A feature a map draws: from `LevelMapView.queryRenderedFeatures`, or under a tap in `LevelMapTap.features`.
+public struct LevelFeature: Hashable, Sendable {
+    /// A feature's geometry type.
+    public enum Geometry: Hashable, Sendable {
+        case point, line, polygon
+    }
+
+    /// The id of the style layer that draws it.
+    public let layer: String
+    /// Its source's id.
+    public let source: String
+    /// Its tile layer, for vector sources.
+    public let sourceLayer: String?
+    /// A vector tile feature's number, or a GeoJSON feature's `id` (or `promote_id` property) as in the data; nil when
+    /// it has none.
+    public let id: LevelFeatureValue?
+    public let geometry: Geometry
+    public let properties: [String: LevelFeatureValue]
+
+    /// Features as `json.rs` in `level-ffi` writes them.
+    static func list(json value: Any?) -> [LevelFeature] {
+        (value as? [[String: Any]] ?? []).compactMap { o in
+            guard let layer = o["layer"] as? String, let source = o["source"] as? String else { return nil }
+            let geometry: Geometry = switch o["geometry"] as? String {
+            case "point": .point
+            case "line": .line
+            default: .polygon
+            }
+            let id = o["id"].flatMap { $0 is NSNull ? nil : LevelFeatureValue(json: $0) }
+            let properties = (o["properties"] as? [String: Any] ?? [:]).mapValues(LevelFeatureValue.init(json:))
+            return LevelFeature(layer: layer, source: source, sourceLayer: o["source_layer"] as? String, id: id,
+                                geometry: geometry, properties: properties)
+        }
+    }
 }
 
 /// What a map draws: a style that ships with Level, or a Level Style document.
@@ -139,7 +226,7 @@ public enum LevelStyle: Equatable, Sendable {
     case json(String)
 }
 
-private let styleLogger = Logger(subsystem: "com.monogon.level", category: "style")
+let styleLogger = Logger(subsystem: "com.monogon.level", category: "style")
 
 /// A picture of a map, from `LevelMapView.snapshot(timeout:)`.
 public struct LevelSnapshot: @unchecked Sendable {
@@ -168,7 +255,9 @@ final class MapHandle: @unchecked Sendable {
 /// flings come from UIKit's recognisers and move the map through the engine, like every other platform.
 ///
 /// Camera calls apply at once: `camera`, `point(for:)` and `coordinate(for:)` see them straight away, and the map
-/// shows them in its next frame. Markers (`addMarker`, `addMarkerView`) put the app's own things on the map.
+/// shows them in its next frame. Markers (`addMarker`, `addMarkerView`) put the app's own things on the map, and
+/// `location` the user's location puck. `addLayer`, `setLayerProperty`, `setGeoJSON` and the rest edit the style at
+/// runtime.
 @MainActor
 public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
     override public class var layerClass: AnyClass { CAMetalLayer.self }
@@ -192,6 +281,23 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
     /// The SwiftUI markers this view shows, by their identity (see `LevelMap`).
     var items: [AnyHashable: ShownItem] = [:]
     weak var controller: LevelMapController?
+
+    /// How the location puck looks (see `setLocation(_:animated:)`): its colours and sizes, and the app's icons in
+    /// place of Level's dot and heading cone.
+    public var puckStyle = LevelPuckStyle() {
+        didSet { applyPuckStyle() }
+    }
+
+    /// The location as last set (see `location`).
+    var puckLocation: LevelLocation?
+    /// The puck's style as the engine has it.
+    var puckState: PuckStyleState?
+    /// Icons the puck's style uses, released when it changes.
+    var puckIcons: [MarkerIconKey] = []
+    /// A `LevelMap`'s content shows a puck.
+    var showsPuck = false
+    /// The sources and layers a `LevelMap`'s content put in the style.
+    var styleContent = StyleContent()
 
     /// Overrides the style's background colour when set.
     public var mapBackgroundColor: UIColor? {
@@ -343,6 +449,8 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
             }
         }
         applyTheme(animated: false)
+        // The new style has none of the content's sources and layers.
+        restoreStyleContent()
     }
 
     private func applyLanguage() {
@@ -487,8 +595,48 @@ public final class LevelMapView: UIView, UIGestureRecognizerDelegate {
     private static func tap(_ event: [String: Any]) -> LevelMapTap {
         let number = { (key: String) in (event[key] as? NSNumber)?.doubleValue }
         let point = CGPoint(x: number("x") ?? 0, y: number("y") ?? 0)
-        guard let lng = number("lng"), let lat = number("lat") else { return LevelMapTap(point: point, coordinate: nil) }
-        return LevelMapTap(point: point, coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lng))
+        let coordinate = number("lng").flatMap { lng in
+            number("lat").map { CLLocationCoordinate2D(latitude: $0, longitude: lng) }
+        }
+        return LevelMapTap(point: point, coordinate: coordinate, features: LevelFeature.list(json: event["features"]))
+    }
+
+    // MARK: Queries
+
+    /// The features the map draws within `radius` points of `point` now, topmost layer first: fills, lines and
+    /// circles as drawn, labels and icons where they're shown. Only `layers` (style layer ids) are searched when
+    /// given. Markers aren't features.
+    ///
+    /// It waits for the map's render thread, at most about a frame. Taps don't need it: `LevelMapTap.features` has the
+    /// interactive layers' features.
+    public func queryRenderedFeatures(at point: CGPoint, radius: CGFloat = 0, layers: [String]? = nil) -> [LevelFeature] {
+        query(layers) { lvl_map_query_point(handle.pointer, point.x, point.y, radius, $0, $1) }
+    }
+
+    /// Like `queryRenderedFeatures(at:radius:layers:)`, in `rect` of the view.
+    public func queryRenderedFeatures(in rect: CGRect, layers: [String]? = nil) -> [LevelFeature] {
+        query(layers) { lvl_map_query_box(handle.pointer, rect.minX, rect.minY, rect.maxX, rect.maxY, $0, $1) }
+    }
+
+    /// Runs `ask` with `layers` as C strings (null: every layer) and reads the features it returns.
+    private func query(
+        _ layers: [String]?,
+        _ ask: (UnsafePointer<UnsafePointer<CChar>?>?, Int) -> UnsafeMutablePointer<CChar>?
+    ) -> [LevelFeature] {
+        let result: UnsafeMutablePointer<CChar>?
+        if let layers {
+            guard !layers.isEmpty else { return [] }
+            let names = layers.map { strdup($0) }
+            defer { names.forEach { free($0) } }
+            let pointers = names.map { UnsafePointer($0) }
+            result = pointers.withUnsafeBufferPointer { ask($0.baseAddress, $0.count) }
+        } else {
+            result = ask(nil, 0)
+        }
+        guard let result else { return [] }
+        defer { lvl_string_free(result) }
+        let json = try? JSONSerialization.jsonObject(with: Data(String(cString: result).utf8))
+        return LevelFeature.list(json: json)
     }
 
     // MARK: Rendering

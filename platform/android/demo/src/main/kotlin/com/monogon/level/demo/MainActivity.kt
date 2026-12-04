@@ -25,6 +25,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -39,20 +40,40 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.monogon.level.Camera
 import com.monogon.level.CameraMove
+import com.monogon.level.GeoJsonSource
 import com.monogon.level.Level
 import com.monogon.level.LevelMap
 import com.monogon.level.LevelMapScope
 import com.monogon.level.LngLat
+import com.monogon.level.LocationPuck
 import com.monogon.level.Marker
 import com.monogon.level.MarkerIcon
 import com.monogon.level.MarkerView
+import com.monogon.level.StyleLayer
+import com.monogon.level.UserLocation
 import com.monogon.level.VectorIcon
 import com.monogon.level.VectorPath
 import com.monogon.level.rememberLevelMapState
 import com.monogon.level.rememberMarkerIcon
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlinx.coroutines.delay
 
 private val Portland = Camera(LngLat(-122.6765, 45.5231), 13.0)
 private val Seattle = Camera(LngLat(-122.3321, 47.6062), 12.0)
+
+/** Light rail stops downtown, as GeoJSON. */
+private const val STOPS = """{ "type": "FeatureCollection", "features": [
+  { "type": "Feature", "properties": { "name": "Pioneer Square" }, "geometry": { "type": "Point", "coordinates": [-122.6790, 45.5189] } },
+  { "type": "Feature", "properties": { "name": "Galleria" }, "geometry": { "type": "Point", "coordinates": [-122.6812, 45.5220] } },
+  { "type": "Feature", "properties": { "name": "Old Town" }, "geometry": { "type": "Point", "coordinates": [-122.6734, 45.5245] } },
+  { "type": "Feature", "properties": { "name": "Rose Quarter" }, "geometry": { "type": "Point", "coordinates": [-122.6668, 45.5306] } },
+  { "type": "Feature", "properties": { "name": "Convention Center" }, "geometry": { "type": "Point", "coordinates": [-122.6628, 45.5287] } }
+] }"""
+
+/** The stops as dots. */
+private const val STOPS_LAYER = """{ "id": "stops", "type": "circle", "source": "stops",
+  "radius": 7, "color": "#e8590c", "stroke_width": 2, "stroke_color": "#ffffff" }"""
 
 /** A pin, drawn by the engine from path data: tinted by the app, not by Level. */
 private val Pin = MarkerIcon.Vector(
@@ -82,16 +103,26 @@ class MainActivity : ComponentActivity() {
                     val state = rememberLevelMapState(Portland)
                     val dropped = remember { mutableStateListOf<LngLat>() }
                     var selected by remember { mutableStateOf<String?>(null) }
+                    var blueWater by remember { mutableStateOf(false) }
+                    var buildings by remember { mutableStateOf(true) }
+                    var stops by remember { mutableStateOf(false) }
                     LevelMap(
                         Modifier.fillMaxSize(),
                         state,
                         theme = if (isSystemInDarkTheme()) "dark" else null,
                         onLongClick = { click -> click.point?.let { dropped += it } },
-                        onClick = { selected = null },
+                        // A tap on a place's name selects it (Level Light's place names are interactive).
+                        onClick = { click -> selected = click.features.firstOrNull()?.properties?.get("name") as? String },
                     ) {
+                        LocationPuck(rememberSimulatedLocation())
                         Places(selected, onSelect = { selected = it })
                         for (point in dropped) {
                             Marker(point, Pin, anchor = Offset(0.5f, 1f), onClick = { dropped -= point })
+                        }
+                        // GeoJSON drawn by the style, below the labels.
+                        if (stops) {
+                            GeoJsonSource("stops", STOPS)
+                            StyleLayer(STOPS_LAYER, before = "street-names")
                         }
                     }
                     Column(
@@ -105,8 +136,25 @@ class MainActivity : ComponentActivity() {
                                 onClick = { if (dropped.isNotEmpty()) state.fit(dropped, 48.dp, CameraMove.Ease) },
                             ) { Text("Fit pins") }
                         }
+                        // The style, edited at runtime: a paint colour fades, a hidden layer just stops drawing.
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = {
+                                blueWater = !blueWater
+                                state.setLayerProperty("water", "color", if (blueWater) "#6fa8dc" else "@water")
+                            }) { Text(if (blueWater) "Grey water" else "Blue water") }
+                            FilledTonalButton(onClick = {
+                                buildings = !buildings
+                                state.setLayerProperty("building", "visible", buildings)
+                            }) { Text(if (buildings) "Hide buildings" else "Show buildings") }
+                            FilledTonalButton(onClick = { stops = !stops }) {
+                                Text(if (stops) "Hide stops" else "Stops")
+                            }
+                        }
                         Text(
-                            "Level ${Level.version} · ${selected ?: "long-press to drop a pin"}",
+                            "Level ${Level.version} · ${selected ?: "tap a place, long-press to drop a pin"}",
+                            Modifier.background(Color.White.copy(alpha = 0.9f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            color = Color(0xFF1B1B1F),
                             style = MaterialTheme.typography.labelMedium,
                         )
                     }
@@ -167,6 +215,31 @@ private fun LevelMapScope.Places(selected: String?, onSelect: (String) -> Unit) 
             collisionPriority = (bridges.size - index).toFloat(),
             onClick = { onSelect("${bridge.first} Bridge") },
         )
+    }
+}
+
+/**
+ * A ride round downtown Portland, one fix a second, standing in for the device's location so the demo needs no
+ * permission: a circle of 150 m, clockwise, heading along it, the accuracy wandering between 5 and 25 m. The puck
+ * glides from fix to fix.
+ */
+@Composable
+private fun rememberSimulatedLocation(): UserLocation {
+    var step by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            step++
+        }
+    }
+    return remember(step) {
+        val angle = step * 3.0
+        val radians = Math.toRadians(angle)
+        val metresPerDegree = 111_320.0
+        val centre = Portland.center
+        val lat = centre.lat + 150.0 * cos(radians) / metresPerDegree
+        val lng = centre.lng + 150.0 * sin(radians) / (metresPerDegree * cos(Math.toRadians(centre.lat)))
+        UserLocation(LngLat(lng, lat), accuracy = 15.0 + 10.0 * sin(step / 5.0), heading = angle + 90.0)
     }
 }
 

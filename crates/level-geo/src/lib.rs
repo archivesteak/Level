@@ -81,5 +81,5 @@ pub use tile::{TileId, WrappedTileId};
 pub use transform::{FIELD_OF_VIEW_DEG, MAX_DISTANCE_RATIO, Transform};
 pub use velocity::{VELOCITY_HORIZON_NS, VELOCITY_MAX_SAMPLES, VELOCITY_STOP_GAP_NS, VelocityTracker};
 
-/// Re-exported so callers can name the vector type used throughout the API.
-pub use glam::DVec2;
+/// Re-exported so callers can name the vector and matrix types used throughout the API.
+pub use glam::{DMat3, DVec2, DVec3};

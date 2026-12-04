@@ -1,15 +1,19 @@
 package com.monogon.level
 
+import android.util.Log
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
 import com.monogon.level.internal.Native
+import org.json.JSONArray
 
 /** A point on Earth, in degrees. */
 data class LngLat(val lng: Double, val lat: Double)
@@ -205,6 +209,36 @@ class LevelMapState(initialCamera: Camera) {
             return LngLatBounds(point[0], point[1], point[2], point[3])
         }
 
+    /**
+     * The features the map draws within [radius] of [offset] (dp from the map's top-left) now, topmost layer first:
+     * fills, lines and circles as drawn, labels and icons where they're shown. Only [layers] (style layer ids) are
+     * searched when given. Empty before the map is on screen. Markers aren't features.
+     *
+     * It waits for the map's render thread, at most about a frame. Taps don't need it: [MapClick.features] has the
+     * interactive layers' features.
+     */
+    fun queryRenderedFeatures(offset: DpOffset, radius: Dp = 0.dp, layers: List<String>? = null): List<MapFeature> {
+        val handle = handle.takeIf { it != 0L } ?: return emptyList()
+        val x = offset.x.value.toDouble()
+        val y = offset.y.value.toDouble()
+        val json = Native.mapQueryPoint(handle, x, y, radius.value.toDouble(), layers?.toTypedArray())
+        return mapFeatures(JSONArray(json))
+    }
+
+    /** Like the other [queryRenderedFeatures], in [rect] (dp from the map's top-left). */
+    fun queryRenderedFeatures(rect: DpRect, layers: List<String>? = null): List<MapFeature> {
+        val handle = handle.takeIf { it != 0L } ?: return emptyList()
+        val json = Native.mapQueryBox(
+            handle,
+            rect.left.value.toDouble(),
+            rect.top.value.toDouble(),
+            rect.right.value.toDouble(),
+            rect.bottom.value.toDouble(),
+            layers?.toTypedArray(),
+        )
+        return mapFeatures(JSONArray(json))
+    }
+
     /** Runs [block] on the map now, or once it's on screen. */
     private fun call(block: (Long) -> Unit) {
         val handle = handle
@@ -240,6 +274,106 @@ class LevelMapState(initialCamera: Camera) {
                 isMoving = false
                 refresh()
             }
+        }
+    }
+
+    // Runtime style editing (Level's `docs/STYLE.md` §13).
+    //
+    // Edits change the style the map shows now, redoing as little as they need: a paint value fades to its new value
+    // with no tile work, and a layout change rebuilds that layer alone while the old version keeps drawing. A new
+    // style (the map's `style` changing) drops them; content composables such as [GeoJsonSource] and [StyleLayer] apply
+    // theirs again. Edits made before the map shows its style apply once it does, and their errors are then logged.
+
+    /** Counts the styles the map has shown, so content that edits the style knows to edit it again. 0 before any. */
+    internal var styleGeneration: Int by mutableIntStateOf(0)
+        private set
+
+    /** The map whose style edits apply to at once: the one on screen, once it shows its style. */
+    private var styleHandle: Long = 0L
+    private val pendingEdits = ArrayList<(Long) -> Unit>()
+
+    /** The map [map] shows a new style: edits made before apply now. */
+    internal fun styleShown(map: Long) {
+        styleHandle = map
+        styleGeneration++
+        val edits = pendingEdits.toList()
+        pendingEdits.clear()
+        edits.forEach { it(map) }
+    }
+
+    /**
+     * Adds a layer from JSONC: a layer object as in a style's `layers` (see Level's `docs/STYLE.md`). It goes below the
+     * layer [before], or on top. The tiles in view build it alone.
+     *
+     * @throws IllegalArgumentException when the layer is invalid, its id is taken or [before] isn't a layer. The style
+     * is then unchanged.
+     */
+    fun addLayer(json: String, before: String? = null) = edit { Native.mapAddLayer(it, json, before) }
+
+    /**
+     * Removes the layer [id]. Nothing is rebuilt.
+     *
+     * @throws IllegalArgumentException when there's no such layer.
+     */
+    fun removeLayer(id: String) = edit { Native.mapRemoveLayer(it, id) }
+
+    /**
+     * Sets the property [name] of layer [layer] (any layer key but `id`, `type` and `source`; nested keys use dots, as
+     * in `text_background.radius`) to [value]: a number, a boolean, a string (a colour such as `"#ff0000"`, or an
+     * expression such as `"get('lanes') * 2"`), a Compose `Color`, a list, or null to reset it to its default. A paint
+     * value fades from the old one over the layer's `transition`; other changes rebuild the layer alone.
+     *
+     * @throws IllegalArgumentException when the layer doesn't exist, it has no such property, or the value is invalid
+     * for it.
+     */
+    fun setLayerProperty(layer: String, name: String, value: Any?) {
+        val json = styleValueJson(value)
+        edit { Native.mapSetLayerProperty(it, layer, name, json) }
+    }
+
+    /**
+     * Sets the filter of layer [layer] from expression text, such as `class == 'park'`; null or empty removes it.
+     *
+     * @throws IllegalArgumentException when the layer doesn't exist or is a background, or the filter is invalid.
+     */
+    fun setFilter(layer: String, filter: String?) = edit { Native.mapSetFilter(it, layer, filter) }
+
+    /**
+     * Adds the source [id] from JSONC: a source object as in a style's `sources` (vector tiles, or GeoJSON). It loads
+     * nothing until a layer draws it.
+     *
+     * @throws IllegalArgumentException when the id is taken or the source is invalid.
+     */
+    fun addSource(id: String, json: String) = edit { Native.mapAddSource(it, id, json) }
+
+    /**
+     * Removes the source [id], and its tiles.
+     *
+     * @throws IllegalArgumentException when there's no such source, or layers still draw it.
+     */
+    fun removeSource(id: String) = edit { Native.mapRemoveSource(it, id) }
+
+    /**
+     * Replaces the data of the GeoJSON source [source] with [json] (a FeatureCollection, a Feature or a geometry). It's
+     * parsed on a worker, and the map shows the old data until the new data's tiles are ready. Bad data, or a source
+     * the style doesn't have, is logged, and the old data keeps showing.
+     */
+    fun setGeoJson(source: String, json: String) = setGeoJson(source, json.encodeToByteArray())
+
+    /** [setGeoJson] with GeoJSON text as UTF-8 bytes (as read from a file or the network). */
+    fun setGeoJson(source: String, data: ByteArray) = edit {
+        Native.mapSetGeoJson(it, source, data)
+        null
+    }
+
+    /** Runs [block] (which returns null or an error) on the map now if it shows its style, or once it does. */
+    private fun edit(block: (Long) -> String?) {
+        val handle = handle
+        if (handle != 0L && handle == styleHandle) {
+            val error = block(handle)
+            require(error == null) { error.orEmpty() }
+        } else {
+            pendingEdits += { map -> block(map)?.let { Log.e("Level", "style edit not made:\n$it") } }
         }
     }
 }

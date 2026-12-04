@@ -11,13 +11,15 @@
 //! **Order.**
 //!
 //! 1. Box shadows, all of them, then the boxes, so a box covers its own shadow and its neighbours'.
-//! 2. Halos of every batch on an SDF page (glyphs and SDF icons), in batch order.
-//! 3. Fills of every batch in batch order: SDF glyphs and icons in their colour, colour icons sampled and multiplied by
-//!    theirs.
+//! 2. Halos of every batch below the puck (the labels) on an SDF page (glyphs and SDF icons), in batch order.
+//! 3. Fills of those batches in batch order: SDF glyphs and icons in their colour, colour icons sampled and multiplied
+//!    by theirs.
+//! 4. The location puck, its parts bottom first ([`puck`](crate::puck)).
+//! 5. Halos, then fills, of the batches above the puck (the app's markers).
 //!
 //! Drawing all halos before any fill (PLAN §4.6) keeps a halo from covering a neighbouring glyph's fill, however the
 //! quads overlap. Each batch is one instanced draw per pass (so two per SDF page, one per colour page), and batches
-//! next to each other on the same page and in the instance buffer merge into one.
+//! next to each other on the same page, in the instance buffer and on the same side of the puck merge into one.
 //!
 //! **SDF shading.** Glyph and SDF-icon pages hold `level_text`'s encoding: a texel value `v` (0‥1) is the signed
 //! distance `(0.75 − v) · 8` texels from the outline, positive outside, which reaches 0 at 6 texels outside and 1 at 2
@@ -79,9 +81,9 @@
 //! GLES, `level_text`'s largest page). `queue.write_texture` takes tightly packed rows on every backend: wgpu restages
 //! them to the copy alignment, and its GLES backend unpacks with an alignment of 1.
 //!
-//! **Cost.** Per frame, one write of the instances (boxes, then quads) into one buffer per renderer that only grows
-//! (geometrically), and a 16-byte uniform write; no GPU objects are created in steady state. Encoding is a few state
-//! changes and one draw per batch per pass.
+//! **Cost.** Per frame, one write of the instances (boxes, quads, then the puck's icons and shapes) into one buffer per
+//! renderer that only grows (geometrically), and a 16-byte uniform write; no GPU objects are created in steady state.
+//! Encoding is a few state changes and one draw per batch per pass.
 //!
 //! [`TileIndex`]: crate::TileIndex
 
@@ -94,6 +96,7 @@ use level_text::AtlasUpload;
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, GpuContext};
+use crate::puck::{PUCK_BYTES, PuckPart, PuckShape};
 
 /// One glyph or icon on screen: 32 bytes.
 #[repr(C)]
@@ -229,6 +232,10 @@ pub struct SymbolFrame<'a> {
     pub quads: &'a [QuadInstance],
     /// Runs of `quads` by page, bottom to top.
     pub batches: &'a [QuadBatch],
+    /// How many of `batches` (the labels) are drawn below the puck; the rest (the app's markers) are drawn above it.
+    pub below_puck: usize,
+    /// The location puck, bottom first (see [`puck`](crate::puck)). Empty draws none.
+    pub puck: &'a [PuckPart],
 }
 
 /// Texels to write into an atlas page (the icon atlases' uploads; glyph uploads go through
@@ -517,6 +524,8 @@ pub(crate) struct SymbolPipelines {
     halo: wgpu::RenderPipeline,
     sdf: wgpu::RenderPipeline,
     icon: wgpu::RenderPipeline,
+    /// The location puck's shapes.
+    puck: wgpu::RenderPipeline,
 }
 
 impl SymbolPipelines {
@@ -594,6 +603,7 @@ impl SymbolPipelines {
             halo: pipeline("level symbol halo", &quad_layout, ("vs_halo", "fs_halo"), true),
             sdf: pipeline("level symbol sdf", &quad_layout, ("vs_quad", "fs_sdf"), true),
             icon: pipeline("level symbol icon", &quad_layout, ("vs_quad", "fs_icon"), true),
+            puck: crate::puck::pipeline(ctx, format, &globals_layout),
             globals_layout,
         }
     }
@@ -614,18 +624,29 @@ struct Run {
     instances: Range<u32>,
 }
 
+/// A part of the puck as drawn: a shape, or an icon on its page, and where its instance is in the buffer (bytes).
+#[derive(Clone, Copy, Debug)]
+enum PuckDraw {
+    Shape(u64),
+    Icon(AtlasPage, u64),
+}
+
 /// Per-map symbol state: the instance buffer and uniforms, and this frame's runs. Part of
 /// [`MapRenderer`](crate::MapRenderer).
 #[derive(Debug)]
 pub(crate) struct SymbolRenderer {
     globals: wgpu::Buffer,
     group: wgpu::BindGroup,
-    /// Boxes, then quads; grows geometrically.
+    /// Boxes, quads, then the puck's icons and shapes; grows geometrically.
     instances: Option<wgpu::Buffer>,
     /// This frame's boxes (at the start of `instances`), where its quads start, and its runs of quads.
     boxes: u32,
     quad_base: u64,
     runs: Vec<Run>,
+    /// How many of `runs` are below the puck.
+    runs_below: usize,
+    /// The puck's parts, bottom first.
+    puck: Vec<PuckDraw>,
 }
 
 impl SymbolRenderer {
@@ -641,33 +662,62 @@ impl SymbolRenderer {
             layout: &pipelines.globals_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
         });
-        Self { globals, group, instances: None, boxes: 0, quad_base: 0, runs: Vec::new() }
+        Self {
+            globals,
+            group,
+            instances: None,
+            boxes: 0,
+            quad_base: 0,
+            runs: Vec::new(),
+            runs_below: 0,
+            puck: Vec::new(),
+        }
     }
 
-    /// Sorts out what `frame` draws and writes its instances and uniforms, before the pass.
-    pub(crate) fn prepare(&mut self, ctx: &GpuContext, frame: Option<&SymbolFrame>, pixel_ratio: f32) {
-        self.boxes = 0;
-        self.runs.clear();
-        let Some(frame) = frame else { return };
-        let [width, height] = frame.viewport;
-        if !(width > 0.0 && height > 0.0 && pixel_ratio > 0.0 && width.is_finite() && height.is_finite()) {
-            return;
-        }
-        let quad_count = frame.quads.len().min(u32::MAX as usize) as u32;
-        for batch in frame.batches {
+    /// Adds the valid `batches` to the runs, merging each with the run before it where it can, but not with runs
+    /// before `first` (the other side of the puck).
+    fn add_runs(&mut self, batches: &[QuadBatch], first: usize, quad_count: u32, atlases: &SymbolAtlases) {
+        for batch in batches {
             let instances = batch.instances.start.min(quad_count)..batch.instances.end.min(quad_count);
-            if instances.is_empty() || frame.atlases.page(batch.atlas).is_none() {
+            if instances.is_empty() || atlases.page(batch.atlas).is_none() {
                 continue;
             }
-            match self.runs.last_mut() {
+            match self.runs[first..].last_mut() {
                 Some(run) if run.atlas == batch.atlas && run.instances.end == instances.start => {
                     run.instances.end = instances.end;
                 }
                 _ => self.runs.push(Run { atlas: batch.atlas, instances }),
             }
         }
+    }
+
+    /// Sorts out what `frame` draws and writes its instances and uniforms, before the pass.
+    pub(crate) fn prepare(&mut self, ctx: &GpuContext, frame: Option<&SymbolFrame>, pixel_ratio: f32) {
+        self.boxes = 0;
+        self.runs.clear();
+        self.runs_below = 0;
+        self.puck.clear();
+        let Some(frame) = frame else { return };
+        let [width, height] = frame.viewport;
+        if !(width > 0.0 && height > 0.0 && pixel_ratio > 0.0 && width.is_finite() && height.is_finite()) {
+            return;
+        }
+        let quad_count = frame.quads.len().min(u32::MAX as usize) as u32;
+        let (below, above) = frame.batches.split_at(frame.below_puck.min(frame.batches.len()));
+        self.add_runs(below, 0, quad_count, frame.atlases);
+        self.runs_below = self.runs.len();
+        self.add_runs(above, self.runs_below, quad_count, frame.atlases);
         self.boxes = frame.boxes.len().min(u32::MAX as usize) as u32;
-        if self.boxes == 0 && self.runs.is_empty() {
+        let mut puck_quads: Vec<QuadInstance> = Vec::new();
+        let mut puck_shapes: Vec<PuckShape> = Vec::new();
+        for part in frame.puck {
+            match *part {
+                PuckPart::Shape(shape) => puck_shapes.push(shape),
+                PuckPart::Icon { atlas, quad } if frame.atlases.page(atlas).is_some() => puck_quads.push(quad),
+                PuckPart::Icon { .. } => {}
+            }
+        }
+        if self.boxes == 0 && self.runs.is_empty() && puck_quads.is_empty() && puck_shapes.is_empty() {
             return;
         }
 
@@ -675,9 +725,25 @@ impl SymbolRenderer {
         ctx.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         let boxes: &[u8] = bytemuck::cast_slice(&frame.boxes[..self.boxes as usize]);
         let quads: &[u8] = if self.runs.is_empty() { &[] } else { bytemuck::cast_slice(frame.quads) };
-        // Both strides are multiples of 16, so the quads start aligned for vertex buffers and buffer writes.
+        // Every stride is a multiple of 16, so each part starts aligned for vertex buffers and buffer writes.
         self.quad_base = boxes.len() as u64;
-        let needed = self.quad_base + quads.len() as u64;
+        let puck_quad_base = self.quad_base + quads.len() as u64;
+        let puck_shape_base = puck_quad_base + (puck_quads.len() as u64) * QUAD_BYTES;
+        let (mut next_quad, mut next_shape) = (puck_quad_base, puck_shape_base);
+        for part in frame.puck {
+            match *part {
+                PuckPart::Shape(_) => {
+                    self.puck.push(PuckDraw::Shape(next_shape));
+                    next_shape += PUCK_BYTES;
+                }
+                PuckPart::Icon { atlas, .. } if frame.atlases.page(atlas).is_some() => {
+                    self.puck.push(PuckDraw::Icon(atlas, next_quad));
+                    next_quad += QUAD_BYTES;
+                }
+                PuckPart::Icon { .. } => {}
+            }
+        }
+        let needed = next_shape;
         if self.instances.as_ref().is_none_or(|buffer| buffer.size() < needed) {
             self.instances = Some(ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("level symbol instances"),
@@ -687,18 +753,23 @@ impl SymbolRenderer {
             }));
         }
         let buffer = self.instances.as_ref().expect("ensured above");
-        if !boxes.is_empty() {
-            ctx.queue.write_buffer(buffer, 0, boxes);
-        }
-        if !quads.is_empty() {
-            ctx.queue.write_buffer(buffer, self.quad_base, quads);
+        for (offset, bytes) in [
+            (0, boxes),
+            (self.quad_base, quads),
+            (puck_quad_base, bytemuck::cast_slice(&puck_quads)),
+            (puck_shape_base, bytemuck::cast_slice(&puck_shapes)),
+        ] {
+            if !bytes.is_empty() {
+                ctx.queue.write_buffer(buffer, offset, bytes);
+            }
         }
     }
 
-    /// Draws what [`prepare`](Self::prepare) set up: box shadows, boxes, halos, then fills.
+    /// Draws what [`prepare`](Self::prepare) set up: box shadows, boxes, the labels' halos and fills, the puck, then
+    /// the markers' halos and fills.
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, pipelines: &SymbolPipelines, atlases: &SymbolAtlases) {
         let Some(buffer) = &self.instances else { return };
-        if self.boxes == 0 && self.runs.is_empty() {
+        if self.boxes == 0 && self.runs.is_empty() && self.puck.is_empty() {
             return;
         }
         pass.set_bind_group(0, &self.group, &[]);
@@ -709,9 +780,37 @@ impl SymbolRenderer {
             pass.set_pipeline(&pipelines.boxes);
             pass.draw(0..4, 0..self.boxes);
         }
-        let halos = self.runs.iter().filter(|run| run.atlas.is_sdf()).map(|run| (run, &pipelines.halo));
-        let fills =
-            self.runs.iter().map(|run| (run, if run.atlas.is_sdf() { &pipelines.sdf } else { &pipelines.icon }));
+        let (below, above) = self.runs.split_at(self.runs_below);
+        self.draw_runs(pass, below, pipelines, atlases, buffer);
+        for part in &self.puck {
+            match *part {
+                PuckDraw::Shape(offset) => {
+                    pass.set_pipeline(&pipelines.puck);
+                    pass.set_vertex_buffer(0, buffer.slice(offset..offset + PUCK_BYTES));
+                }
+                PuckDraw::Icon(atlas, offset) => {
+                    let Some(page) = atlases.page(atlas) else { continue };
+                    pass.set_pipeline(if atlas.is_sdf() { &pipelines.sdf } else { &pipelines.icon });
+                    pass.set_bind_group(1, &page.group, &[]);
+                    pass.set_vertex_buffer(0, buffer.slice(offset..offset + QUAD_BYTES));
+                }
+            }
+            pass.draw(0..4, 0..1);
+        }
+        self.draw_runs(pass, above, pipelines, atlases, buffer);
+    }
+
+    /// Draws `runs`: the halos of those on SDF pages, then every fill.
+    fn draw_runs(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        runs: &[Run],
+        pipelines: &SymbolPipelines,
+        atlases: &SymbolAtlases,
+        buffer: &wgpu::Buffer,
+    ) {
+        let halos = runs.iter().filter(|run| run.atlas.is_sdf()).map(|run| (run, &pipelines.halo));
+        let fills = runs.iter().map(|run| (run, if run.atlas.is_sdf() { &pipelines.sdf } else { &pipelines.icon }));
         let mut pipeline: Option<&wgpu::RenderPipeline> = None;
         let mut bound: Option<AtlasPage> = None;
         for (run, next) in halos.chain(fills) {

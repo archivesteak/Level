@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use level_core::bucket::{BuildSpec, Builder, EXTENT, TileBuckets};
-use level_core::symbol::{SymbolLine, SymbolResources, SymbolText, TILE_PX, lock_atlas};
+use level_core::symbol::{SymbolLine, SymbolResources, SymbolText, TILE_PX, TileSymbols, lock_atlas};
 use level_style::Style;
 use level_text::{Anchor, FontLibrary, IconBitmap, IconId, SDF_BUFFER, SDF_PX_PER_EM, VectorIcon, VectorPath};
 
@@ -178,6 +178,72 @@ fn glyphs_are_pinned_while_the_tile_lives() {
     // Unpinned, they can go once no longer used.
     atlas.next_epoch();
     assert!(atlas.evict_unused() >= keys.len());
+}
+
+/// Each symbol with everything it refers to, for comparing symbols of different builds.
+fn resolved(symbols: &TileSymbols) -> Vec<String> {
+    let glyphs = |r: &std::ops::Range<u32>| {
+        symbols.glyphs[r.start as usize..r.end as usize].iter().map(|g| (g.rect_em, g.atlas)).collect::<Vec<_>>()
+    };
+    symbols
+        .symbols
+        .iter()
+        .map(|s| {
+            let text = match &s.text {
+                Some(SymbolText::Point { variants }) => format!(
+                    "{:?}",
+                    symbols.variants[variants.start as usize..variants.end as usize]
+                        .iter()
+                        .map(|v| (v.anchor, v.bounds_em, glyphs(&v.glyphs)))
+                        .collect::<Vec<_>>()
+                ),
+                Some(SymbolText::Line { glyphs: range, width_em }) => format!("{width_em} {:?}", glyphs(range)),
+                None => String::new(),
+            };
+            let line = s.line.as_ref().map(|l| (&symbols.paths[l.path.start as usize..l.path.end as usize], l.segment));
+            let values = s.values.map(|i| &symbols.values[i as usize]);
+            format!("{} {} {:?} {} {text} {line:?} {values:?} {:?}", s.layer, s.key, s.anchor, s.feature, s.icon)
+        })
+        .collect()
+}
+
+#[test]
+fn a_layer_rebuild_replaces_just_its_symbols() {
+    let resources = resources();
+    let layers = |transform: &str| {
+        format!(
+            r#"{STREETS}, {{ "id": "pois", "type": "symbol", "source": "omt", "source_layer": "poi", "text": "name",
+                "text_transform": "{transform}", "text_color": "class == 'cafe' ? @water : @ink" }}"#
+        )
+    };
+    let before = build(&spec(&layers("none"), &resources), &downtown(), 14, 14.0);
+    let edited = spec(&layers("uppercase"), &resources);
+    let fresh = build(&edited, &downtown(), 14, 14.0);
+    // What a layout edit of `pois` (layer 1) builds: that layer alone.
+    let mut only_pois = edited.clone();
+    only_pois.layers.retain(|layer| layer.layer == 1);
+    let patch = build(&only_pois, &downtown(), 14, 14.0);
+    assert!(!patch.symbols.is_empty() && patch.symbols.symbols.iter().all(|s| s.layer == 1));
+    assert_ne!(resolved(&before.symbols), resolved(&fresh.symbols), "the edit changes the labels");
+
+    let merged = before.symbols.replace_layers(&[1], &patch.symbols);
+    assert_eq!(resolved(&merged), resolved(&fresh.symbols), "the same labels as the edited style's");
+    let referenced = merged.glyphs.len() + merged.variants.len() + merged.paths.len() + merged.values.len();
+    let fresh_total = fresh.symbols.glyphs.len()
+        + fresh.symbols.variants.len()
+        + fresh.symbols.paths.len()
+        + fresh.symbols.values.len();
+    assert!(referenced <= fresh_total, "nothing of the replaced labels is kept: {referenced} > {fresh_total}");
+
+    // The merged labels keep their glyphs pinned after the builds they came from are gone, and let go when dropped.
+    let keys = merged.pins.keys().to_vec();
+    assert!(keys.len() > 20);
+    let unique: std::collections::HashSet<_> = keys.iter().collect();
+    assert_eq!(unique.len(), keys.len(), "each glyph pinned once");
+    drop((before, fresh, patch));
+    assert!(keys.iter().all(|&k| lock_atlas(&resources.glyphs).pin_count(k) == 1));
+    drop(merged);
+    assert!(keys.iter().all(|&k| lock_atlas(&resources.glyphs).pin_count(k) == 0));
 }
 
 #[test]

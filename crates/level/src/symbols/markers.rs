@@ -18,8 +18,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::{Output, color_bytes};
 use crate::markers::{Marker, MarkerContent, MarkerId, rotate_around};
 
-/// Where marker quads sort among the frame's quads: above every label.
-const MARKER_ORDER: u64 = 1 << 63;
+/// Where marker quads sort among the frame's quads: above every label (and the puck, drawn between them).
+pub(super) const MARKER_ORDER: u64 = 1 << 63;
 
 /// The map's markers for a frame.
 #[derive(Clone, Copy, Debug, Default)]

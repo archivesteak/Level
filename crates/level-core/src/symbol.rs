@@ -42,7 +42,7 @@ use level_text::{
     Justify, LineLabelShape, PointLayoutOptions, SDF_PX_PER_EM, ShapeOptions, Shaper, TextLayout, TextTransform,
     builtin,
 };
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use crate::bucket::{BuildSpec, Builder, EXTENT, LayerBuild, MvtFeature, Sampler, TileBuckets};
 
@@ -209,6 +209,90 @@ impl TileSymbols {
     pub fn is_empty(&self) -> bool {
         self.symbols.is_empty()
     }
+
+    /// These symbols with those of the style layers `layers` replaced by `patch`'s, a build of only those layers for
+    /// the same tile (a runtime layout edit rebuilds one layer, not the tile). The result holds just what its symbols
+    /// use, and pins the glyphs of both while it lives.
+    pub fn replace_layers(&self, layers: &[u32], patch: &TileSymbols) -> TileSymbols {
+        let mut out = TileSymbols::default();
+        let mut copy = SymbolCopy::default();
+        for symbol in self.symbols.iter().filter(|s| !layers.contains(&s.layer)) {
+            copy.push(&mut out, self, symbol);
+        }
+        let mut copy = SymbolCopy::default();
+        for symbol in &patch.symbols {
+            copy.push(&mut out, patch, symbol);
+        }
+        // By layer again, keeping feature order within each.
+        out.symbols.sort_by_key(|symbol| symbol.layer);
+        out.pins = self.pins.union(&patch.pins);
+        out
+    }
+}
+
+/// Copies symbols from one [`TileSymbols`] into another, with what they refer to. Symbols of one feature share their
+/// glyphs, paths and values, and still do in the copy.
+#[derive(Default)]
+struct SymbolCopy {
+    glyphs: FxHashMap<(u32, u32), Range<u32>>,
+    variants: FxHashMap<(u32, u32), Range<u32>>,
+    paths: FxHashMap<(u32, u32), Range<u32>>,
+    values: FxHashMap<u32, u32>,
+}
+
+impl SymbolCopy {
+    fn push(&mut self, out: &mut TileSymbols, from: &TileSymbols, symbol: &Symbol) {
+        let mut symbol = symbol.clone();
+        if let Some(line) = &mut symbol.line {
+            line.path = copy_range(&mut self.paths, &mut out.paths, &from.paths, &line.path);
+        }
+        match &mut symbol.text {
+            Some(SymbolText::Point { variants }) => {
+                let key = (variants.start, variants.end);
+                *variants = match self.variants.get(&key) {
+                    Some(range) => range.clone(),
+                    None => {
+                        let start = out.variants.len() as u32;
+                        for variant in &from.variants[variants.start as usize..variants.end as usize] {
+                            let glyphs = copy_range(&mut self.glyphs, &mut out.glyphs, &from.glyphs, &variant.glyphs);
+                            out.variants.push(TextVariant { glyphs, ..variant.clone() });
+                        }
+                        let range = start..out.variants.len() as u32;
+                        self.variants.insert(key, range.clone());
+                        range
+                    }
+                };
+            }
+            Some(SymbolText::Line { glyphs, .. }) => {
+                *glyphs = copy_range(&mut self.glyphs, &mut out.glyphs, &from.glyphs, glyphs);
+            }
+            None => {}
+        }
+        if let Some(index) = &mut symbol.values {
+            *index = *self.values.entry(*index).or_insert_with(|| {
+                out.values.push(from.values[*index as usize].clone());
+                out.values.len() as u32 - 1
+            });
+        }
+        out.symbols.push(symbol);
+    }
+}
+
+/// Copies `range` of `from` to the end of `to`, once: the range in `to`.
+fn copy_range<T: Clone>(
+    copied: &mut FxHashMap<(u32, u32), Range<u32>>,
+    to: &mut Vec<T>,
+    from: &[T],
+    range: &Range<u32>,
+) -> Range<u32> {
+    copied
+        .entry((range.start, range.end))
+        .or_insert_with(|| {
+            let start = to.len() as u32;
+            to.extend_from_slice(&from[range.start as usize..range.end as usize]);
+            start..to.len() as u32
+        })
+        .clone()
 }
 
 /// One label at one anchor: text, an icon, or both.
@@ -354,6 +438,21 @@ impl GlyphPins {
     /// The glyphs pinned.
     pub fn keys(&self) -> &[GlyphKey] {
         &self.keys
+    }
+
+    /// New pins on the glyphs of both, each glyph once.
+    fn union(&self, other: &GlyphPins) -> GlyphPins {
+        let Some(atlas) = self.atlas.clone().or_else(|| other.atlas.clone()) else { return GlyphPins::default() };
+        let mut seen: FxHashSet<GlyphKey> = FxHashSet::default();
+        let mut keys = Vec::with_capacity(self.keys.len() + other.keys.len());
+        let mut locked = lock_atlas(&atlas);
+        for &key in self.keys.iter().chain(&other.keys) {
+            if seen.insert(key) && locked.pin(key) {
+                keys.push(key);
+            }
+        }
+        drop(locked);
+        GlyphPins { atlas: Some(atlas), keys }
     }
 }
 

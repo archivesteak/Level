@@ -11,7 +11,8 @@
 //!    MVT buffer) lands only where that tile won the prepass. A circle layer draws the same way, but unclipped (see
 //!    **Circles** below).
 //! 3. **Symbols** ([`Frame::symbols`]): text background boxes, glyphs and icons, in screen space over everything,
-//!    unclipped (see [`symbols`](crate::symbols)).
+//!    unclipped (see [`symbols`](crate::symbols)): the labels, then the location puck ([`puck`](crate::puck)), then the
+//!    app's icon markers.
 //!
 //! Between a layer's draws nothing changes but the index range (and the page's buffers when the page changes): no
 //! bind groups or stencil references. This is what keeps encoding cheap (measured in `examples/draw_bench.rs`).
@@ -883,7 +884,7 @@ pub struct Frame<'a> {
     pub groups: &'a [Range<u32>],
     /// The style's layers, bottom to top.
     pub layers: &'a [LayerDraw<'a>],
-    /// Text, icons and text backgrounds, drawn over every layer in screen space, unclipped. `None` draws none.
+    /// Text, icons, text backgrounds and the location puck, drawn over every layer, unclipped. `None` draws none.
     pub symbols: Option<SymbolFrame<'a>>,
 }
 

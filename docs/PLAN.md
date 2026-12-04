@@ -418,9 +418,21 @@ Zoom gets a short momentum in log₂ space. Rotation gets none.
 - `CameraChanged(reason)` is coalesced per frame. `CameraIdle` fires once when everything settles.
 
 **Location puck.**
-- A dot with ring and halo, an accuracy circle in metres, and an optional heading cone.
-- Updates glide over 500 ms.
-- The host (or the SDK's optional provider) feeds it locations.
+- A dot with ring and halo, an accuracy circle in metres, and an optional heading cone. The app sets every colour and
+  size, and its own icons (any marker icon, a composable or a SwiftUI view included) can replace the dot and the cone.
+  An SDF icon is tinted by the dot's or the heading's colour.
+- The accuracy circle and the heading lie flat on the map: the circle is an ellipse when the map is tilted, and the
+  cone points along the ground. The dot and a dot icon face the screen, upright.
+- Every shape is exact and crisp at any density: the fragment shader maps each pixel onto the shape's plane through a
+  3×3 homography built on the CPU in f64 each frame (so the puck never lags the camera) and measures its distance to
+  the edge there, with a one-pixel ramp. Beyond the horizon nothing is drawn.
+- Updates glide over 500 ms: the position (the short way round the world), the accuracy and the heading (the short way
+  round) follow a cubic from where the puck is shown, with the speed it has, to rest on the new value. Fixes that come
+  faster than that carry the motion on without a jolt. The map draws frames while the puck glides.
+- Drawn above every label and below the app's markers: the user's own position matters more than any place name, and a
+  marker the app puts there (a destination, a friend) is on top. Labels keep clear of the dot, not of the accuracy
+  circle, which would empty a whole neighbourhood of names.
+- The host (or the SDK's optional provider) feeds it locations; Level never asks for them.
 
 **Accessibility.**
 - Layers can declare `"accessibility": { "label": "<expression>" }`.
@@ -448,10 +460,9 @@ Zoom gets a short momentum in log₂ space. Rotation gets none.
 **Frame.** One render pass:
 1. Stencil prepass for tile clip IDs.
 2. Style layers in order (layer-major, then tile), with fills and lines stencil-tested.
-3. Symbols and circles as overlays.
-4. Location puck.
-5. Debug overlays.
-6. MSAA resolve (`TRANSIENT_ATTACHMENT` + `StoreOp::Discard` on Vulkan/Metal), then present.
+3. Symbols and circles as overlays: the labels, then the location puck, then the app's icon markers.
+4. Debug overlays.
+5. MSAA resolve (`TRANSIENT_ATTACHMENT` + `StoreOp::Discard` on Vulkan/Metal), then present.
 
 **Uniforms.**
 - Per-frame buffer with tile matrices at 256-byte dynamic offsets.
@@ -558,7 +569,8 @@ Style    lvl_map_set_style_json(map, jsonc) / set_theme(name, animated)
          lvl_map_add_layer(json, before) / remove_layer / set_property(layer, name, value_or_expression)
          lvl_map_set_feature_state(source, id, state_json) / add_image(name, rgba | svg_path, pixel_ratio, sdf)
 Query    lvl_map_query_rendered(map, x, y, w, h, layers) → features;  lvl_map_project / unproject
-Location lvl_map_set_location(map, lon, lat, accuracy_m, heading, animated)
+Location lvl_map_set_location(map, {lng, lat, accuracy_m, heading, animated} | null) / lvl_map_location
+         lvl_map_set_puck_style(map, {colours, sizes, dot_icon, heading_icon} | null)
 Events   lvl_map_poll_events(map, buf, cap)   // Click{features}, LongPress, CameraChanged, CameraIdle,
                                               // AccessibleFeatures, AttributionsChanged, SnapshotReady, Error
 Snapshot lvl_snapshot_request(engine, {w, h, scale, style, theme, camera, sources}) → id; lvl_snapshot_take(id, out)
@@ -650,7 +662,7 @@ frame behind in a fast one. So each platform puts the two in the same frame its 
 | Style | add or remove a layer or source, set a layer property, set a filter, set GeoJSON data |
 | Feature state | set or remove state per (source, feature id) |
 | Queries | rendered features at a point or in a box, for chosen layers |
-| Location | set the location (coordinate, accuracy, heading); the puck uses the app's icons, or the default |
+| Location | set or clear the location (coordinate, accuracy, heading, glide or jump); the puck's style (every colour and size, and the app's icons for the dot and the heading, or Level's own) |
 | Resources | fonts; icons from bitmaps, SVG, vector paths, or views rendered to images |
 
 Style edits are validated on the calling thread, against the handle's own copy of the style, and return the same

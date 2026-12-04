@@ -10,12 +10,14 @@ use std::time::Duration;
 
 mod support;
 
+use level::query::GeometryType;
 use level::{
     Camera, ChangeReason, DVec2, EaseOptions, EdgeInsets, Engine, Event, FetchCompletion, FetchRequest, Fetcher,
     GeoJson, GesturePhase, IconImage, Image, LngLat, Map, MapStyle, MapTap, Marker, MarkerContent, PlatformGesture,
-    Pointer, RequestId, TouchEvent, TouchKind, Transition,
+    Pointer, QueryRegion, RequestId, StyleChange, StyleError, TileBuilds, TouchEvent, TouchKind, Transition,
 };
 use parking_lot::Mutex;
+use serde_json::json;
 use support::{Fixtures, builtin_style, engine, save_png};
 
 /// Physical px, at a pixel ratio of 1.
@@ -312,9 +314,144 @@ fn a_tap_is_a_click_where_it_was() {
         events.extend(map_events(&engine, &map));
         !events.is_empty()
     });
-    let expected = MapTap { map: map.id(), position: at, coordinate: map.unproject(at) };
+    // The style has no interactive layers: no features.
+    let expected = MapTap { map: map.id(), position: at, coordinate: map.unproject(at), features: Vec::new() };
     assert_eq!(events, [Event::Click(expected)]);
     assert_eq!(map.camera(), downtown(), "a single tap doesn't move the map");
+}
+
+/// A pixel of `image` whose 5 × 5 neighbourhood is all `color`: well inside what's drawn in it.
+fn inside(image: &Image, color: [u8; 3]) -> DVec2 {
+    (2..image.height - 2)
+        .flat_map(|y| (2..image.width - 2).map(move |x| (x, y)))
+        .find(|&(x, y)| (0..5).all(|dy| (0..5).all(|dx| pixel(image, x + dx - 2, y + dy - 2) == color)))
+        .map(|(x, y)| DVec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5))
+        .unwrap_or_else(|| panic!("nothing drawn in {color:?}"))
+}
+
+#[test]
+fn queries_find_what_the_map_draws_where_it_draws_it() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    let image = snapshot(&map, "query");
+    for (color, layer) in [(WATER, "water"), (PARK, "park"), (BUILDING, "building")] {
+        let at = inside(&image, color);
+        let found = map.query_rendered_features(QueryRegion::point(at), None);
+        let top = found.first().unwrap_or_else(|| panic!("{layer}: nothing at {at}"));
+        assert_eq!(top.layer, layer, "the topmost feature at {at} is what's drawn there: {found:?}");
+        assert_eq!((top.source.as_str(), top.source_layer.as_deref()), ("fixtures", Some(layer)));
+        assert_eq!(top.geometry, GeometryType::Polygon);
+        assert!(top.id.is_some(), "fixture features have ids");
+        // Only the layers asked about.
+        let only = map.query_rendered_features(QueryRegion::point(at), Some(&["nothing", layer]));
+        assert!(only.iter().all(|f| f.layer == layer) && !only.is_empty(), "{only:?}");
+    }
+    // Where only the background is drawn, nothing is found.
+    let blank = inside(&image, BACKGROUND);
+    assert_eq!(map.query_rendered_features(QueryRegion::point(blank), None), []);
+    // A box over the whole view finds features of every layer, each once per layer.
+    let all = QueryRegion::Box { min: DVec2::ZERO, max: DVec2::splat(f64::from(SIZE)) };
+    let found = map.query_rendered_features(all, None);
+    for layer in ["water", "park", "building"] {
+        assert!(found.iter().any(|f| f.layer == layer), "no {layer} in view: {found:?}");
+    }
+    let mut ids: Vec<(String, String)> =
+        found.iter().filter_map(|f| Some((f.layer.clone(), f.id.as_ref()?.to_string()))).collect();
+    let count = ids.len();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "a feature once per layer, though tiles overlap at their edges");
+    // Topmost layer first.
+    let order: Vec<&str> = found.iter().map(|f| f.layer.as_str()).collect();
+    let mut sorted = order.clone();
+    sorted.sort_by_key(|layer| std::cmp::Reverse(["water", "park", "building"].iter().position(|l| l == layer)));
+    assert_eq!(order, sorted);
+}
+
+#[test]
+fn clicks_carry_the_features_of_interactive_layers() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    let image = snapshot(&map, "click-features");
+    let (building, park) = (inside(&image, BUILDING), inside(&image, PARK));
+    // Buildings are interactive; the rest of the style is as before.
+    let interactive = MapStyle::from_jsonc(
+        r##"{
+          "version": 1,
+          "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+          "layers": [
+            { "id": "background", "type": "background", "color": "#ffffff" },
+            { "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "#0000ff" },
+            { "id": "park", "type": "fill", "source": "fixtures", "source_layer": "park", "color": "#00ff00" },
+            { "id": "building", "type": "fill", "source": "fixtures", "source_layer": "building", "color": "#ff0000",
+              "interactive": true }
+          ]
+        }"##,
+    )
+    .expect("valid style");
+    map.set_style(interactive);
+    snapshot(&map, "click-features-interactive");
+    map_events(&engine, &map);
+    let [Event::Click(click)] = &tap(&engine, &map, building)[..] else { panic!("one click") };
+    let layers: Vec<&str> = click.features.iter().map(|f| f.layer.as_str()).collect();
+    assert_eq!(layers.first(), Some(&"building"), "{:?}", click.features);
+    assert!(layers.iter().all(|&l| l == "building"), "only interactive layers: {layers:?}");
+    let [Event::Click(click)] = &tap(&engine, &map, park)[..] else { panic!("one click") };
+    assert!(click.features.iter().all(|f| f.layer == "building"), "parks aren't interactive: {:?}", click.features);
+}
+
+#[test]
+fn queries_find_icons_where_theyre_placed_with_their_geojson_ids() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    // A 16 × 16 magenta square.
+    let pixels: Vec<u8> = [255, 0, 255, 255].repeat(16 * 16);
+    let square = IconImage { width: 16, height: 16, pixels: &pixels, premultiplied: false, pixel_ratio: 1.0 };
+    engine.add_icon("square", &square, false).expect("icon");
+    let feature = serde_json::json!({ "type": "Feature", "id": "cafe-1", "properties": { "name": "Café", "seats": 12 },
+        "geometry": { "type": "Point", "coordinates": [0.0, 0.0] } });
+    let style = format!(
+        r##"{{
+          "version": 1,
+          "sources": {{ "places": {{ "type": "geojson", "data": {{ "type": "FeatureCollection", "features": [{feature}] }} }} }},
+          "layers": [
+            {{ "id": "background", "type": "background", "color": "#ffffff" }},
+            {{ "id": "dots", "type": "circle", "source": "places", "radius": 3, "color": "#0000ff" }},
+            {{ "id": "icons", "type": "symbol", "source": "places", "icon": "'square'", "padding": 0 }}
+          ]
+        }}"##
+    );
+    let map = engine.create_map(Camera::new(LngLat::new(0.0, 0.0), 10.0));
+    map.resize(SIZE, SIZE, 1.0);
+    map.set_style(MapStyle::from_jsonc(&style).expect("valid style"));
+    let image = snapshot(&map, "query-icons");
+    let center = DVec2::splat(f64::from(SIZE) / 2.0);
+    assert_eq!(pixel(&image, SIZE / 2 + 6, SIZE / 2 + 6), MAGENTA, "the icon is drawn over the dot");
+
+    // The icon's corner: the icon and nothing else (the dot is 3 px).
+    let found = map.query_rendered_features(QueryRegion::point(center + DVec2::splat(6.0)), None);
+    let [icon] = &found[..] else { panic!("the icon alone: {found:?}") };
+    assert_eq!((icon.layer.as_str(), icon.source.as_str(), icon.source_layer.as_deref()), ("icons", "places", None));
+    assert_eq!(icon.id, Some(serde_json::json!("cafe-1")), "the data's id, not the tile's key for it");
+    assert_eq!(icon.geometry, GeometryType::Point);
+    assert_eq!(serde_json::Value::Object(icon.properties.clone()), serde_json::json!({ "name": "Café", "seats": 12 }));
+    // The point: the icon on top, then the dot under it.
+    let found = map.query_rendered_features(QueryRegion::point(center), None);
+    let layers: Vec<&str> = found.iter().map(|f| f.layer.as_str()).collect();
+    assert_eq!(layers, ["icons", "dots"]);
+    assert!(found.iter().all(|f| f.id == Some(serde_json::json!("cafe-1"))));
+    // Beside the icon, nothing; with a finger's slop, the icon.
+    let beside = center + DVec2::new(12.0, 0.0);
+    assert_eq!(map.query_rendered_features(QueryRegion::point(beside), None), []);
+    let near = map.query_rendered_features(QueryRegion::Point { position: beside, radius: 5.0 }, None);
+    assert_eq!(near.iter().map(|f| f.layer.as_str()).collect::<Vec<_>>(), ["icons"]);
+
+    // A layer added at runtime moves the icons up a place, but not their key: hits still name their layers.
+    let halo = r##"{ "id": "halo", "type": "circle", "source": "places", "radius": 5, "color": "#00ff00" }"##;
+    map.add_layer_json(halo, Some("dots")).expect("layer added");
+    snapshot(&map, "query-icons-edited");
+    let found = map.query_rendered_features(QueryRegion::point(center), None);
+    let layers: Vec<&str> = found.iter().map(|f| f.layer.as_str()).collect();
+    assert_eq!(layers, ["icons", "dots", "halo"]);
 }
 
 const MAGENTA: [u8; 3] = [255, 0, 255];
@@ -358,7 +495,7 @@ fn icon_markers_draw_above_the_map_and_take_taps() {
     // A tap on it is a marker click, not a map click; one beside it is a map click.
     assert_eq!(tap(&engine, &map, DVec2::new(60.0, 68.0)), [Event::MarkerClick { map: map.id(), marker: id }]);
     let beside = DVec2::new(100.0, 64.0);
-    let expected = MapTap { map: map.id(), position: beside, coordinate: map.unproject(beside) };
+    let expected = MapTap { map: map.id(), position: beside, coordinate: map.unproject(beside), features: Vec::new() };
     assert_eq!(tap(&engine, &map, beside), [Event::Click(expected)]);
     // Not clickable: taps go to the map.
     let unclickable = Marker { clickable: false, ..map.marker(id).expect("marker") };
@@ -807,6 +944,325 @@ fn geojson_data_is_replaced_at_runtime() {
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(errors[0].0 == "shapes" && errors[0].1.contains("invalid JSON"), "{errors:?}");
     assert!(errors[1].0 == "nowhere" && errors[1].1.contains("no GeoJSON source"), "{errors:?}");
+}
+
+/// Waits until the workers have finished every tile build started so far (prefetches go on after a snapshot), and
+/// returns how many there have been.
+fn settled_builds(engine: &Engine) -> TileBuilds {
+    let mut last = engine.tile_builds();
+    let mut since = std::time::Instant::now();
+    let deadline = since + TIMEOUT;
+    while since.elapsed() < Duration::from_millis(500) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = engine.tile_builds();
+        if now != last {
+            (last, since) = (now, std::time::Instant::now());
+        }
+    }
+    last
+}
+
+/// The fixture source and `sources` (`, "id": {…}` each), drawn by `layers`.
+fn layers_style(sources: &str, layers: &[&str]) -> MapStyle {
+    let fixtures =
+        r#""fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 }"#;
+    let text = format!(r#"{{ "version": 1, "sources": {{ {fixtures}{sources} }}, "layers": [{}] }}"#, layers.join(","));
+    MapStyle::from_jsonc(&text).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// A square around the middle of the downtown view, about 60 px a side.
+fn downtown_square() -> serde_json::Value {
+    let c = downtown().center;
+    let (w, e, s, n) = (c.lng - 0.002, c.lng + 0.002, c.lat - 0.0014, c.lat + 0.0014);
+    json!({ "type": "Feature", "properties": {},
+        "geometry": { "type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]] } })
+}
+
+#[test]
+fn runtime_edits_redo_only_what_they_change_and_draw_like_the_edited_style() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    snapshot(&map, "edit-start");
+    let background = r##"{ "id": "background", "type": "background", "color": "#ffffff" }"##;
+    let water =
+        r##"{ "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water", "color": "#00ffff" }"##;
+    let park =
+        r##"{ "id": "park", "type": "fill", "source": "fixtures", "source_layer": "park", "color": "#00ff00" }"##;
+    let hidden_park = &park.replace(r#""color""#, r#""visible": false, "color""#);
+    let tall = r##"{ "id": "building", "type": "fill", "source": "fixtures", "source_layer": "building",
+                     "filter": "render_height > 15", "color": "#ff0000" }"##;
+    let streets = r##"{ "id": "streets", "type": "line", "source": "fixtures", "source_layer": "transportation",
+                        "color": "#000000", "width": 3 }"##;
+    let shapes_source = format!(r#"{{ "type": "geojson", "data": {} }}"#, downtown_square());
+    let with_shapes = format!(r#", "shapes": {shapes_source}"#);
+    let shapes = r##"{ "id": "shapes", "type": "fill", "source": "shapes", "color": "#ff00ff" }"##;
+
+    // Makes an edit, and returns what the workers built for it: the edit's picture is the picture of a map that loads
+    // the edited style (`expected`).
+    let step = |name: &str, edit: &dyn Fn() -> Result<StyleChange, StyleError>, expected: MapStyle| {
+        let before = settled_builds(&engine);
+        let change = edit().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let image = snapshot(&map, name);
+        let after = settled_builds(&engine);
+        let fresh = snapshot_of(&engine, expected, &format!("{name}-fresh"));
+        assert!(image.rgba == fresh.rgba, "{name}: not the picture of the edited style");
+        let built = TileBuilds {
+            tiles: after.tiles - before.tiles,
+            patches: after.patches - before.patches,
+            layers: after.layers - before.layers,
+        };
+        (change, built)
+    };
+    let nothing = TileBuilds::default();
+    // Patches of one layer each, for the view's four tiles and the parents prefetched.
+    let one_layer = |built: TileBuilds| built.tiles == 0 && built.patches >= 4 && built.layers == built.patches;
+
+    // Paint: new uniforms, blended over the style's transition.
+    let (change, built) = step(
+        "edit-paint",
+        &|| map.set_layer_property("water", "color", json!("#00ffff")),
+        layers_style("", &[background, water, park, BUILDING_LAYER]),
+    );
+    assert_eq!(change, StyleChange::Paint { layer: "water".into() });
+    assert_eq!(built, nothing, "a paint edit builds nothing");
+
+    // Layout (here the filter): the tiles build that layer alone.
+    let (change, built) = step(
+        "edit-filter",
+        &|| map.set_filter("building", "render_height > 15"),
+        layers_style("", &[background, water, park, tall]),
+    );
+    assert_eq!(change, StyleChange::Layout { layer: "building".into() });
+    assert!(one_layer(built), "{built:?}");
+
+    // A layer added below another: the same.
+    let (change, built) = step(
+        "edit-add-layer",
+        &|| map.add_layer_json(streets, Some("building")),
+        layers_style("", &[background, water, park, streets, tall]),
+    );
+    assert_eq!(change, StyleChange::LayerAdded { layer: "streets".into(), index: 3 });
+    assert!(one_layer(built), "{built:?}");
+
+    // Hidden: its buckets are dropped. Shown again: built alone.
+    let (change, built) = step(
+        "edit-hide",
+        &|| map.set_layer_property("park", "visible", json!(false)),
+        layers_style("", &[background, water, hidden_park, streets, tall]),
+    );
+    assert_eq!(change, StyleChange::Layout { layer: "park".into() });
+    assert_eq!(built, nothing, "hiding a layer builds nothing");
+    let (_, built) = step(
+        "edit-show",
+        &|| map.set_layer_property("park", "visible", json!(true)),
+        layers_style("", &[background, water, park, streets, tall]),
+    );
+    assert!(one_layer(built), "{built:?}");
+
+    // Removed: its buckets are dropped.
+    let (change, built) =
+        step("edit-remove-layer", &|| map.remove_layer("park"), layers_style("", &[background, water, streets, tall]));
+    assert_eq!(change, StyleChange::LayerRemoved { layer: "park".into(), index: 2 });
+    assert_eq!(built, nothing);
+
+    // A source added loads nothing until a layer draws it; then its tiles load (whole: it had none). The other
+    // source's tiles aren't touched.
+    let (change, built) = step(
+        "edit-add-source",
+        &|| map.add_source_json("shapes", &shapes_source),
+        layers_style(&with_shapes, &[background, water, streets, tall]),
+    );
+    assert_eq!(change, StyleChange::SourceAdded { source: "shapes".into() });
+    assert_eq!(built, nothing);
+    let (_, built) = step(
+        "edit-add-shapes",
+        &|| map.add_layer_json(shapes, None),
+        layers_style(&with_shapes, &[background, water, streets, tall, shapes]),
+    );
+    assert!(built.tiles > 0 && built.patches == 0 && built.layers == built.tiles, "{built:?}");
+
+    // Both removed again: nothing is built.
+    let (_, built) = step(
+        "edit-remove-shapes",
+        &|| map.remove_layer("shapes"),
+        layers_style(&with_shapes, &[background, water, streets, tall]),
+    );
+    assert_eq!(built, nothing);
+    let (change, built) = step(
+        "edit-remove-source",
+        &|| map.remove_source("shapes"),
+        layers_style("", &[background, water, streets, tall]),
+    );
+    assert_eq!(change, StyleChange::SourceRemoved { source: "shapes".into() });
+    assert_eq!(built, nothing);
+}
+
+const BUILDING_LAYER: &str =
+    r##"{ "id": "building", "type": "fill", "source": "fixtures", "source_layer": "building", "color": "#ff0000" }"##;
+
+#[test]
+fn paint_edits_fade_over_the_transition() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    snapshot(&map, "paint-fade-before");
+    let river = (SIZE - 2, SIZE - 2);
+    map.set_layer_property("water", "transition", json!(3000)).expect("a valid edit");
+    map.set_layer_property("water", "color", json!("#000000")).expect("a valid edit");
+    let mid = map.snapshot(Duration::from_millis(600)).expect("snapshot");
+    save("paint-fade-mid", &mid.image);
+    assert!(!mid.complete, "a 3 s fade is still running");
+    let [r, g, b] = pixel(&mid.image, river.0, river.1);
+    assert!(r == 0 && g == 0 && b > 64 && b < 255, "the river is between blue and black: {:?}", [r, g, b]);
+
+    // Another colour mid-fade blends on from where the river is, without a jump.
+    map.set_layer_property("water", "color", json!("#00ff00")).expect("a valid edit");
+    let next = map.snapshot(Duration::ZERO).expect("snapshot");
+    save("paint-fade-again", &next.image);
+    let [r, g, b2] = pixel(&next.image, river.0, river.1);
+    assert!(r == 0 && g < 64 && b2 > 64 && b2 <= b, "no jump: {:?} after {b}", [r, g, b2]);
+    // It ends on exactly the new colour, as if the style had it.
+    let end = snapshot(&map, "paint-fade-end");
+    assert_eq!(pixel(&end, river.0, river.1), PARK);
+    let green_water = r##"{ "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water",
+                            "color": "#00ff00", "transition": 3000 }"##;
+    let park =
+        r##"{ "id": "park", "type": "fill", "source": "fixtures", "source_layer": "park", "color": "#00ff00" }"##;
+    let background = r##"{ "id": "background", "type": "background", "color": "#ffffff" }"##;
+    let edited = layers_style("", &[background, green_water, park, BUILDING_LAYER]);
+    assert!(end.rgba == snapshot_of(&engine, edited, "paint-fade-fresh").rgba);
+}
+
+#[test]
+fn paint_edits_leave_labels_in_place() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = level_light_map(&engine, 14.5);
+    let before = snapshot(&map, "labels-paint-before");
+    let builds = settled_builds(&engine);
+    // With no transition, the first frame after the edit is already the final picture: labels that were placed
+    // again, or faded out and in, would show in it.
+    map.set_layer_property("street-names", "transition", json!(0)).expect("a valid edit");
+    map.set_layer_property("street-names", "text_color", json!("#ff0000")).expect("a valid edit");
+    let first = map.snapshot(Duration::ZERO).expect("snapshot");
+    save("labels-paint-first-frame", &first.image);
+    let after = snapshot(&map, "labels-paint-after");
+    assert!(first.image.rgba == after.rgba, "the labels changed after the first frame");
+    let red = |image: &Image| image.rgba.chunks_exact(4).filter(|p| p[0] > 200 && p[1] < 80 && p[2] < 80).count();
+    assert_eq!(red(&before), 0);
+    assert!(red(&after) > 100, "street names are red: {} px", red(&after));
+    assert_eq!(settled_builds(&engine), builds, "nothing was built");
+}
+
+#[test]
+fn label_layout_edits_rebuild_only_those_labels() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = level_light_map(&engine, 14.5);
+    let before = snapshot(&map, "labels-layout-before");
+    let builds = settled_builds(&engine);
+    let change = map.set_layer_property("street-names", "text_transform", json!("uppercase")).expect("a valid edit");
+    assert_eq!(change, StyleChange::Layout { layer: "street-names".into() });
+    let after = snapshot(&map, "labels-layout-after");
+    assert!(after.rgba != before.rgba, "street names are in capitals");
+    let now = settled_builds(&engine);
+    let (patches, layers) = (now.patches - builds.patches, now.layers - builds.layers);
+    assert!(now.tiles == builds.tiles && patches > 0 && layers == patches, "{builds:?} → {now:?}");
+    // The same picture as Level Light with that change, loaded afresh: the other labels kept their places.
+    let text = std::fs::read_to_string(support::repo().join("styles/level-light.jsonc")).expect("level-light.jsonc");
+    let edited = text
+        .replace(
+            r#""tilejson": "https://tiles.openfreemap.org/planet""#,
+            r#""tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14"#,
+        )
+        .replace(
+            r#""spacing": 300, "max_angle": 40,"#,
+            r#""spacing": 300, "max_angle": 40, "text_transform": "uppercase","#,
+        );
+    let fresh = engine.create_map(Camera::new(downtown().center, 14.5));
+    fresh.resize(2 * SIZE, 2 * SIZE, 2.0);
+    fresh.set_style(MapStyle::from_jsonc(&edited).expect("valid style"));
+    assert!(snapshot(&fresh, "labels-layout-fresh").rgba == after.rgba, "not the picture of the edited style");
+}
+
+#[test]
+fn bad_edits_are_errors_and_change_nothing() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    let before = snapshot(&map, "bad-edits-before");
+    let water = r#"{ "id": "water", "type": "fill", "source": "fixtures", "source_layer": "water" }"#;
+    let source = r#"{ "type": "geojson", "data": { "type": "FeatureCollection", "features": [] } }"#;
+    let errors = [
+        ("no such layer", map.set_layer_property("waterr", "color", json!("#000000")), "did you mean \"water\""),
+        ("bad value", map.set_layer_property("water", "color", json!("blue-ish")), "expected a Color"),
+        ("no such key", map.set_layer_property("water", "text_size", json!(12)), "text_size"),
+        ("bad filter", map.set_filter("water", "class =="), "filter"),
+        ("taken id", map.add_layer_json(water, None), "already a layer"),
+        (
+            "no such source",
+            map.add_layer_json(&water.replace("water\"", "lake\"").replace("fixtures", "lakes"), None),
+            "lakes",
+        ),
+        ("before nothing", map.add_layer_json(&water.replace("\"water\"", "\"lake\""), Some("sky")), "sky"),
+        ("remove nothing", map.remove_layer("sky"), "sky"),
+        ("source taken", map.add_source_json("fixtures", source), "already a source"),
+        ("source in use", map.remove_source("fixtures"), "used by"),
+    ];
+    for (what, result, needle) in errors {
+        let error = result.expect_err(what).to_string();
+        assert!(error.contains(needle), "{what}: {error}");
+    }
+    // Nothing changed, and an edit to what's already there changes nothing either.
+    assert_eq!(map.set_layer_property("water", "color", json!("#0000ff")).expect("valid"), StyleChange::None);
+    assert!(snapshot(&map, "bad-edits-after").rgba == before.rgba);
+}
+
+#[test]
+fn edits_start_from_an_empty_style_and_a_new_style_drops_them() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = engine.create_map(downtown());
+    map.resize(SIZE, SIZE, 1.0);
+    let veil = r##"{ "id": "veil", "type": "background", "color": "#ff00ff" }"##;
+    assert_eq!(
+        map.add_layer_json(veil, None).expect("valid"),
+        StyleChange::LayerAdded { layer: "veil".into(), index: 0 }
+    );
+    let image = snapshot(&map, "edit-empty-style");
+    assert_eq!(count(&image, MAGENTA), (SIZE * SIZE) as usize);
+    // A new style replaces the edited one; edits apply to it from then on.
+    map.set_style(style());
+    let fresh = snapshot(&map, "edit-new-style");
+    assert!(fresh.rgba == snapshot_of(&engine, style(), "edit-new-style-fresh").rgba);
+    assert!(map.remove_layer("veil").is_err());
+}
+
+#[test]
+fn geojson_sources_added_at_runtime_take_data_as_bytes() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    snapshot(&map, "geojson-bytes-before");
+    let empty = r#"{ "type": "geojson", "data": { "type": "FeatureCollection", "features": [] } }"#;
+    map.add_source_json("points", empty).expect("a valid source");
+    let circles = r##"{ "id": "points", "type": "circle", "source": "points", "radius": 12, "color": "#ff00ff" }"##;
+    map.add_layer_json(circles, None).expect("a valid layer");
+    let c = downtown().center;
+    let point =
+        json!({ "type": "Feature", "properties": {}, "geometry": { "type": "Point", "coordinates": [c.lng, c.lat] } });
+    map.set_geojson("points", GeoJson::Bytes(point.to_string().into_bytes()));
+    let image = snapshot(&map, "geojson-bytes");
+    assert_eq!(pixel(&image, SIZE / 2, SIZE / 2), MAGENTA);
+    assert!(engine.poll_events().iter().all(|e| !matches!(e, Event::SourceError { .. })));
+
+    // Bytes that aren't UTF-8 JSON are reported, and the point stays.
+    map.set_geojson("points", GeoJson::Bytes(b"\xff\xfe{".to_vec()));
+    let image = snapshot(&map, "geojson-bytes-bad");
+    assert_eq!(pixel(&image, SIZE / 2, SIZE / 2), MAGENTA);
+    let errors: Vec<String> = engine
+        .poll_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::SourceError { source, message, .. } if source == "points" => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
 }
 
 #[test]

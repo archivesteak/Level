@@ -38,6 +38,8 @@ pub enum GeoJson {
     Value(serde_json::Value),
     /// GeoJSON text, parsed on a worker, so large data never stalls the caller.
     Text(String),
+    /// GeoJSON text as UTF-8 bytes (as it comes from a file or the network), checked and parsed on a worker.
+    Bytes(Vec<u8>),
     /// A URL to fetch the data from, with the engine's fetcher.
     Url(String),
 }
@@ -166,6 +168,7 @@ fn index_input(input: &Input, options: &GeoJsonOptions) -> Loaded<Arc<GeoJsonInd
         Input::Given(data) => match &**data {
             GeoJson::Value(value) => GeoJsonIndex::new(value, options),
             GeoJson::Text(text) => GeoJsonIndex::from_slice(text.as_bytes(), options),
+            GeoJson::Bytes(bytes) => GeoJsonIndex::from_slice(bytes, options),
             GeoJson::Url(_) => unreachable!("URLs are fetched first"),
         },
         Input::Style(style, id) => match style.document().source(id) {

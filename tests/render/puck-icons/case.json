@@ -1,0 +1,27 @@
+{
+  "description": "A puck in the app's own icons on a 2× screen, over Level Light turned 20°: the dot is the app's colour icon (a dark rounded square with a white border and a white dot, 20 dp, upright and on whole pixels), and the heading is the app's SDF arrow tinted orange by the puck's heading colour, pointing 60° east of north on the map (40° right of the screen's top), under the dot. Level's accuracy circle stays. Labels keep clear of the app's dot.",
+  "builtin": "level-light",
+  "tile_corner": [15, 5217, 11721],
+  "zoom": 16.5,
+  "bearing": 20,
+  "size": [512, 512],
+  "pixel_ratio": 2,
+  "location": { "position": [-122.68471, 45.51401], "accuracy": 25, "heading": 60 },
+  "puck": { "dot_icon": "me", "heading_icon": "arrow", "heading_color": "#e4572e" },
+  "icons": {
+    "me": {
+      "size": [20, 20],
+      "view_box": [0, 0, 20, 20],
+      "paths": [
+        { "d": "M 5 1 H 15 A 4 4 0 0 1 19 5 V 15 A 4 4 0 0 1 15 19 H 5 A 4 4 0 0 1 1 15 V 5 A 4 4 0 0 1 5 1 Z", "fill": "#1b1b1f", "stroke": "#ffffff", "stroke_width": 2 },
+        { "d": "M 7 10 A 3 3 0 1 0 13 10 A 3 3 0 1 0 7 10 Z", "fill": "#ffffff" }
+      ]
+    },
+    "arrow": {
+      "size": [24, 48],
+      "view_box": [0, 0, 24, 48],
+      "sdf": true,
+      "paths": [{ "d": "M 12 0 L 22 20 L 12 15 L 2 20 Z", "fill": "#000000" }]
+    }
+  }
+}

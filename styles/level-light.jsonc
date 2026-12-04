@@ -248,7 +248,8 @@
       "placement": "line", "spacing": 300, "max_angle": 40,
       "text": "localized_name()", "text_size": "interpolate(linear, zoom, 13 => 10, 17 => 13, 20 => 16)",
       "text_color": "@label_road", "halo_color": "@road", "halo_width": 1.5 },
-    { "id": "poi-names", "type": "symbol", "source": "openmaptiles", "source_layer": "poi",
+    // Tappable: a tap on a place's name reports it (its `name`, `class`, …), as in Google Maps.
+    { "id": "poi-names", "type": "symbol", "source": "openmaptiles", "source_layer": "poi", "interactive": true,
       "filter": "rank <= 20", "minzoom": 15, "sort_key": "rank",
       "text": "localized_name()", "text_size": 11, "text_max_width": 8,
       "text_color": "@label_muted", "halo_color": "@halo", "halo_width": 1.2 },

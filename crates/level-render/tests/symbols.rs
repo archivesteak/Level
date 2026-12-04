@@ -94,7 +94,15 @@ fn symbols<'a>(
     quads: &'a [QuadInstance],
     batches: &'a [QuadBatch],
 ) -> SymbolFrame<'a> {
-    SymbolFrame { atlases, viewport: viewport.map(|v| v as f32), boxes, quads, batches }
+    SymbolFrame {
+        atlases,
+        viewport: viewport.map(|v| v as f32),
+        boxes,
+        quads,
+        batches,
+        below_puck: batches.len(),
+        puck: &[],
+    }
 }
 
 /// `p` relative to `center`, rotated back by `angle` (clockwise on screen): where it is in a quad or box drawn at
@@ -774,7 +782,15 @@ fn snapped_icons_are_drawn_texel_for_pixel() {
         let batches = [QuadBatch { atlas: AtlasPage::ColorIcon(0), instances: 0..1 }];
         // The logical viewport is the physical size over the ratio, as the engine makes it.
         let viewport = [263.0 / ratio, 53.0 / ratio];
-        let symbols = SymbolFrame { atlases: &atlases, viewport, boxes: &[], quads: &quads, batches: &batches };
+        let symbols = SymbolFrame {
+            atlases: &atlases,
+            viewport,
+            boxes: &[],
+            quads: &quads,
+            batches: &batches,
+            below_puck: batches.len(),
+            puck: &[],
+        };
         gpu.render(&frame(symbols, ratio, 263, 53), 263, 53)
     });
     let left = ((center[0] - WIDE as f32 / 2.0 / ratio) * ratio + 0.5).floor() as u32;

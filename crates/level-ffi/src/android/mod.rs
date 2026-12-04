@@ -5,7 +5,11 @@
 
 mod control;
 mod host;
+mod location;
+mod query;
 mod vsync;
+
+mod style;
 
 use std::sync::Arc;
 

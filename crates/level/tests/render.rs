@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use level::{Camera, Image, LngLat, MapStyle, VectorIcon, VectorPath, VectorStroke};
+use level::{Camera, Image, LngLat, Location, MapStyle, PuckStyle, VectorIcon, VectorPath, VectorStroke};
 use serde::Deserialize;
 use support::{Fixtures, builtin_style, engine, repo, save_png};
 
@@ -47,6 +47,12 @@ struct Case {
     /// Icons the case registers, by name.
     #[serde(default)]
     icons: std::collections::BTreeMap<String, CaseIcon>,
+    /// The location puck, shown at once.
+    #[serde(default)]
+    location: Option<CaseLocation>,
+    /// How the puck looks, if not Level's default.
+    #[serde(default)]
+    puck: Option<CasePuck>,
     /// The camera looks at `[lng, lat]`, or at the north-west corner of tile `[z, x, y]`.
     #[serde(default)]
     center: Option<[f64; 2]>,
@@ -98,6 +104,54 @@ struct CasePath {
     stroke: Option<String>,
     #[serde(default)]
     stroke_width: f32,
+}
+
+/// Where the location puck is.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaseLocation {
+    /// `[lng, lat]`.
+    position: [f64; 2],
+    /// Metres.
+    #[serde(default)]
+    accuracy: Option<f64>,
+    /// Degrees clockwise from north.
+    #[serde(default)]
+    heading: Option<f64>,
+}
+
+/// The puck's look: Level's default, with the app's icons (registered in `icons`) and colours (`#rrggbb[aa]`) where
+/// given.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CasePuck {
+    #[serde(default)]
+    dot_icon: Option<String>,
+    #[serde(default)]
+    heading_icon: Option<String>,
+    #[serde(default)]
+    dot_color: Option<String>,
+    #[serde(default)]
+    heading_color: Option<String>,
+}
+
+impl CasePuck {
+    fn style(&self) -> Result<PuckStyle, String> {
+        let color = |hex_color: &Option<String>, default: [f32; 4]| -> Result<[f32; 4], String> {
+            Ok(match hex_color {
+                Some(c) => hex(c)?.map(|v| f32::from(v) / 255.0),
+                None => default,
+            })
+        };
+        let default = PuckStyle::default();
+        Ok(PuckStyle {
+            dot_icon: self.dot_icon.as_deref().map(Into::into),
+            heading_icon: self.heading_icon.as_deref().map(Into::into),
+            dot_color: color(&self.dot_color, default.dot_color)?,
+            heading_color: color(&self.heading_color, default.heading_color)?,
+            ..default
+        })
+    }
 }
 
 /// `#rrggbb` or `#rrggbbaa` as RGBA bytes.
@@ -225,6 +279,18 @@ fn check(case: &Case, dir: &Path, out: &Path, bless: bool) -> Result<String, Str
     let map = engine.create_map(case.camera()?);
     map.resize(case.size[0], case.size[1], case.pixel_ratio);
     map.set_language(case.language.as_deref());
+    if let Some(puck) = &case.puck {
+        map.set_puck_style(puck.style()?);
+    }
+    if let Some(location) = &case.location {
+        let [lng, lat] = location.position;
+        map.set_location(Some(Location {
+            accuracy: location.accuracy,
+            heading: location.heading,
+            animated: false,
+            ..Location::new(LngLat::new(lng, lat))
+        }));
+    }
     map.set_style(style.with_theme(case.theme.as_deref()));
     let partial = !case.failing.is_empty();
     let snapshot = map.snapshot(if partial { SETTLE } else { TIMEOUT })?;

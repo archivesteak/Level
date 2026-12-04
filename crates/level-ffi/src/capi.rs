@@ -19,10 +19,17 @@ use level::{
 use parking_lot::Mutex;
 
 mod camera;
+mod location;
 mod markers;
+mod query;
 
 pub use camera::*;
+pub use location::*;
 pub use markers::*;
+pub use query::*;
+
+mod style;
+pub use style::*;
 
 /// A map engine. One per process; see `lvl_engine_new`.
 pub struct LvlEngine {
@@ -1251,9 +1258,10 @@ mod tests {
         (a - b).abs() < 1e-6
     }
 
-    /// Every camera and marker call (`capi/camera.rs`, `capi/markers.rs`), with what it does, without a GPU surface.
+    /// Every camera, marker and location call (`capi/camera.rs`, `capi/markers.rs`, `capi/location.rs`), with what it
+    /// does, without a GPU surface.
     #[test]
-    fn camera_and_markers() {
+    fn camera_markers_and_location() {
         let host =
             LvlHost { ctx: null_mut(), fetch: None, cancel: None, wake: None, request_vsync: None, release: None };
         let config = LvlEngineConfig { cache_dir: null_mut(), cache_max_bytes: 0, backend: LvlBackend::Auto, host };
@@ -1383,6 +1391,36 @@ mod tests {
             assert_eq!(places[0].opacity, 0.0, "hidden");
             assert!(lvl_map_remove_marker(map, pin_id));
             assert!(!lvl_map_remove_marker(map, pin_id));
+
+            // The location puck: hidden at first; read back as set, without accuracy or heading as NaN.
+            let mut here = lvl_location(0.0, 0.0);
+            assert!(here.animated && here.accuracy.is_nan() && here.heading.is_nan());
+            assert!(!lvl_map_location(map, &mut here));
+            let fix = LvlLocation { accuracy: 20.0, heading: 90.0, ..lvl_location(camera.lng, camera.lat) };
+            lvl_map_set_location(map, &fix);
+            assert!(lvl_map_location(map, &mut here));
+            assert_eq!(here, fix);
+            assert!(!lvl_map_location(map, null_mut()));
+            lvl_map_set_location(map, &LvlLocation { accuracy: -5.0, animated: false, ..fix });
+            assert!(lvl_map_location(map, &mut here));
+            assert!(here.accuracy.is_nan() && here.heading == 90.0 && !here.animated, "{here:?}");
+            lvl_map_set_location(map, &lvl_location(f64::NAN, 0.0));
+            assert!(!lvl_map_location(map, &mut here), "not finite: hidden");
+            lvl_map_set_location(map, &fix);
+            lvl_map_set_location(map, std::ptr::null());
+            assert!(!lvl_map_location(map, &mut here));
+            // Its look: Level's own, then the app's with an icon for the dot, then Level's again.
+            let mut style = lvl_puck_style();
+            assert_eq!((style.dot_radius, style.heading_spread), (6.0, 60.0));
+            assert!(style.dot_icon.is_null() && style.heading_icon.is_null());
+            style.dot_color = [1.0, 0.0, 0.0, 1.0];
+            style.dot_icon = c"me".as_ptr();
+            lvl_map_set_puck_style(map, &style);
+            let set = (*map).map.puck_style();
+            assert_eq!(set.dot_color, [1.0, 0.0, 0.0, 1.0]);
+            assert_eq!((set.dot_icon.as_deref(), set.heading_icon), (Some("me"), None));
+            lvl_map_set_puck_style(map, std::ptr::null());
+            assert_eq!((*map).map.puck_style(), level::PuckStyle::default());
 
             lvl_map_free(map);
             lvl_engine_free(engine);
@@ -1543,6 +1581,15 @@ mod tests {
             lvl_map_gesture(map, &tap, now + 3);
             lvl_map_gesture(map, std::ptr::null(), now + 4);
             lvl_map_scroll_zoom(map, 0.5, 32.0, 24.0, false);
+            // Nothing loads without a fetcher: no features, as a JSON array.
+            let land = [c"land".as_ptr()];
+            for found in [
+                lvl_map_query_point(map, 10.0, 12.0, 8.0, std::ptr::null(), 0),
+                lvl_map_query_box(map, 40.0, 30.0, 0.0, 0.0, land.as_ptr(), 1),
+            ] {
+                assert_eq!(CStr::from_ptr(found).to_str().unwrap(), "[]");
+                lvl_string_free(found);
+            }
             let mut image = LvlImage { width: 0, height: 0, rgba: null_mut(), len: 0, complete: true };
             // Without a fetcher nothing loads: the snapshot times out, showing the background.
             let snapped = lvl_map_snapshot(map, 200, &mut image);

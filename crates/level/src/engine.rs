@@ -16,9 +16,11 @@ use crate::control::{Control, SharedControl};
 use crate::fetch::Fetcher;
 pub use crate::gpu_thread::HostFrameResult;
 use crate::gpu_thread::geojson::GeoJson;
-use crate::gpu_thread::{self, Msg};
+use crate::gpu_thread::{self, BuildStats, Msg};
 use crate::loader::Loader;
+use crate::location::{Location, PuckStyle};
 use crate::markers::{Marker, MarkerId, MarkerPlace};
+use crate::query::{QueryRegion, RenderedFeature};
 use crate::resources::Resources;
 use crate::style::MapStyle;
 use crate::surface::SurfaceSource;
@@ -29,6 +31,7 @@ use level_geo::{
     GestureConfig, LngLat, LngLatBounds, PlatformGesture, TouchEvent, Transition, Viewport,
 };
 use level_render::{GeometryAllocator, GpuOptions, Image};
+use level_style::{Style, StyleChange, StyleError};
 use level_text::{FontError, IconAtlas, IconError, IconImage, VectorIcon};
 
 /// Identifies a map within its engine.
@@ -187,6 +190,9 @@ pub struct MapTap {
     pub position: DVec2,
     /// The point on the map there, or `None` above the horizon.
     pub coordinate: Option<LngLat>,
+    /// The features of the style's [interactive](level_style::Layer::interactive) layers there (within a finger's
+    /// slop), topmost layer first.
+    pub features: Vec<crate::query::RenderedFeature>,
 }
 
 /// A frame the host asked for with [`Map::host_frame`], being drawn.
@@ -231,6 +237,17 @@ pub struct Snapshot {
     pub complete: bool,
 }
 
+/// The tile builds workers have finished, from [`Engine::tile_builds`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TileBuilds {
+    /// Whole tiles.
+    pub tiles: u64,
+    /// Patches: some style layers of a tile, rebuilt after a runtime edit.
+    pub patches: u64,
+    /// Style layers built, over both.
+    pub layers: u64,
+}
+
 pub(crate) struct Shared {
     pub(crate) commands: Sender<Msg>,
     pub(crate) events: Mutex<VecDeque<Event>>,
@@ -241,6 +258,8 @@ pub(crate) struct Shared {
     pub(crate) cache: Option<Arc<DiskCache>>,
     pub(crate) loader: Loader,
     pub(crate) resources: Resources,
+    /// What workers built.
+    pub(crate) builds: Arc<BuildStats>,
     /// Whether icon surfaces work: 0 until the GPU is ready, then 1 (yes) or 2 (no).
     #[cfg(all(target_os = "android", feature = "vulkan"))]
     pub(crate) icon_surfaces: std::sync::atomic::AtomicU8,
@@ -308,6 +327,7 @@ impl Engine {
             cache,
             loader,
             resources: Resources::new(),
+            builds: Arc::default(),
             #[cfg(all(target_os = "android", feature = "vulkan"))]
             icon_surfaces: std::sync::atomic::AtomicU8::new(0),
         });
@@ -330,7 +350,7 @@ impl Engine {
         let id = MapId(self.shared.next_map.fetch_add(1, Ordering::Relaxed));
         let control = Control::shared(CameraController::new(camera.sanitized(), Viewport::default()));
         self.shared.send(Msg::CreateMap { map: id, control: control.clone() });
-        Map { id, shared: self.shared.clone(), control }
+        Map { id, shared: self.shared.clone(), control, style: Mutex::new(None) }
     }
 
     /// A cheap, thread-safe handle for delivering vsync callbacks, for display-link threads created before the engine.
@@ -377,6 +397,16 @@ impl Engine {
     /// The on-disk tile cache, if enabled.
     pub fn disk_cache(&self) -> Option<&DiskCache> {
         self.shared.cache.as_deref()
+    }
+
+    /// The tile builds workers have finished since the engine started, over every map. For tests and diagnostics.
+    pub fn tile_builds(&self) -> TileBuilds {
+        let builds = &self.shared.builds;
+        TileBuilds {
+            tiles: builds.tiles.load(Ordering::Relaxed),
+            patches: builds.patches.load(Ordering::Relaxed),
+            layers: builds.layers.load(Ordering::Relaxed),
+        }
     }
 
     /// Adds a font file (TrueType or OpenType; the first face of a collection) for every map, and returns its full
@@ -497,6 +527,9 @@ pub struct Map {
     shared: Arc<Shared>,
     /// The camera and gestures, shared with the GPU thread.
     control: SharedControl,
+    /// The style as the calls so far left it: runtime edits are checked against it (the GPU thread has its own copy).
+    /// Locked while an edit is sent, so the GPU thread gets them in the order they were made.
+    style: Mutex<Option<Arc<Style>>>,
 }
 
 impl fmt::Debug for Map {
@@ -511,9 +544,103 @@ impl Map {
         self.id
     }
 
-    /// Replaces what the map draws. Tiles of the old style stop loading at once.
+    /// Replaces what the map draws, runtime edits included. Tiles of the old style stop loading at once.
     pub fn set_style(&self, style: MapStyle) {
+        let mut copy = self.style.lock();
+        *copy = Some(style.shared_document().clone());
         self.shared.send(Msg::SetStyle { map: self.id, style: Box::new(style) });
+    }
+
+    /// Adds a layer from JSONC, below the layer `before`, or on top when `before` is `None` (`docs/STYLE.md` §13). The
+    /// tiles in view build it alone, and the rest of each tile stays as it is.
+    ///
+    /// Every edit is checked at once, exactly as the same content in a style document, against the style as the calls
+    /// so far left it; a map without a style starts from an empty one. The map then applies it on its own thread,
+    /// redoing as little as the returned [`StyleChange`] says. [`set_style`](Self::set_style) drops every edit.
+    ///
+    /// # Errors
+    ///
+    /// When `before` isn't a layer (`unknown-layer`), the id is taken (`duplicate-layer-id`), or the layer is invalid.
+    /// Positions in the error point into `json`. The style is unchanged.
+    pub fn add_layer_json(&self, json: &str, before: Option<&str>) -> Result<StyleChange, StyleError> {
+        self.edit_style(|style| style.add_layer_json(json, before))
+    }
+
+    /// Removes the layer `id`. Its buckets are dropped; nothing is rebuilt.
+    ///
+    /// # Errors
+    ///
+    /// When there's no such layer (`unknown-layer`, with a suggestion).
+    pub fn remove_layer(&self, id: &str) -> Result<StyleChange, StyleError> {
+        self.edit_style(|style| style.remove_layer(id))
+    }
+
+    /// Sets a property (or common field) of layer `layer` from a JSON value; `null` resets it to its default. `name` is
+    /// any layer key except `id`, `type` and `source`; nested keys use dots (`text_background.radius`). A paint value
+    /// blends from the old one over the layer's transition, with no tile work; other changes rebuild the layer alone
+    /// in the tiles in view, which draw the old version until then.
+    ///
+    /// # Errors
+    ///
+    /// When the layer doesn't exist, `name` isn't a key of this layer type (`unknown-key`, an error here), or the
+    /// value is invalid for it. Positions in the error point into the JSON text of `value`. The style is unchanged.
+    pub fn set_layer_property(
+        &self,
+        layer: &str,
+        name: &str,
+        value: serde_json::Value,
+    ) -> Result<StyleChange, StyleError> {
+        self.edit_style(|style| style.set_layer_property(layer, name, value))
+    }
+
+    /// Sets the filter of layer `layer` from expression text; an empty string removes it. The layer is rebuilt alone in
+    /// the tiles in view.
+    ///
+    /// # Errors
+    ///
+    /// When the layer doesn't exist or is a background layer, or the filter doesn't compile to a Bool that depends
+    /// only on zoom and feature data. Positions in the error point into `filter`. The style is unchanged.
+    pub fn set_filter(&self, layer: &str, filter: &str) -> Result<StyleChange, StyleError> {
+        self.edit_style(|style| style.set_filter(layer, filter))
+    }
+
+    /// Adds a source from JSONC (a vector source from a TileJSON URL or URL templates, or GeoJSON). It loads nothing
+    /// until a layer draws it.
+    ///
+    /// # Errors
+    ///
+    /// When `id` is empty or taken, or the source is invalid (positions point into `json`). The style is unchanged.
+    pub fn add_source_json(&self, id: &str, json: &str) -> Result<StyleChange, StyleError> {
+        self.edit_style(|style| style.add_source_json(id, json))
+    }
+
+    /// Removes the source `id`, and its tiles.
+    ///
+    /// # Errors
+    ///
+    /// When there's no such source, or layers still draw it (the error names them). The style is unchanged.
+    pub fn remove_source(&self, id: &str) -> Result<StyleChange, StyleError> {
+        self.edit_style(|style| style.remove_source(id))
+    }
+
+    /// Makes `edit` to the map's copy of its style and, if it's valid, has the GPU thread show the result.
+    fn edit_style(
+        &self,
+        edit: impl FnOnce(&mut Style) -> Result<StyleChange, StyleError>,
+    ) -> Result<StyleChange, StyleError> {
+        let mut copy = self.style.lock();
+        let mut document = match &*copy {
+            Some(document) => Style::clone(document),
+            None => Style::from_jsonc(r#"{ "version": 1, "layers": [] }"#)?,
+        };
+        let change = edit(&mut document)?;
+        if change == StyleChange::None {
+            return Ok(change);
+        }
+        let document = Arc::new(document);
+        *copy = Some(document.clone());
+        self.shared.send(Msg::EditStyle { map: self.id, document, change: change.clone() });
+        Ok(change)
     }
 
     /// Shows the style in another theme (`None`: its base palette; unknown names show the base palette too). When
@@ -682,6 +809,42 @@ impl Map {
     /// Where marker `id` is now, if it's shown (see [`markers_at`](Self::markers_at)).
     pub fn marker_place(&self, id: MarkerId) -> Option<MarkerPlace> {
         self.with_markers(|markers, transform, icons| markers.place(id, transform, icons))
+    }
+
+    /// The features the map draws in `region` now, of `layers` (their ids; `None`: every layer), topmost layer first
+    /// (see [`crate::query`]). Asks the GPU thread, so it **blocks** until the thread gets to it: at most about a frame.
+    /// Markers aren't features: see [`markers_at`](Self::markers_at).
+    pub fn query_rendered_features(&self, region: QueryRegion, layers: Option<&[&str]>) -> Vec<RenderedFeature> {
+        let (done, wait) = crossbeam_channel::bounded(1);
+        let layers = layers.map(|ids| ids.iter().map(|id| (*id).to_owned()).collect());
+        self.shared.send(Msg::Query { map: self.id, region, layers, done });
+        wait.recv().unwrap_or_default()
+    }
+
+    /// Shows the location puck at `location` (see [`Location`]), or hides it (`None`). An
+    /// [animated](Location::animated) location glides there over 500 ms from where the puck is shown; the first one,
+    /// and one that isn't animated, show at once. The puck is drawn in the map's own frames, above every label and
+    /// below the markers, and labels keep clear of its dot. It isn't drawn until the map has a style.
+    pub fn set_location(&self, location: Option<Location>) {
+        self.control.lock().puck.set(location, crate::clock::now_ns());
+        self.shared.send(Msg::Wake { map: self.id });
+    }
+
+    /// The location as last set (not where the puck is during a glide).
+    pub fn location(&self) -> Option<Location> {
+        self.control.lock().puck.location()
+    }
+
+    /// Sets how the location puck looks: its colours and sizes, and the app's icons in place of Level's dot and
+    /// heading cone.
+    pub fn set_puck_style(&self, style: PuckStyle) {
+        self.control.lock().puck.set_style(style);
+        self.shared.send(Msg::Wake { map: self.id });
+    }
+
+    /// How the location puck looks.
+    pub fn puck_style(&self) -> PuckStyle {
+        self.control.lock().puck.style().clone()
     }
 
     /// Runs `f` with the markers, the camera now and the icons. The icon atlas is locked before `control`, never

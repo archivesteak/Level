@@ -52,8 +52,11 @@ data class MapGestures(
             (if (doubleTapZoom) 16 else 0) or (if (twoFingerTapZoom) 32 else 0) or (if (oneFingerZoom) 64 else 0)
 }
 
-/** A tap or long press on the map: where on screen ([position], dp from the map's top-left) and on the map. */
-data class MapClick(val position: DpOffset, val point: LngLat?)
+/**
+ * A tap or long press on the map: where on screen ([position], dp from the map's top-left) and on the map ([point],
+ * null above the horizon), and the [features] there of the style's `interactive` layers, topmost first.
+ */
+data class MapClick(val position: DpOffset, val point: LngLat?, val features: List<MapFeature> = emptyList())
 
 /**
  * A Level map. It draws on its own SurfaceView layer (lowest latency); Compose content placed on top of it draws
@@ -71,7 +74,8 @@ data class MapClick(val position: DpOffset, val point: LngLat?)
  * rest, and fits keep clear of it. [gestures] picks which gestures move the map. [onClick] and [onLongClick] get taps
  * and long presses on the map (a tap waits out the double-tap timeout; taps on markers go to the markers).
  *
- * [content] puts the app's own things on the map: [Marker]s and [MarkerView]s.
+ * [content] puts the app's own things on the map: [Marker]s, [MarkerView]s and the user's [LocationPuck], and data
+ * drawn by the style: [GeoJsonSource]s and [StyleLayer]s. [LevelMapState] edits the style at runtime.
  */
 @Composable
 fun LevelMap(
@@ -126,6 +130,8 @@ fun LevelMap(
                 "click" -> currentOnClick?.invoke(mapClick(event))
                 "long_press" -> currentOnLongClick?.invoke(mapClick(event))
                 "marker_click" -> scope.clicks[event.getLong("marker")]?.invoke()
+                // Bad GeoJSON data, or data for a source the style doesn't have.
+                "source_error" -> Log.w("Level", "source ${event.optString("source")}: ${event.optString("message")}")
             }
         }
         onDispose { engine.unlisten(id) }
@@ -146,6 +152,8 @@ fun LevelMap(
         } else {
             Native.mapSetTheme(map, currentTheme, false)
             shown.theme = currentTheme
+            // Style edits apply to it from now on.
+            state.styleShown(map)
         }
         onDispose { }
     }
@@ -216,7 +224,7 @@ fun LevelMap(
 private fun mapClick(event: JSONObject): MapClick {
     val position = DpOffset(event.getDouble("x").toFloat().dp, event.getDouble("y").toFloat().dp)
     val point = if (event.has("lng")) LngLat(event.getDouble("lng"), event.getDouble("lat")) else null
-    return MapClick(position, point)
+    return MapClick(position, point, mapFeatures(event.optJSONArray("features")))
 }
 
 /**

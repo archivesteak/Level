@@ -33,6 +33,23 @@ private let pin = LevelVectorIcon(
 
 private let pinTip = LevelMarkerPlacement(anchor: CGPoint(x: 0.5, y: 1))
 
+/// Light rail stops downtown, as GeoJSON.
+private let stops = #"""
+{ "type": "FeatureCollection", "features": [
+  { "type": "Feature", "properties": { "name": "Pioneer Square" }, "geometry": { "type": "Point", "coordinates": [-122.6790, 45.5189] } },
+  { "type": "Feature", "properties": { "name": "Galleria" }, "geometry": { "type": "Point", "coordinates": [-122.6812, 45.5220] } },
+  { "type": "Feature", "properties": { "name": "Old Town" }, "geometry": { "type": "Point", "coordinates": [-122.6734, 45.5245] } },
+  { "type": "Feature", "properties": { "name": "Rose Quarter" }, "geometry": { "type": "Point", "coordinates": [-122.6668, 45.5306] } },
+  { "type": "Feature", "properties": { "name": "Convention Center" }, "geometry": { "type": "Point", "coordinates": [-122.6628, 45.5287] } }
+] }
+"""#
+
+/// The stops as dots.
+private let stopsLayer = #"""
+{ "id": "stops", "type": "circle", "source": "stops",
+  "radius": 7, "color": "#e8590c", "stroke_width": 2, "stroke_color": "#ffffff" }
+"""#
+
 /// Launched with `-probe`: an engine dot and a view ring at one point while the map pans by itself, to measure that
 /// view markers move exactly with the map (CI records it).
 private let probe = ProcessInfo.processInfo.arguments.contains("-probe")
@@ -49,14 +66,23 @@ struct DemoView: View {
     @State private var map = LevelMapController(camera: portland)
     @State private var dropped: [DroppedPin] = []
     @State private var selected: String?
+    @State private var here = simulatedLocation(step: 0)
+    @State private var showsStops = false
+    @State private var blueWater = false
+    @State private var buildings = true
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             LevelMap(controller: map, theme: colorScheme == .dark ? "dark" : nil,
-                     onTap: { _ in selected = nil },
+                     // A tap on a place's name selects it (Level Light's place names are interactive).
+                     onTap: { tap in selected = tap.features.first?.properties["name"]?.stringValue },
                      onLongPress: { tap in
                          if let coordinate = tap.coordinate { dropped.append(DroppedPin(coordinate: coordinate)) }
                      }) {
+                // The user's location, simulated: it glides from fix to fix.
+                if !probe {
+                    LevelLocationPuck(here)
+                }
                 // A SwiftUI view as an icon: the engine draws it (again when `key` changes), labels keep clear of it.
                 LevelMarker(CLLocationCoordinate2D(latitude: 45.5231, longitude: -122.6813),
                             icon: .view(key: selected == "Powell's") { PriceTag(text: "Powell's", selected: selected == "Powell's") },
@@ -79,6 +105,11 @@ struct DemoView: View {
                                 onTap: { dropped.removeAll { $0.id == point.id } })
                         .id(point.id)
                 }
+                // GeoJSON drawn by the style, below the labels.
+                if showsStops {
+                    LevelGeoJSONSource("stops", json: stops)
+                    LevelStyleLayer(stopsLayer, below: "street-names")
+                }
                 if probe {
                     LevelMarker(probePoint, icon: .vector(probeDot),
                                 placement: LevelMarkerPlacement(zIndex: 10, blocksLabels: false))
@@ -95,10 +126,35 @@ struct DemoView: View {
                     Button("Fit pins") { map.fit(dropped.map(\.coordinate), padding: UIEdgeInsets(top: 48, left: 48, bottom: 48, right: 48)) }
                 }
                 .buttonStyle(.bordered)
-                Text("Level \(Level.version) · \(selected ?? "long-press to drop a pin")")
+                // The style, edited at runtime: a paint colour fades, a hidden layer just stops drawing.
+                HStack(spacing: 8) {
+                    Button(blueWater ? "Grey water" : "Blue water") {
+                        blueWater.toggle()
+                        try? map.setLayerProperty("color", of: "water", to: blueWater ? "#6fa8dc" : "@water")
+                    }
+                    Button(buildings ? "Hide buildings" : "Show buildings") {
+                        buildings.toggle()
+                        try? map.setLayerProperty("visible", of: "building", to: .bool(buildings))
+                    }
+                    Button(showsStops ? "Hide stops" : "Stops") { showsStops.toggle() }
+                }
+                .buttonStyle(.bordered)
+                Text("Level \(Level.version) · \(selected ?? "tap a place, long-press to drop a pin")")
                     .font(.caption)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
             }
             .padding(12)
+        }
+        .task {
+            // The simulated ride: a fix a second.
+            var step = 0
+            while !probe && !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                step += 1
+                here = simulatedLocation(step: step)
+            }
         }
         .task {
             guard probe else { return }
@@ -112,6 +168,19 @@ struct DemoView: View {
             }
         }
     }
+}
+
+/// A ride round downtown Portland, one fix a second, standing in for the device's location so the demo needs no
+/// permission: a circle of 150 m, clockwise, heading along it, the accuracy wandering between 5 and 25 m.
+private func simulatedLocation(step: Int) -> LevelLocation {
+    let angle = Double(step) * 3
+    let radians = angle * .pi / 180
+    let metresPerDegree = 111_320.0
+    let centre = portland.center
+    let latitude = centre.latitude + 150 * cos(radians) / metresPerDegree
+    let longitude = centre.longitude + 150 * sin(radians) / (metresPerDegree * cos(centre.latitude * .pi / 180))
+    return LevelLocation(CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+                         accuracy: 15 + 10 * sin(Double(step) / 5), heading: angle + 90)
 }
 
 private struct DroppedPin: Identifiable {

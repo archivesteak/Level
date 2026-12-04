@@ -9,12 +9,14 @@
 //! confirmation, a tile retry) wake the thread without a frame.
 
 pub(crate) mod geojson;
+mod query;
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -27,20 +29,23 @@ use level_render::{
     LayerDraw, MapRenderer, MeshKind as RenderMesh, OffscreenTarget, PageWrite, Pipelines, SurfaceTarget,
     SymbolAtlases, SymbolFrame, TILE_EXTENT, TileDraw,
 };
-use level_style::Palette;
+use level_style::{Layer, LayerKind, Palette, Style, StyleChange};
 use level_text::IconKind;
 
 use crate::clock;
 use crate::control::SharedControl;
 use crate::engine::{self, Event, FrameClock, MapId, MapTap, Shared, Snapshot};
 use crate::loader::{Build, Done, LoadHandle, LoadRequest, Loaded};
+use crate::location::PuckFrame;
 use crate::markers::{Marker, MarkerId};
 use crate::resources::Resources;
 use crate::source::{self, Resolved};
-use crate::style::{CompiledSource, CompiledStyle, DrawKind, LayerUniforms, MapStyle, SourceTiles};
+use crate::style::{
+    CompiledLayer, CompiledSource, CompiledStyle, DrawKind, FadeFrom, LayerUniforms, MapStyle, PaintFade, SourceTiles,
+};
 use crate::surface::SurfaceSource;
 use crate::symbols::{DrawnTile, FrameInput, FrameMarkers, MapSymbols};
-use crate::tiles::{BuiltTile, GpuUploader, ReadyTile, TileSet, UploadBudget, View};
+use crate::tiles::{BuiltTile, GpuUploader, Patch, ReadyTile, TileSet, UploadBudget, View};
 
 /// The background before a style says otherwise: Level Light's land colour.
 const DEFAULT_BACKGROUND: [f32; 4] = [0.953, 0.953, 0.953, 1.0];
@@ -84,6 +89,13 @@ pub(crate) enum Msg {
     SetStyle {
         map: MapId,
         style: Box<MapStyle>,
+    },
+    /// The map's style, edited at runtime ([`Map::add_layer_json`](crate::Map::add_layer_json) and the other edits),
+    /// and what the edit changed.
+    EditStyle {
+        map: MapId,
+        document: Arc<Style>,
+        change: StyleChange,
     },
     SetTheme {
         map: MapId,
@@ -130,6 +142,13 @@ pub(crate) enum Msg {
         map: MapId,
         timeout_ns: u64,
         done: Sender<Result<Snapshot, String>>,
+    },
+    /// The features drawn in `region`, of `layers` (all when `None`).
+    Query {
+        map: MapId,
+        region: crate::query::QueryRegion,
+        layers: Option<Vec<String>>,
+        done: Sender<Vec<crate::query::RenderedFeature>>,
     },
     /// The host drives the map's frames ([`Map::set_host_paced`](crate::Map::set_host_paced)).
     SetHostPaced {
@@ -215,6 +234,36 @@ struct SourceState {
     complete: bool,
     /// A GeoJSON source's data and index. (Its indexing uses `pending`, `retry_at_ns` and `failures`.)
     geojson: Option<geojson::GeoJsonState>,
+    /// No layer draws it (one added at runtime, until a layer uses it; or removed): it loads nothing.
+    idle: bool,
+}
+
+impl SourceState {
+    /// Source `source` of `style`, with nothing loaded yet.
+    fn new(generation: u64, style: &MapStyle, source: &CompiledSource) -> Self {
+        let resolved = match &source.tiles {
+            SourceTiles::Templates(urls) => {
+                Some(Resolved::from_templates(urls.clone(), 0, 14).with_zoom_range(source.min_zoom, source.max_zoom))
+            }
+            SourceTiles::TileJson(_) | SourceTiles::GeoJson | SourceTiles::Removed => None,
+        };
+        Self {
+            generation,
+            resolved,
+            pending: None,
+            retry_at_ns: None,
+            failures: 0,
+            tiles: TileSet::default(),
+            complete: false,
+            geojson: geojson::state_for(style, source),
+            idle: source.build.is_empty(),
+        }
+    }
+
+    /// Everything the view wants from it has arrived (or it has nothing to draw).
+    fn settled(&self) -> bool {
+        self.idle || (self.resolved.is_some() && self.complete)
+    }
 }
 
 impl Drop for SourceState {
@@ -294,6 +343,8 @@ struct MapState {
     /// The markers as of the frame, and their generations (copied from `control` when they change).
     markers: Vec<(MarkerId, Arc<Marker>)>,
     marker_generation: (u64, u64),
+    /// The location puck as of the frame (where it has glided to), if it's shown.
+    puck: Option<PuckFrame>,
     /// A tap on a clickable marker, reported as it ended: the click that confirms it isn't also a map click.
     marker_tap: Option<DVec2>,
     style: Option<CompiledStyle>,
@@ -346,6 +397,7 @@ impl MapState {
             events: Vec::new(),
             markers: Vec::new(),
             marker_generation: (0, 0),
+            puck: None,
             marker_tap: None,
             style: None,
             language: None,
@@ -384,12 +436,13 @@ impl MapState {
         self.wants_frame() && (!self.host_paced || !self.snapshots.is_empty())
     }
 
-    /// Every source is resolved, every tile the view wants has arrived, no theme switch is fading and labels have
-    /// settled.
+    /// Every source is resolved, every tile the view wants has arrived, no theme switch or paint edit is fading and
+    /// labels have settled.
     fn is_complete(&self) -> bool {
         self.palette_fade.is_none()
+            && self.style.as_ref().is_none_or(|style| style.fades.is_empty())
             && !self.symbols_settling
-            && self.sources.iter().all(|s| s.resolved.is_some() && s.complete)
+            && self.sources.iter().all(SourceState::settled)
     }
 
     /// A new generation for a source's loads.
@@ -609,6 +662,11 @@ impl GpuThread {
                     set_style(state, &style, &self.shared.resources);
                 }
             }
+            Msg::EditStyle { map, document, change } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    edit_style(state, document, &change, &self.shared.resources);
+                }
+            }
             Msg::SetTheme { map, theme, animated } => {
                 if let Some(state) = self.maps.get_mut(&map) {
                     set_theme(state, theme.as_deref(), animated, &self.shared.resources);
@@ -622,8 +680,8 @@ impl GpuThread {
             Msg::ResourcesChanged => {
                 for state in self.maps.values_mut() {
                     resources_changed(state, &self.shared.resources);
-                    // Markers look their icons up every frame: whatever changed, they're drawn again.
-                    if !state.markers.is_empty() {
+                    // Markers and the puck look their icons up every frame: whatever changed, they're drawn again.
+                    if !state.markers.is_empty() || state.puck.is_some() {
                         state.dirty = true;
                     }
                 }
@@ -689,6 +747,15 @@ impl GpuThread {
                 if let Some(error) = error {
                     let _ = done.send(Err(error.into()));
                 }
+            }
+            Msg::Query { map, region, layers, done } => {
+                let features = self.maps.get(&map).map_or_else(Vec::new, |state| {
+                    let resources = self.shared.resources.symbols();
+                    let icons = lock_atlas(&resources.icons);
+                    let wanted = |layer: &level_style::Layer| layers.as_ref().is_none_or(|ids| ids.contains(&layer.id));
+                    query::query(state, &icons, &region, clock::now_ns(), &wanted)
+                });
+                let _ = done.send(features);
             }
             Msg::SetHostPaced { map, on } => {
                 if let Some(state) = self.maps.get_mut(&map) {
@@ -821,7 +888,11 @@ impl GpuThread {
                 crate::markers::MarkerContent::Icon { name, .. } => **name == *shown.name,
                 crate::markers::MarkerContent::View { .. } => false,
             });
-            if in_markers || in_tiles {
+            // The puck notices its dot's new size itself (it looks its icons up every frame).
+            let in_puck = state.puck.as_ref().is_some_and(|puck| {
+                [&puck.style.dot_icon, &puck.style.heading_icon].into_iter().flatten().any(|name| **name == *shown.name)
+            });
+            if in_markers || in_tiles || in_puck {
                 state.dirty = true;
             }
             if in_markers && shown.resized {
@@ -880,10 +951,11 @@ impl GpuThread {
             state.presented_host_frame = false;
             let loader = &self.shared.loader;
             let sender = &self.shared.commands;
+            let stats = &self.shared.builds;
             let pipelines = &mut self.pipelines;
             let arena = &mut self.arena;
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                prepare(state, id, frame_time_ns, now_ns, loader, sender, ctx, arena, &mut budget);
+                prepare(state, id, frame_time_ns, now_ns, loader, sender, stats, ctx, arena, &mut budget);
                 place_symbols(state, &resources, frame_time_ns);
                 // A host-paced map drawn for a snapshot isn't shown: the host shows its frames.
                 let own_frame_of_host_paced = state.host_paced && matches!(via, Via::Own);
@@ -895,7 +967,7 @@ impl GpuThread {
                 serve_snapshots(ctx, arena, pipelines, atlases, state, now_ns);
                 outcome
             }));
-            report_camera(&self.shared, id, state);
+            report_camera(&self.shared, id, state, &resources, frame_time_ns);
             match outcome {
                 Ok(DrawOutcome::Headless) => state.dirty = false,
                 Ok(DrawOutcome::Presented { complete }) => {
@@ -959,11 +1031,21 @@ fn compositor_for(
 /// Tells the host what map `map`'s camera and gestures did: one `CameraChanged` per frame (the last reason), idles,
 /// clicks and long presses, in order. A tap on a clickable icon marker is a `MarkerClick` as soon as it ends (a
 /// second tap could still make it a double tap, which zooms as usual), and not also a click on the map.
-fn report_camera(shared: &Shared, map: MapId, state: &mut MapState) {
+fn report_camera(shared: &Shared, map: MapId, state: &mut MapState, resources: &SymbolResources, now_ns: u64) {
     let mut changed = None;
-    let transform = &state.transform;
-    let tap = |position| MapTap { map, position, coordinate: transform.unproject(position) };
-    for event in state.events.drain(..) {
+    // A tap's features: those of the interactive layers under it.
+    let interactive = state.style.as_ref().is_some_and(|s| s.style.document().layers().iter().any(|l| l.interactive));
+    let tap = |state: &MapState, position| {
+        let features = if interactive {
+            let region = crate::query::QueryRegion::Point { position, radius: query::TAP_RADIUS_PX };
+            query::query(state, &lock_atlas(&resources.icons), &region, now_ns, &|layer| layer.interactive)
+        } else {
+            Vec::new()
+        };
+        MapTap { map, position, coordinate: state.transform.unproject(position), features }
+    };
+    let events: Vec<ControllerEvent> = state.events.drain(..).collect();
+    for event in events {
         let event = match event {
             ControllerEvent::CameraChanged(reason) => {
                 changed = Some(reason);
@@ -979,8 +1061,8 @@ fn report_camera(shared: &Shared, map: MapId, state: &mut MapState) {
                 Event::MarkerClick { map, marker }
             }
             ControllerEvent::Tap { position } if state.marker_tap.take() == Some(position) => continue,
-            ControllerEvent::Tap { position } => Event::Click(tap(position)),
-            ControllerEvent::LongPress { position } => Event::LongPress(tap(position)),
+            ControllerEvent::Tap { position } => Event::Click(tap(state, position)),
+            ControllerEvent::LongPress { position } => Event::LongPress(tap(state, position)),
         };
         if let Some(reason) = changed.take() {
             shared.push_event(Event::CameraChanged { map, reason });
@@ -1049,8 +1131,9 @@ fn place_symbols(state: &mut MapState, resources: &SymbolResources, frame_time_n
         icons: &icons,
         now_ns: frame_time_ns,
         moving: state.animating || state.gesture_active,
-        loading: !state.sources.iter().all(|s| s.resolved.is_some() && s.complete),
+        loading: !state.sources.iter().all(SourceState::settled),
         markers,
+        puck: state.puck.as_ref(),
     };
     let fading = state.symbols.update(&input);
     drop(icons);
@@ -1070,13 +1153,50 @@ fn source_failed(source: &mut SourceState, message: &str) {
     source.retry_at_ns = Some(clock::now_ns().saturating_add(delay));
 }
 
+/// What workers built, for tests and diagnostics.
+#[derive(Debug, Default)]
+pub(crate) struct BuildStats {
+    /// Whole tiles.
+    pub tiles: AtomicU64,
+    /// Patches: some style layers of a tile, after a runtime edit.
+    pub patches: AtomicU64,
+    /// Style layers, over both.
+    pub layers: AtomicU64,
+}
+
 /// The worker step that builds tile `tile_zoom`/… with `spec`, evaluating its paint and laying out its labels at
-/// `eval_zoom`.
-fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, tile_zoom: u8, eval_zoom: u8) -> Build<BuiltTile> {
+/// `eval_zoom`: the whole tile, or a patch of only the style layers `layers` (their keys). `stats` counts it.
+fn tile_build(
+    spec: &Arc<BuildSpec>,
+    layers: Option<Arc<[u32]>>,
+    allocator: GeometryAllocator,
+    tile_zoom: u8,
+    eval_zoom: u8,
+    stats: Arc<BuildStats>,
+) -> Build<BuiltTile> {
+    let (spec, patch) = match layers {
+        None => (spec.clone(), None),
+        Some(layers) => {
+            let only: Vec<_> = spec.layers.iter().filter(|layer| layers.contains(&layer.layer)).cloned().collect();
+            // A layer the spec doesn't have may have had labels: they go.
+            let symbols = only.len() < layers.len()
+                || only.iter().any(|layer| matches!(layer.kind, level_core::bucket::LayerBuildKind::Symbol(_)));
+            let spec = BuildSpec {
+                layers: only,
+                palette: spec.palette.clone(),
+                symbols: spec.symbols.clone(),
+                language: spec.language.clone(),
+            };
+            (Arc::new(spec), Some(Patch { layers, symbols }))
+        }
+    };
     Arc::new(move |_, bytes| {
         let buckets = BUILDER
             .with(|builder| builder.borrow_mut().build_at(&spec, bytes, tile_zoom, f64::from(eval_zoom)))
             .map_err(|e| e.to_string())?;
+        let counter = if patch.is_some() { &stats.patches } else { &stats.tiles };
+        counter.fetch_add(1, Ordering::Relaxed);
+        stats.layers.fetch_add(spec.layers.len() as u64, Ordering::Relaxed);
         let symbols = (!buckets.symbols.is_empty()).then(|| Arc::new(buckets.symbols));
         // In `mesh_index` order.
         let meshes = Box::new([
@@ -1087,7 +1207,10 @@ fn tile_build(spec: Arc<BuildSpec>, allocator: GeometryAllocator, tile_zoom: u8,
             allocator.prepare(RenderMesh::Circle, buckets.circle.vertices, buckets.circle.indices),
             allocator.prepare(RenderMesh::CirclePaint, buckets.circle_paint.vertices, buckets.circle_paint.indices),
         ]);
-        Ok(BuiltTile { meshes, layers: buckets.layers, symbols, eval_zoom, build: crate::tiles::next_build() })
+        let build = crate::tiles::next_build();
+        // A whole tile keeps its bytes for rendered-feature queries; a patch goes into a ready tile that has them.
+        let data = patch.is_none().then(|| Arc::from(bytes));
+        Ok(BuiltTile { meshes, layers: buckets.layers, symbols, data, eval_zoom, build, patch: patch.clone() })
     })
 }
 
@@ -1098,23 +1221,8 @@ fn set_style(state: &mut MapState, style: &MapStyle, resources: &Resources) {
     state.icons_seen = resources.icons_generation();
     let compiled = CompiledStyle::compile(style, &resources.symbols(), state.language.as_deref());
     for source in &compiled.sources {
-        let resolved = match &source.tiles {
-            SourceTiles::Templates(urls) => {
-                Some(Resolved::from_templates(urls.clone(), 0, 14).with_zoom_range(source.min_zoom, source.max_zoom))
-            }
-            SourceTiles::TileJson(_) | SourceTiles::GeoJson => None,
-        };
         let generation = state.next_generation();
-        state.sources.push(SourceState {
-            generation,
-            resolved,
-            pending: None,
-            retry_at_ns: None,
-            failures: 0,
-            tiles: TileSet::default(),
-            complete: false,
-            geojson: geojson::state_for(style, source),
-        });
+        state.sources.push(SourceState::new(generation, style, source));
     }
     state.palette = compiled.palette.clone();
     state.palette_fade = None;
@@ -1123,16 +1231,153 @@ fn set_style(state: &mut MapState, style: &MapStyle, resources: &Resources) {
     state.dirty = true;
 }
 
+/// Shows `document`, the map's style edited at runtime (`docs/STYLE.md` §13), redoing only what `change` needs:
+///
+/// - **Paint**: new uniforms, blended from the old values over the layer's transition. No tile work; labels stay put.
+/// - **Layout**, or a layer added: the tiles in view build that layer again, alone (a patch), and draw their old
+///   buckets until it's uploaded. A layer that's now hidden just has its buckets dropped, and an edit of what isn't
+///   built (`interactive`, `accessibility`, `transition`, how labels collide) only places the labels again.
+/// - A layer removed: its buckets are dropped. A source removed: its tiles.
+/// - A source added: nothing, until a layer uses it (sources no layer draws load nothing).
+fn edit_style(state: &mut MapState, document: Arc<Style>, change: &StyleChange, resources: &Resources) {
+    let Some(old) = state.style.take() else {
+        // The map had no style: the edit was made to an empty one, which draws nothing.
+        set_style(state, &MapStyle::from_document(document), resources);
+        return;
+    };
+    let style = old.style.edited(document);
+    let mut slots = old.slots.clone();
+    let (added, removed) = match change {
+        StyleChange::LayerAdded { index, .. } => (Some(slots.layer_added(*index)), None),
+        StyleChange::LayerRemoved { index, .. } => (None, slots.layer_removed(*index)),
+        _ => (None, None),
+    };
+    let mut compiled = CompiledStyle::compile_with(&style, slots, &resources.symbols(), state.language.as_deref());
+    compiled.fades = old.fades.clone();
+    // A source added gets a place (after the others, or the one it had), and one removed stays empty in its place.
+    let restarted = match change {
+        StyleChange::SourceAdded { source } | StyleChange::SourceRemoved { source } => compiled.slots.source(source),
+        _ => None,
+    };
+    for (index, source) in compiled.sources.iter().enumerate() {
+        if index >= state.sources.len() || restarted == Some(index) {
+            let generation = state.next_generation();
+            let fresh = SourceState::new(generation, &style, source);
+            match state.sources.get_mut(index) {
+                Some(slot) => *slot = fresh,
+                None => state.sources.push(fresh),
+            }
+        }
+    }
+    match change {
+        StyleChange::Paint { layer } | StyleChange::Layout { layer } => {
+            let key = compiled.style.document().layer_index(layer).map(|index| compiled.slots.layers[index]);
+            if let Some(key) = key {
+                let paint = matches!(change, StyleChange::Paint { .. });
+                layer_edited(state, &old, &mut compiled, key, paint);
+            }
+        }
+        StyleChange::LayerAdded { .. } => {
+            if let Some((source, key)) = added.and_then(|key| Some((drawn_source(compiled.layer(key)?)?, key))) {
+                rebuild_layer(state, source, key);
+            }
+        }
+        StyleChange::LayerRemoved { .. } => {
+            if let Some((source, key)) = removed.and_then(|key| Some((drawn_source(old.layer(key)?)?, key))) {
+                state.sources[source].tiles.drop_layers(&[key]);
+                compiled.fades.retain(|fade| fade.key != key);
+            }
+            // Labels it held back can show now.
+            state.symbols.restyled();
+        }
+        _ => {}
+    }
+    state.style = Some(compiled);
+    state.dirty = true;
+}
+
+/// The paint (`paint`) or layout of the layer with key `key` changed from `old` to `compiled`.
+fn layer_edited(state: &mut MapState, old: &CompiledStyle, compiled: &mut CompiledStyle, key: u32, paint: bool) {
+    let (before, after) = (old.layer(key), compiled.layer(key).cloned());
+    let style = compiled.style.clone();
+    let old_layer = before.and_then(|l| old.style.document().layers().get(l.index as usize));
+    let new_layer = after.as_ref().and_then(|l| style.document().layers().get(l.index as usize));
+    // A paint edit that changes what's drawn (an outline added or taken away) needs the layer built again.
+    let draws_the_same = before.map(|l| l.draw) == after.as_ref().map(|l| l.draw);
+    if paint && draws_the_same {
+        let (Some(old_layer), Some(new_layer)) = (old_layer, new_layer) else { return };
+        let from = match old.fade(key) {
+            Some(fade) => fade.frozen(Arc::new(old_layer.clone())),
+            None => FadeFrom::Layer(Arc::new(old_layer.clone())),
+        };
+        compiled.fades.retain(|fade| fade.key != key);
+        let duration = style.document().layer_transition_ms(new_layer);
+        compiled.fades.extend(PaintFade::new(key, from, duration));
+        return;
+    }
+    compiled.fades.retain(|fade| fade.key != key);
+    let symbols = [old_layer, new_layer].into_iter().flatten().any(|l| matches!(l.kind, LayerKind::Symbol(_)));
+    if symbols {
+        // Labels are placed again, with what changed.
+        state.symbols.restyled();
+    }
+    if draws_the_same && old_layer.zip(new_layer).is_some_and(|(a, b)| builds_the_same(a, b)) {
+        return;
+    }
+    match (before.and_then(drawn_source), after.as_ref().and_then(drawn_source)) {
+        (_, Some(source)) => rebuild_layer(state, source, key),
+        // Hidden now.
+        (Some(source), None) => state.sources[source].tiles.drop_layers(&[key]),
+        (None, None) => {}
+    }
+}
+
+/// Has the tiles of source `source` build the layer with key `key` again, alone.
+fn rebuild_layer(state: &mut MapState, source: usize, key: u32) {
+    let generation = state.next_generation();
+    let Some(source) = state.sources.get_mut(source) else { return };
+    // Loads in flight were started with the old build step: their results are dropped, and they start again.
+    source.generation = generation;
+    source.tiles.rebuild_layers(&[key]);
+}
+
+/// The source a drawn layer builds from (none for backgrounds).
+fn drawn_source(layer: &CompiledLayer) -> Option<usize> {
+    match layer.draw {
+        DrawKind::Background => None,
+        DrawKind::Fill { source, .. }
+        | DrawKind::Line { source, .. }
+        | DrawKind::Symbol { source }
+        | DrawKind::Circle { source, .. } => Some(source),
+    }
+}
+
+/// Whether two versions of a layer build the same buckets: they differ at most in what isn't built (whether it's
+/// interactive, its accessibility label, its transition, and for labels, how they collide).
+fn builds_the_same(a: &Layer, b: &Layer) -> bool {
+    let mut b = b.clone();
+    b.interactive = a.interactive;
+    b.accessibility.clone_from(&a.accessibility);
+    b.transition_ms = a.transition_ms;
+    if let (LayerKind::Symbol(a), LayerKind::Symbol(b)) = (&a.kind, &mut b.kind) {
+        b.layout.allow_overlap = a.layout.allow_overlap;
+        b.layout.ignore_placement = a.layout.ignore_placement;
+        b.layout.optional = a.layout.optional;
+    }
+    *a == b
+}
+
 /// Shows the style in another theme (`docs/STYLE.md` §6, §11): when `animated`, the palette cross-fades over the
 /// style's transition. Tiles keep their geometry, since per-feature colours that pick a token hold the token; only
 /// sources whose tiles bake palette colours in are rebuilt, and they keep drawing until then.
 fn set_theme(state: &mut MapState, theme: Option<&str>, animated: bool, resources: &Resources) {
-    let Some(style) = state.style.as_ref().map(|s| s.style.clone()) else { return };
-    if style.theme() == theme {
+    let Some(old) = &state.style else { return };
+    if old.style.theme() == theme {
         return;
     }
     // The same document, so the same sources in the same order; later loads build with the new specs.
-    let compiled = CompiledStyle::compile(&style.with_theme(theme), &resources.symbols(), state.language.as_deref());
+    let style = old.style.clone().with_theme(theme);
+    let compiled = old.recompile(&style, &resources.symbols(), state.language.as_deref());
     refresh_sources(state, &compiled, |spec| spec.bakes_palette);
     let duration_ns = if animated { u64::from(compiled.style.document().transition_ms()) * 1_000_000 } else { 0 };
     state.palette_fade = (duration_ns > 0).then(|| PaletteFade {
@@ -1167,8 +1412,8 @@ fn set_language(state: &mut MapState, language: Option<String>, resources: &Reso
         return;
     }
     state.language = language;
-    let Some(style) = state.style.as_ref().map(|s| s.style.clone()) else { return };
-    let compiled = CompiledStyle::compile(&style, &resources.symbols(), state.language.as_deref());
+    let Some(old) = &state.style else { return };
+    let compiled = old.recompile(&old.style, &resources.symbols(), state.language.as_deref());
     refresh_sources(state, &compiled, |spec| spec.uses_language);
     state.style = Some(compiled);
     state.presented_complete = false;
@@ -1184,8 +1429,8 @@ fn resources_changed(state: &mut MapState, resources: &Resources) {
     if !(fonts_changed || icons_changed) {
         return;
     }
-    let Some(style) = state.style.as_ref().map(|s| s.style.clone()) else { return };
-    let compiled = CompiledStyle::compile(&style, &resources.symbols(), state.language.as_deref());
+    let Some(old) = &state.style else { return };
+    let compiled = old.recompile(&old.style, &resources.symbols(), state.language.as_deref());
     refresh_sources(state, &compiled, |spec| (fonts_changed && spec.uses_fonts) || (icons_changed && spec.uses_icons));
     state.style = Some(compiled);
     state.presented_complete = false;
@@ -1214,12 +1459,13 @@ fn prepare(
     now_ns: u64,
     loader: &crate::loader::Loader,
     sender: &Sender<Msg>,
+    stats: &Arc<BuildStats>,
     ctx: &GpuContext,
     arena: &mut GeometryArena,
     budget: &mut UploadBudget,
 ) {
     // The frame's camera, and where a fling or animation will end (prefetched).
-    let (mut deadline, predicted) = {
+    let (mut deadline, predicted, gliding) = {
         let mut control = state.control.lock();
         control.tick(frame_time_ns);
         let generation = control.markers.generation();
@@ -1228,6 +1474,9 @@ fn prepare(
             state.markers.clear();
             state.markers.extend(control.markers.list().map(|(id, marker)| (id, marker.clone())));
         }
+        // The puck where it has glided to by the frame's time; while it glides, frames keep coming.
+        state.puck = control.puck.frame(frame_time_ns);
+        let gliding = control.puck.gliding(frame_time_ns);
         let controller = control.controller();
         state.events.extend(controller.drain_events());
         state.transform.clone_from(controller.transform());
@@ -1236,19 +1485,27 @@ fn prepare(
         let predicted = Some(controller.predicted_camera())
             .filter(|camera| state.animating && camera != controller.camera())
             .map(|camera| Transform::new(camera, *controller.viewport()));
-        (controller.next_deadline(), predicted)
+        (controller.next_deadline(), predicted, gliding)
     };
     let animating = state.animating;
     let mut waiting_uploads = false;
     let transform = state.transform.clone();
     let data_zoom = transform.camera().zoom.floor().clamp(0.0, 30.0) as u8;
-    let fading = fade_palette(state, frame_time_ns);
+    let palette_fading = fade_palette(state, frame_time_ns);
+    let paint_fading = state.style.as_mut().is_some_and(|style| style.advance_fades(frame_time_ns));
+    let fading = palette_fading || paint_fading;
     let allocator = arena.allocator().clone();
     let mut uploader = GpuUploader { ctx, arena, budget };
 
     for (index, source) in state.sources.iter_mut().enumerate() {
         let Some(style) = &state.style else { break };
         let spec = &style.sources[index];
+        // A source no layer draws loads nothing (one added at runtime, until a layer uses it).
+        source.idle = spec.build.is_empty();
+        if source.idle {
+            source.tiles.clear();
+            continue;
+        }
         let generation = source.generation;
         // Resolve the source (TileJSON), retrying on failure.
         if source.resolved.is_none()
@@ -1286,12 +1543,12 @@ fn prepare(
             max_zoom: resolved.max_zoom,
             ..TileCoverOptions::default()
         };
-        let mut load = |tile: TileId, eval_zoom: u8, priority: i32| {
+        let mut load = |tile: TileId, eval_zoom: u8, priority: i32, layers: Option<Arc<[u32]>>| {
             let sender = sender.clone();
             let done: Done<BuiltTile> = Arc::new(move |loaded| {
                 let _ = sender.send(Msg::TileLoaded { map: id, generation, source: index, tile, loaded });
             });
-            let build = tile_build(spec.build.clone(), allocator.clone(), tile.z, eval_zoom);
+            let build = tile_build(&spec.build, layers, allocator.clone(), tile.z, eval_zoom, stats.clone());
             if let Some(data) = &geojson_index {
                 return geojson::load_tile(loader, data, tile, priority, build, done);
             }
@@ -1325,7 +1582,7 @@ fn prepare(
         deadline = Some(deadline.map_or(snapshot.deadline_ns, |d| d.min(snapshot.deadline_ns)));
     }
     state.deadline_ns = deadline;
-    state.moving = animating || waiting_uploads || fading;
+    state.moving = animating || waiting_uploads || fading || gliding;
 }
 
 enum DrawOutcome {
@@ -1562,13 +1819,13 @@ fn encode(
                 }
                 DrawKind::Fill { source, outline, .. } => {
                     let Some(group) = groups.get(source) else { continue };
-                    for (eval_zoom, draws) in part_draws(&ready, group, layer.index, Part::Fill, split) {
+                    for (eval_zoom, draws) in part_draws(&ready, group, layer.key, Part::Fill, split) {
                         if let LayerUniforms::Fill { fill, .. } = uniforms(eval_zoom) {
                             layers.push(LayerDraw::Fill { group: source as u32, paint: fill, draws });
                         }
                     }
                     if outline.is_some() {
-                        for (eval_zoom, draws) in part_draws(&ready, group, layer.index, Part::Outline, split) {
+                        for (eval_zoom, draws) in part_draws(&ready, group, layer.key, Part::Outline, split) {
                             if let LayerUniforms::Fill { outline: Some(paint), .. } = uniforms(eval_zoom) {
                                 layers.push(LayerDraw::Line { group: source as u32, paint, draws });
                             }
@@ -1577,7 +1834,7 @@ fn encode(
                 }
                 DrawKind::Line { source, .. } => {
                     let Some(group) = groups.get(source) else { continue };
-                    for (eval_zoom, draws) in part_draws(&ready, group, layer.index, Part::Line, split) {
+                    for (eval_zoom, draws) in part_draws(&ready, group, layer.key, Part::Line, split) {
                         if let LayerUniforms::Line(paint) = uniforms(eval_zoom) {
                             layers.push(LayerDraw::Line { group: source as u32, paint, draws });
                         }
@@ -1585,7 +1842,7 @@ fn encode(
                 }
                 DrawKind::Circle { source, .. } => {
                     let Some(group) = groups.get(source) else { continue };
-                    for (eval_zoom, draws) in part_draws(&ready, group, layer.index, Part::Circle, split) {
+                    for (eval_zoom, draws) in part_draws(&ready, group, layer.key, Part::Circle, split) {
                         if let LayerUniforms::Circle(paint) = uniforms(eval_zoom) {
                             layers.push(LayerDraw::Circle { group: source as u32, paint, draws });
                         }
@@ -1605,18 +1862,23 @@ fn encode(
         tiles: &tiles,
         groups: &groups,
         layers: &layers,
-        symbols: (!symbols.batches.is_empty() || !symbols.boxes.is_empty()).then(|| SymbolFrame {
-            atlases,
-            viewport: [transform.viewport().width as f32, transform.viewport().height as f32],
-            boxes: &symbols.boxes,
-            quads: &symbols.quads,
-            batches: &symbols.batches,
-        }),
+        symbols: (!symbols.batches.is_empty() || !symbols.boxes.is_empty() || !symbols.puck_parts.is_empty()).then(
+            || SymbolFrame {
+                atlases,
+                viewport: [transform.viewport().width as f32, transform.viewport().height as f32],
+                boxes: &symbols.boxes,
+                quads: &symbols.quads,
+                batches: &symbols.batches,
+                below_puck: symbols.below_puck,
+                puck: &symbols.puck_parts,
+            },
+        ),
     };
     renderer.render(ctx, arena, encoder, views, &frame);
 }
 
-/// The draws of `part` of style layer `layer` in the frame tiles `group` (whose builds are `ready`, by frame tile).
+/// The draws of `part` of the style layer with key `layer` in the frame tiles `group` (whose builds are `ready`, by
+/// frame tile).
 ///
 /// When the layer's per-feature paint samples zoom (`split`), its blend factors depend on the zoom each tile was
 /// built at, so the draws come in one list per evaluation zoom; otherwise in one list, keyed `None`.

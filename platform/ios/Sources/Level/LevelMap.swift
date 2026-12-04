@@ -1,9 +1,10 @@
 import CoreLocation
 import Observation
+import os
 import SwiftUI
 import UIKit
 
-/// A Level map in SwiftUI, with the app's markers on it:
+/// A Level map in SwiftUI, with the app's markers and the user's location on it:
 ///
 /// ```swift
 /// @State private var map = LevelMapController(camera: portland)
@@ -14,6 +15,7 @@ import UIKit
 ///     for pin in pins {
 ///         LevelMarker(pin.coordinate, icon: .vector(pin)).id(pin.id)
 ///     }
+///     LevelLocationPuck(here)
 /// }
 /// ```
 ///
@@ -166,11 +168,87 @@ public final class LevelMapController {
         view?.coordinate(for: point)
     }
 
+    /// The features the map draws within `radius` points of `point` now (see `LevelMapView.queryRenderedFeatures`;
+    /// empty before it's shown).
+    public func queryRenderedFeatures(at point: CGPoint, radius: CGFloat = 0, layers: [String]? = nil) -> [LevelFeature] {
+        view?.queryRenderedFeatures(at: point, radius: radius, layers: layers) ?? []
+    }
+
+    /// The features the map draws in `rect` of its view now (empty before it's shown).
+    public func queryRenderedFeatures(in rect: CGRect, layers: [String]? = nil) -> [LevelFeature] {
+        view?.queryRenderedFeatures(in: rect, layers: layers) ?? []
+    }
+
+    // MARK: Style editing
+    //
+    // As `LevelMapView`'s. Edits made before the map is shown wait for it, and their errors are then logged. A new
+    // `style` drops every edit; `LevelGeoJSONSource`s and `LevelStyleLayer`s in the map's content are applied again.
+
+    /// Adds a layer from JSONC (see `LevelMapView.addLayer(_:below:)`).
+    public func addLayer(_ json: String, below before: String? = nil) throws {
+        try edit { try $0.addLayer(json, below: before) }
+    }
+
+    /// Removes the layer `id` (see `LevelMapView.removeLayer(_:)`).
+    public func removeLayer(_ id: String) throws {
+        try edit { try $0.removeLayer(id) }
+    }
+
+    /// Sets a layer's property (see `LevelMapView.setLayerProperty(_:of:to:)`).
+    public func setLayerProperty(_ name: String, of layer: String, to value: LevelStyleValue) throws {
+        try edit { try $0.setLayerProperty(name, of: layer, to: value) }
+    }
+
+    /// Sets a layer's filter; nil removes it (see `LevelMapView.setFilter(_:of:)`).
+    public func setFilter(_ filter: String?, of layer: String) throws {
+        try edit { try $0.setFilter(filter, of: layer) }
+    }
+
+    /// Adds a source from JSONC (see `LevelMapView.addSource(_:json:)`).
+    public func addSource(_ id: String, json: String) throws {
+        try edit { try $0.addSource(id, json: json) }
+    }
+
+    /// Removes the source `id` (see `LevelMapView.removeSource(_:)`).
+    public func removeSource(_ id: String) throws {
+        try edit { try $0.removeSource(id) }
+    }
+
+    /// Replaces a GeoJSON source's data (see `LevelMapView.setGeoJSON(_:source:)`).
+    public func setGeoJSON(_ data: Data, source: String) {
+        try? edit { $0.setGeoJSON(data, source: source) }
+    }
+
+    /// Replaces a GeoJSON source's data with GeoJSON text.
+    public func setGeoJSON(_ json: String, source: String) {
+        setGeoJSON(Data(json.utf8), source: source)
+    }
+
+    @ObservationIgnored private var pendingEdits: [(LevelMapView) throws -> Void] = []
+
+    /// Makes `change` on the map now if it's shown, or once it is.
+    private func edit(_ change: @escaping (LevelMapView) throws -> Void) throws {
+        guard let view else {
+            pendingEdits.append(change)
+            return
+        }
+        try change(view)
+    }
+
     func attach(_ view: LevelMapView) {
         self.view?.controller = nil
         self.view = view
         view.controller = self
         refresh(from: view)
+        let edits = pendingEdits
+        pendingEdits = []
+        for change in edits {
+            do {
+                try change(view)
+            } catch {
+                styleLogger.error("style edit not made:\n\(String(describing: error), privacy: .public)")
+            }
+        }
     }
 
     func refresh(from view: LevelMapView) {
@@ -223,11 +301,15 @@ extension LevelMarker {
     }
 }
 
-/// One thing a `LevelMap` shows: an icon marker or a view marker (see `LevelMapContentBuilder`).
+/// One thing a `LevelMap` shows: an icon marker, a view marker, the location puck, a GeoJSON source or a style layer
+/// (see `LevelMapContentBuilder`).
 public struct LevelMapItem {
     enum Kind {
         case icon(LevelMarker)
         case view(coordinate: CLLocationCoordinate2D, placement: LevelMarkerPlacement, content: AnyView)
+        case puck(LevelLocationPuck)
+        case source(LevelGeoJSONSource)
+        case layer(LevelStyleLayer)
     }
 
     let kind: Kind
@@ -259,20 +341,38 @@ public struct LevelMapItem {
         switch kind {
         case .icon: AnyHashable([AnyHashable("icon"), AnyHashable(path)])
         case .view: AnyHashable([AnyHashable("view"), AnyHashable(path)])
+        // A map has one puck, wherever it is in the builder.
+        case .puck: AnyHashable([AnyHashable("puck")])
+        // And one source of each id.
+        case .source(let source): AnyHashable([AnyHashable("source"), AnyHashable(source.id)])
+        case .layer: AnyHashable([AnyHashable("layer"), AnyHashable(path)])
         }
     }
 }
 
-/// Builds a `LevelMap`'s content from `LevelMarker`s and `LevelMarkerView`s, with `if`, `switch` and `for`.
+/// Builds a `LevelMap`'s content from `LevelMarker`s, `LevelMarkerView`s, a `LevelLocationPuck`, and the
+/// `LevelGeoJSONSource`s and `LevelStyleLayer`s the style draws, with `if`, `switch` and `for`.
 @MainActor
 @resultBuilder
 public enum LevelMapContentBuilder {
+    public static func buildExpression(_ source: LevelGeoJSONSource) -> [LevelMapItem] {
+        [LevelMapItem(kind: .source(source))]
+    }
+
+    public static func buildExpression(_ layer: LevelStyleLayer) -> [LevelMapItem] {
+        [LevelMapItem(kind: .layer(layer))]
+    }
+
     public static func buildExpression(_ marker: LevelMarker) -> [LevelMapItem] {
         [LevelMapItem(kind: .icon(marker))]
     }
 
     public static func buildExpression<Content: View>(_ marker: LevelMarkerView<Content>) -> [LevelMapItem] {
         [marker.item]
+    }
+
+    public static func buildExpression(_ puck: LevelLocationPuck) -> [LevelMapItem] {
+        [LevelMapItem(kind: .puck(puck))]
     }
 
     public static func buildExpression(_ item: LevelMapItem) -> [LevelMapItem] {
@@ -337,6 +437,9 @@ extension LevelMapView {
     /// content gets `environment`'s colour scheme, locale, layout direction and type size.
     func show(_ items: [LevelMapItem], environment: EnvironmentValues) {
         var seen = Set<AnyHashable>()
+        var puck: LevelLocationPuck?
+        var sources: [LevelGeoJSONSource] = []
+        var layers: [(key: AnyHashable, layer: LevelStyleLayer)] = []
         for item in items {
             let key = item.key
             guard seen.insert(key).inserted else {
@@ -348,12 +451,20 @@ extension LevelMapView {
                 showIcon(marker, key: key)
             case .view(let coordinate, let placement, let content):
                 showView(coordinate, placement: placement, content: inheriting(content, environment), key: key)
+            case .puck(let shown):
+                puck = shown
+            case .source(let source):
+                sources.append(source)
+            case .layer(let layer):
+                layers.append((key: key, layer: layer))
             }
         }
         for (key, shown) in self.items where !seen.contains(key) {
             removeMarker(LevelMarkerID(rawValue: shown.id))
             self.items[key] = nil
         }
+        showPuck(puck)
+        showStyleContent(sources: sources, layers: layers)
     }
 
     private func showIcon(_ marker: LevelMarker, key: AnyHashable) {

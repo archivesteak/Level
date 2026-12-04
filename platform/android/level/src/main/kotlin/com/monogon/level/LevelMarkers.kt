@@ -31,8 +31,9 @@ import com.monogon.level.internal.Native
 import kotlin.math.roundToInt
 
 /**
- * What a [LevelMap]'s content can put on the map: [Marker]s showing icons, and [MarkerView]s showing composables, both
- * drawn by the engine in the map's own frames. Markers take part in label placement: labels keep clear of them.
+ * What a [LevelMap]'s content can put on the map: [Marker]s showing icons, [MarkerView]s showing composables, and the
+ * [LocationPuck], all drawn by the engine in the map's own frames. They take part in label placement: labels keep clear
+ * of them.
  */
 @Stable
 class LevelMapScope internal constructor(
@@ -129,7 +130,7 @@ private fun markerFlags(
 
 /** The name of the engine icon showing [icon], registering it while this composable uses it; null until it's ready. */
 @Composable
-private fun LevelMapScope.iconName(icon: MarkerIcon): String? {
+internal fun LevelMapScope.iconName(icon: MarkerIcon): String? {
     val name = when (icon) {
         is MarkerIcon.Named -> icon.name
         is MarkerIcon.Image, is MarkerIcon.Vector -> remember(icon) {

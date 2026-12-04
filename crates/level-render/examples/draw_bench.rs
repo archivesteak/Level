@@ -216,6 +216,8 @@ impl Symbols {
                 boxes: &self.boxes,
                 quads: &self.quads,
                 batches: &self.batches,
+                below_puck: self.batches.len(),
+                puck: &[],
             }),
         };
         self.renderer.borrow_mut().render(ctx, &self.arena, encoder, &self.target.views(), &frame);

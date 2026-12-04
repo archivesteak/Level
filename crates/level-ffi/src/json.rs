@@ -9,13 +9,18 @@
 //! | `first_frame` | `map` |
 //! | `camera_changed` | `map`, `reason`: `gesture`, `animation` or `api` |
 //! | `camera_idle` | `map` |
-//! | `click`, `long_press` | `map`, `x`, `y` (logical px), and `lng`, `lat` unless above the horizon |
+//! | `click`, `long_press` | `map`, `x`, `y` (logical px), `lng`, `lat` unless above the horizon, and `features`: the interactive layers' features there, topmost first (each as `lvl_map_query_point` gives them) |
 //! | `marker_click` | `map`, `marker` (the id from `lvl_map_add_marker`) |
 //! | `source_error` | `map`, `source` (the source's id), `message` |
 //! | `frame_wanted` | `map`: a host-paced map needs a frame (`lvl_map_set_host_paced`) |
 
-use level::{ChangeReason, Event, MapTap};
+use level::{ChangeReason, Event, MapTap, RenderedFeature};
 use serde_json::{Value, json};
+
+/// `features` as a JSON array (see [`RenderedFeature::to_json`]).
+pub(crate) fn features(features: &[RenderedFeature]) -> String {
+    Value::Array(features.iter().map(RenderedFeature::to_json).collect()).to_string()
+}
 
 /// `event` as a JSON object.
 pub(crate) fn event(event: &Event) -> String {
@@ -47,7 +52,9 @@ fn reason_name(reason: ChangeReason) -> &'static str {
 }
 
 fn tap_json(kind: &str, tap: &MapTap) -> Value {
-    let mut value = json!({ "type": kind, "map": tap.map.0, "x": tap.position.x, "y": tap.position.y });
+    let features: Vec<Value> = tap.features.iter().map(RenderedFeature::to_json).collect();
+    let mut value =
+        json!({ "type": kind, "map": tap.map.0, "x": tap.position.x, "y": tap.position.y, "features": features });
     if let Some(point) = tap.coordinate {
         value["lng"] = json!(point.lng);
         value["lat"] = json!(point.lat);
@@ -67,8 +74,20 @@ mod tests {
 
     #[test]
     fn every_event_is_a_json_object_with_a_type() {
-        let tap =
-            MapTap { map: MapId(3), position: DVec2::new(10.5, 20.0), coordinate: Some(LngLat::new(-122.5, 45.5)) };
+        let feature = RenderedFeature {
+            layer: "poi".into(),
+            source: "base".into(),
+            source_layer: Some("poi".into()),
+            id: Some(7.into()),
+            geometry: level::query::GeometryType::Point,
+            properties: serde_json::Map::new(),
+        };
+        let tap = MapTap {
+            map: MapId(3),
+            position: DVec2::new(10.5, 20.0),
+            coordinate: Some(LngLat::new(-122.5, 45.5)),
+            features: vec![feature],
+        };
         let events = [
             Event::GpuReady { backend: "Vulkan".into(), adapter: "Mali \"G715\"\t".into() },
             Event::Failed { message: "no GPU".into() },
@@ -106,5 +125,10 @@ mod tests {
             (Some(3), Some(10.5), Some(45.5))
         );
         assert!(parsed(&events[6]).get("lng").is_none(), "above the horizon: no coordinate");
+        assert_eq!(
+            (click["features"][0]["layer"].as_str(), click["features"][0]["id"].as_u64()),
+            (Some("poi"), Some(7)),
+            "the tap's features"
+        );
     }
 }

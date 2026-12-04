@@ -1,0 +1,11 @@
+{
+  "description": "The puck case turned 30° and tilted 55°: the accuracy circle lies flat on the map (an ellipse, its near side larger), while the dot stays round and the same size, facing the screen; the heading cone points where 60° east of north runs on the tilted ground (along the streets' grid as the map shows it), not 30° right of the screen's top.",
+  "builtin": "level-light",
+  "tile_corner": [15, 5217, 11721],
+  "zoom": 16.5,
+  "bearing": 30,
+  "pitch": 55,
+  "size": [512, 512],
+  "pixel_ratio": 2,
+  "location": { "position": [-122.68471, 45.51401], "accuracy": 40, "heading": 60 }
+}

@@ -12,11 +12,13 @@
 //!    variant, circles along a line label, the icon's box; each with its padding), sorted by priority (topmost layer
 //!    first, then sort key, then labels already shown, longest first, then the feature's order in its tile and a hash
 //!    of the label; a label in several tiles comes from the tile nearest the view's zoom first) and handed to
-//!    [`Placement`], after the map's markers, which labels keep clear of ([`markers`]).
+//!    [`Placement`], after the map's markers and the location puck's dot, which labels keep clear of ([`markers`],
+//!    [`puck`]).
 //! 3. **Draws** every placed or fading symbol at the current camera, with its fade opacity: its icon, its text (point
 //!    labels at the variant placed, line labels walked glyph by glyph along their projected line and turned to read
 //!    left to right, with 10° of hysteresis so they don't flip back and forth), and its text background box.
-//!    Quads are batched bottom to top by layer, each layer's icons below its text, and icon markers above them all.
+//!    Quads are batched bottom to top by layer, each layer's icons below its text, then the location puck, and icon
+//!    markers above them all.
 //!
 //! Between passes, labels keep their places and follow the camera, so a pan never makes labels jump; they only
 //! appear, disappear or change anchors at a pass, fading over 200 ms.
@@ -36,24 +38,28 @@ use level_core::placement::{
 };
 use level_core::symbol::{SymbolFeatureValues, SymbolIcon, SymbolText, TileSymbols};
 use level_geo::{Camera, DVec2, MercatorPoint, Transform, WrappedTileId};
-use level_render::{AtlasPage, BoxInstance, QuadBatch, QuadInstance};
+use level_render::{AtlasPage, BoxInstance, PuckPart, QuadBatch, QuadInstance};
 use level_style::{
-    Color, EvalContext, LayerKind, Palette, PaletteColor, Property, PropertyType, RotationAlignment, SymbolLayer,
-    SymbolPlacement,
+    Color, EvalContext, Layer, LayerKind, Palette, PaletteColor, Property, PropertyType, RotationAlignment,
+    SymbolLayer, SymbolPlacement,
 };
 use level_text::{Anchor, IconAtlas, IconEntry, IconKind, SDF_PX_PER_EM};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::location::PuckFrame;
 use crate::markers::MarkerId;
+use crate::query::QueryRegion;
 use crate::style::{CompiledStyle, DrawKind};
 use crate::tiles::ReadyTile;
 
 mod markers;
+mod puck;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use markers::FrameMarkers;
-use markers::{Change, MarkerState};
+use markers::{Change, MARKER_ORDER, MarkerState};
+use puck::PuckState;
 
 /// Placement runs at most this often while the camera pans.
 const PLACEMENT_INTERVAL_NS: u64 = 100_000_000;
@@ -105,6 +111,20 @@ impl<'a> DrawnTile<'a> {
 /// A tile build: its source, the tile, and the build ([`ReadyTile::build`]).
 type TileKey = (u32, WrappedTileId, u64);
 
+/// A label or icon a query found ([`MapSymbols::hits`]): its tile build, style layer, and feature in the tile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SymbolHit {
+    /// Its source's index in the style.
+    pub source: u32,
+    pub tile: WrappedTileId,
+    /// Which build of the tile ([`ReadyTile::build`]).
+    pub build: u64,
+    /// The style layer's position in the style document now (not its key: runtime edits move layers).
+    pub layer: u32,
+    /// The feature's position in its tile layer.
+    pub feature: u32,
+}
+
 /// What a frame's symbols depend on.
 pub(crate) struct FrameInput<'a> {
     pub transform: &'a Transform,
@@ -122,6 +142,8 @@ pub(crate) struct FrameInput<'a> {
     pub loading: bool,
     /// The map's markers.
     pub markers: FrameMarkers<'a>,
+    /// The location puck, where it is this frame; `None` while it's hidden.
+    pub puck: Option<&'a PuckFrame>,
 }
 
 /// An indexed tile: its build, its symbols and their cross-tile ids.
@@ -240,6 +262,10 @@ pub(crate) struct MapSymbols {
     pub quads: Vec<QuadInstance>,
     pub boxes: Vec<BoxInstance>,
     pub batches: Vec<QuadBatch>,
+    /// How many of `batches` (the labels') are drawn below the puck; the rest are the markers'.
+    pub below_puck: usize,
+    /// The frame's location puck, bottom first.
+    pub puck_parts: Vec<PuckPart>,
     /// The last pass's symbols in placement order (its candidates, the same order).
     entries: Vec<Entry>,
     /// Scratch.
@@ -260,17 +286,20 @@ pub(crate) struct MapSymbols {
     ahead_grid: CollisionGrid,
     /// The map's markers in placement and drawing.
     markers: MarkerState,
-    /// Markers moved since the last pass: labels are placed around them again at the next.
-    markers_moved: bool,
-    /// How many candidates of the last pass were markers: they come first, before [`entries`](Self::entries).
+    /// The location puck in placement.
+    puck: PuckState,
+    /// Markers or the puck moved since the last pass: labels are placed around them again at the next.
+    obstacles_moved: bool,
+    /// How many candidates of the last pass were markers or the puck: they come first, before
+    /// [`entries`](Self::entries).
     marker_count: usize,
 }
 
 impl MapSymbols {
-    /// Whether labels are still settling: a pass is due (tiles or markers changed), labels are fading, or new ones
-    /// wait for the view's tiles.
+    /// Whether labels are still settling: a pass is due (tiles, markers or the puck changed), labels are fading, or new
+    /// ones wait for the view's tiles.
     pub fn is_settling(&self, now_ns: u64) -> bool {
-        self.stale || self.markers_moved || self.held || self.placement.is_fading(now_ns)
+        self.stale || self.obstacles_moved || self.held || self.placement.is_fading(now_ns)
     }
 
     /// Forgets every tile and label (a new style).
@@ -283,9 +312,62 @@ impl MapSymbols {
         self.markers.hit(position)
     }
 
+    /// The labels and icons shown in `region` at `input`'s camera, in the order they're drawn: where each came from.
+    /// A label counts where its text is shown, an icon where it is (their collision shapes, padding included).
+    pub fn hits(&self, input: &FrameInput<'_>, region: &QueryRegion) -> Vec<SymbolHit> {
+        let layers = Layers::new(input);
+        let viewport = input.transform.viewport();
+        let area = [0.0, 0.0, viewport.width, viewport.height];
+        let tiles: FxHashMap<TileKey, (u32, &DrawnTile<'_>)> =
+            input.tiles.iter().enumerate().map(|(i, t)| (t.key(), (i as u32, t))).collect();
+        let (mut shapes, mut paths, mut blends) = (Shapes::default(), PathCache::default(), Blends::default());
+        let mut out = Vec::new();
+        for drawn in &self.drawn {
+            let Some(&(tile_index, tile)) = tiles.get(&drawn.key()) else { continue };
+            let opacity = self.placement.opacity(drawn.id, input.now_ns);
+            if opacity.is_hidden() {
+                continue;
+            }
+            let symbols = tile.symbols();
+            let symbol = &symbols.symbols[drawn.symbol as usize];
+            let Some(layer) = layers.get(symbol.layer) else { continue };
+            let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
+            let place = Place { input, area, tile, tile_index, symbol, layer, values: &values };
+            shapes.clear();
+            let Some(entry) = collision_shapes(&mut shapes, &mut paths, &place) else { continue };
+            let text = opacity.text > 0.0
+                && match &entry.text {
+                    Some(TextShape::Boxes(range)) => {
+                        shapes.boxes[range.clone()].iter().any(|b| region.touches_box(b.min, b.max))
+                    }
+                    Some(TextShape::Circles(range)) => {
+                        shapes.circles[range.clone()].iter().any(|c| region.touches_circle(c.center, c.radius))
+                    }
+                    None => false,
+                };
+            let icon = opacity.icon > 0.0 && entry.icon.is_some_and(|b| region.touches_box(b.min, b.max));
+            if text || icon {
+                out.push(SymbolHit {
+                    source: tile.source,
+                    tile: tile.tile,
+                    build: tile.build,
+                    layer: layer.order,
+                    feature: symbol.feature,
+                });
+            }
+        }
+        out
+    }
+
     /// A marker's icon changed size: labels are placed around it again at once.
     #[cfg_attr(not(all(target_os = "android", feature = "vulkan")), allow(dead_code))]
     pub fn markers_resized(&mut self) {
+        self.stale = true;
+    }
+
+    /// Symbol layers were edited at runtime (removed, or how their labels collide changed): labels are placed again
+    /// at once. Those that stay keep their state.
+    pub fn restyled(&mut self) {
         self.stale = true;
     }
 
@@ -299,10 +381,14 @@ impl MapSymbols {
     /// must keep coming.
     pub fn update(&mut self, input: &FrameInput<'_>) -> bool {
         self.sync_index(&input.tiles);
-        match self.markers.sync(&mut self.index, &input.markers) {
-            Change::Reshaped => self.stale = true,
-            Change::Moved => self.markers_moved = true,
-            Change::None => {}
+        let markers = self.markers.sync(&mut self.index, &input.markers);
+        let puck = self.puck.sync(&mut self.index, input.puck, input.icons);
+        for change in [markers, puck] {
+            match change {
+                Change::Reshaped => self.stale = true,
+                Change::Moved => self.obstacles_moved = true,
+                Change::None => {}
+            }
         }
         // The drawn tiles, then those gone whose labels are fading out.
         let leaving = std::mem::take(&mut self.leaving);
@@ -345,7 +431,7 @@ impl MapSymbols {
                 self.stale
                     || (self.held && !holding)
                     || (moved && (reshaped || !input.moving))
-                    || ((moved || self.markers_moved) && interval)
+                    || ((moved || self.obstacles_moved) && interval)
             }
         };
         if due {
@@ -353,7 +439,7 @@ impl MapSymbols {
             self.last_pass = Some(Pass { time_ns: input.now_ns, camera, size });
             self.stale = false;
             self.held = holding;
-            self.markers_moved = false;
+            self.obstacles_moved = false;
         }
         self.draw(input, &tiles, &layers);
         drop(tiles);
@@ -366,8 +452,8 @@ impl MapSymbols {
             // Everything has faded: labels of tiles gone are gone.
             self.drawn.retain(|d| !leaving.iter().any(|l| d.key() == (l.source, l.tile, l.build)));
         }
-        // Moved markers need a pass soon, even if nothing else moves.
-        fading || self.markers_moved
+        // Moved markers or a moved puck need a pass soon, even if nothing else moves.
+        fading || self.obstacles_moved
     }
 
     /// Brings the cross-tile index in line with the drawn tiles. New and rebuilt tiles are indexed before the tiles no
@@ -474,7 +560,7 @@ impl MapSymbols {
                 let Some(shapes) = collision_shapes(&mut self.shapes, &mut self.paths, &place) else { continue };
                 self.unsorted.push(Entry {
                     leaving: !layer.range.contains(&zoom_ahead),
-                    layer: symbol.layer,
+                    layer: layer.order,
                     sort_key: symbol.sort_key,
                     placed_since: self.placement.placed_since(id).unwrap_or(u64::MAX),
                     id,
@@ -507,8 +593,9 @@ impl MapSymbols {
         self.entries.clear();
         self.entries.extend(self.order.iter().map(|&(_, i)| self.unsorted[i as usize].clone()));
 
-        // The markers first, then labels.
+        // The markers and the puck's dot first, then labels.
         let mut candidates: Vec<Candidate<'_>> = self.markers.candidates(transform, input.icons, &input.markers, area);
+        candidates.extend(self.puck.candidate(transform, input.icons, input.puck));
         self.marker_count = candidates.len();
         candidates.extend(self.entries.iter().map(|entry| {
             let layer = layers.placeable(tiles[entry.tile as usize].symbols().symbols[entry.symbol as usize].layer);
@@ -651,8 +738,9 @@ impl MapSymbols {
             if arrivals.is_empty() {
                 continue;
             }
-            // The markers first: they move with the map too, and labels keep clear of them.
-            for obstacle in self.markers.obstacles(&transform, input.icons, &input.markers) {
+            // The markers and the puck's dot first: they move with the map too, and labels keep clear of them.
+            let dot = input.puck.and_then(|p| puck::obstacle(&transform, input.icons, p));
+            for obstacle in self.markers.obstacles(&transform, input.icons, &input.markers).chain(dot) {
                 self.ahead_grid.insert_box(&obstacle);
             }
             // Then the labels shown, then arrivals in placement order.
@@ -741,7 +829,7 @@ impl MapSymbols {
             let Some(layer) = layers.get(symbol.layer) else { continue };
             let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
             let Some(anchor) = project(input.transform, tile.tile, symbol.anchor) else { continue };
-            let order = u64::from(symbol.layer) << 1;
+            let order = u64::from(layer.order) << 1;
             let mut out = Output { sorted: &mut self.sorted, boxes: &mut self.boxes };
             let line = symbol.line.as_ref().and_then(|line| {
                 let path = self.paths.project(input.transform, tile_index as u32, tile, line.path.clone())?;
@@ -821,15 +909,29 @@ impl MapSymbols {
         self.flipped = seen_flips;
         let mut out = Output { sorted: &mut self.sorted, boxes: &mut self.boxes };
         self.markers.draw(&mut out, input.transform, input.icons, &input.markers, &self.placement, input.now_ns);
-        // Bottom to top by layer, icons below text; within that, by page, keeping the order.
+        // Bottom to top by layer, icons below text; within that, by page, keeping the order. The markers' batches start
+        // afresh, above the puck.
         self.sorted.sort_by_key(|(order, page, _)| (*order, page_rank(*page)));
-        for (_, page, quad) in self.sorted.drain(..) {
+        self.below_puck = usize::MAX;
+        for (order, page, quad) in self.sorted.drain(..) {
             let index = self.quads.len() as u32;
+            // The first marker's quad starts the batches above the puck.
+            let first_above = order >= MARKER_ORDER && self.below_puck == usize::MAX;
+            if first_above {
+                self.below_puck = self.batches.len();
+            }
             match self.batches.last_mut() {
-                Some(batch) if batch.atlas == page && batch.instances.end == index => batch.instances.end += 1,
+                Some(batch) if !first_above && batch.atlas == page && batch.instances.end == index => {
+                    batch.instances.end += 1;
+                }
                 _ => self.batches.push(QuadBatch { atlas: page, instances: index..index + 1 }),
             }
             self.quads.push(quad);
+        }
+        self.below_puck = self.below_puck.min(self.batches.len());
+        match input.puck {
+            Some(frame) => puck::draw(&mut self.puck_parts, input.transform, input.icons, frame),
+            None => self.puck_parts.clear(),
         }
     }
 }
@@ -848,6 +950,7 @@ fn page_rank(page: AtlasPage) -> (u8, u16) {
 struct Entry {
     /// The camera is leaving its layer's zoom range: it goes soon anyway, so it yields to every label that stays.
     leaving: bool,
+    /// Its layer's position in the style.
     layer: u32,
     sort_key: f32,
     placed_since: u64,
@@ -1441,7 +1544,7 @@ fn draw_line_text(
     Some(flip)
 }
 
-/// The style's symbol layers this frame, by style layer index.
+/// The style's symbol layers this frame, by layer key (what tiles label their symbols with).
 struct Layers<'s> {
     layers: FxHashMap<u32, LayerFrame<'s>>,
 }
@@ -1459,9 +1562,24 @@ impl<'s> Layers<'s> {
             let Some(style_layer) = document.layers().get(compiled.index as usize) else { continue };
             let LayerKind::Symbol(symbol) = &style_layer.kind else { continue };
             let mut frame = LayerFrame::new(symbol, &cx, zoom);
+            frame.order = compiled.index;
             frame.range = compiled.min_zoom..compiled.max_zoom;
             frame.in_range = frame.range.contains(&zoom);
-            layers.insert(compiled.index, frame);
+            // Paint just edited blends from the old values.
+            if let Some(fade) = input.style.fade(compiled.key) {
+                let values = |layer: &Layer| match &layer.kind {
+                    LayerKind::Symbol(symbol) => Some(LayerFrame::new(symbol, &cx, zoom).shared),
+                    _ => None,
+                };
+                let lerp = |a: &Option<Values>, b: &Option<Values>, t: f32| match (a, b) {
+                    (Some(a), Some(b)) => Some(a.lerp(b, t)),
+                    _ => b.clone(),
+                };
+                if let Some(from) = fade.from.blend(&values, &lerp) {
+                    frame.shared = from.lerp(&frame.shared, fade.t);
+                }
+            }
+            layers.insert(compiled.key, frame);
         }
         Self { layers }
     }
@@ -1480,6 +1598,8 @@ impl<'s> Layers<'s> {
 /// A symbol layer's values this frame, where they're the same for every feature.
 struct LayerFrame<'s> {
     symbol: &'s SymbolLayer,
+    /// Its position in the style: layers higher up place their labels first, and draw them on top.
+    order: u32,
     /// The zooms it is shown at.
     range: std::ops::Range<f64>,
     /// The zoom is in the layer's range: its symbols are placed. Outside it, those drawn fade out.
@@ -1524,6 +1644,47 @@ struct Values {
     background: Option<Background>,
 }
 
+impl Values {
+    /// Part way from these values to `to` (`t` 0–1): numbers blend linearly, colours in sRGB. A text background
+    /// coming or going switches half way.
+    fn lerp(&self, to: &Values, t: f32) -> Values {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let mix4 = |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| mix(a[i], b[i]));
+        let mix2 = |a: [f32; 2], b: [f32; 2]| [mix(a[0], b[0]), mix(a[1], b[1])];
+        let background = match (&self.background, &to.background) {
+            (Some(a), Some(b)) => Some(Background {
+                color: mix4(a.color, b.color),
+                padding: mix2(a.padding, b.padding),
+                radius: mix(a.radius, b.radius),
+                shadow: match (a.shadow, b.shadow) {
+                    (Some(sa), Some(sb)) => Some(BoxShadow {
+                        color: mix4(sa.color, sb.color),
+                        blur: mix(sa.blur, sb.blur),
+                        offset: mix2(sa.offset, sb.offset),
+                    }),
+                    _ if t < 0.5 => a.shadow,
+                    _ => b.shadow,
+                },
+            }),
+            _ if t < 0.5 => self.background.clone(),
+            _ => to.background.clone(),
+        };
+        Values {
+            text_size: mix(self.text_size, to.text_size),
+            text_color: mix4(self.text_color, to.text_color),
+            text_opacity: mix(self.text_opacity, to.text_opacity),
+            halo_color: mix4(self.halo_color, to.halo_color),
+            halo_width: mix(self.halo_width, to.halo_width),
+            halo_blur: mix(self.halo_blur, to.halo_blur),
+            icon_size: mix(self.icon_size, to.icon_size),
+            icon_color: mix4(self.icon_color, to.icon_color),
+            icon_opacity: mix(self.icon_opacity, to.icon_opacity),
+            padding: mix(self.padding, to.padding),
+            background,
+        }
+    }
+}
+
 fn number(property: &Property<f64>, cx: &EvalContext<'_>) -> f32 {
     property.eval(cx) as f32
 }
@@ -1566,6 +1727,7 @@ impl<'s> LayerFrame<'s> {
         };
         Self {
             symbol,
+            order: 0,
             range: f64::NEG_INFINITY..f64::INFINITY,
             in_range: true,
             zoom,

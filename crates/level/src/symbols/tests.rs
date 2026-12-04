@@ -77,6 +77,7 @@ impl World {
                         meshes: Default::default(),
                         layers: Vec::new(),
                         symbols: Some(Arc::new(buckets.symbols)),
+                        data: Some(Arc::from(bytes)),
                         eval_zoom: eval,
                         build: next_build(),
                     })
@@ -111,11 +112,17 @@ struct Stats {
 
 /// Runs the labels through `cameras` (one per frame), the camera moving throughout, then a second at rest.
 fn run(world: &mut World, cameras: &[Camera]) -> Stats {
-    run_with(world, cameras, &[])
+    run_with(world, cameras, &[], None)
 }
 
-/// [`run`] with `markers` on the map: no label placed or shown may overlap one.
-fn run_with(world: &mut World, cameras: &[Camera], markers: &[(MarkerId, Arc<Marker>)]) -> Stats {
+/// [`run`] with `markers` and the location `puck` on the map: no label placed or shown may overlap one, or the puck's
+/// dot.
+fn run_with(
+    world: &mut World,
+    cameras: &[Camera],
+    markers: &[(MarkerId, Arc<Marker>)],
+    puck: Option<&PuckFrame>,
+) -> Stats {
     let markers = FrameMarkers { list: markers, generation: (1, 1) };
     let mut symbols = MapSymbols::default();
     let mut stats = Stats::default();
@@ -139,6 +146,7 @@ fn run_with(world: &mut World, cameras: &[Camera], markers: &[(MarkerId, Arc<Mar
             moving: *moving,
             loading: false,
             markers,
+            puck,
         };
         let start = Instant::now();
         symbols.update(&input);
@@ -152,13 +160,15 @@ fn run_with(world: &mut World, cameras: &[Camera], markers: &[(MarkerId, Arc<Mar
         let shown = label_shapes(&symbols, &input, Parts::Shown);
         stats.most_shown = stats.most_shown.max(shown.len());
         check_overlaps(&shown, frame, "shown", &mut stats.overlaps);
-        // Markers are obstacles every label keeps clear of, within the placement area (placement sees nothing beyond it;
-        // a label off screen may reach past it).
+        // Markers and the puck's dot are obstacles every label keeps clear of, within the placement area (placement sees
+        // nothing beyond it; a label off screen may reach past it).
         let [x0, y0, x1, y1] = area(&input).map(|v| v as f32);
         let range = CollisionBox::new([x0, y0], [x1, y1]);
+        let dot = puck.and_then(|p| puck::obstacle(&transform, &world.icons, p));
         let obstacles: Vec<CollisionBox> = symbols
             .markers
             .obstacles(&transform, &world.icons, &markers)
+            .chain(dot)
             .filter(|b| shrunk(b).intersects(&range))
             .collect();
         for (id, boxes, circles) in placed.iter().chain(&shown) {
@@ -516,6 +526,7 @@ fn explain_flickers() {
             moving: true,
             loading: false,
             markers: FrameMarkers::default(),
+            puck: None,
         };
         symbols.update(&input);
         if let Some(id) = traced {
@@ -639,6 +650,7 @@ fn profile_run(world: &mut World, cameras: &[Camera]) -> [u128; 5] {
             moving: true,
             loading: false,
             markers: FrameMarkers::default(),
+            puck: None,
         };
         let start = Instant::now();
         symbols.sync_index(&input.tiles);
@@ -696,6 +708,7 @@ fn settled_labels(world: &mut World, camera: Camera, order: &[usize]) -> Vec<(Ti
             moving: false,
             loading: arrived.len() < order.len(),
             markers: FrameMarkers::default(),
+            puck: None,
         };
         symbols.update(&input);
         if frame + 1 == frames {
@@ -770,11 +783,28 @@ fn pins() -> Vec<(MarkerId, Arc<Marker>)> {
 fn labels_keep_clear_of_markers_through_zooms_and_turns() {
     let mut world = World::new(&MapStyle::light());
     let pins = pins();
-    let stats = run_with(&mut world, &path(at(14.5), at(16.8), 120, |t| t), &pins);
+    let stats = run_with(&mut world, &path(at(14.5), at(16.8), 120, |t| t), &pins, None);
     assert_clean("zoom with markers", &stats);
     let turn = at(15.5).with_bearing(90.0).with_pitch(40.0);
-    let stats = run_with(&mut world, &path(at(15.5), turn, 120, |t| t), &pins);
+    let stats = run_with(&mut world, &path(at(15.5), turn, 120, |t| t), &pins, None);
     assert_clean("turn with markers", &stats);
+}
+
+#[test]
+fn labels_keep_clear_of_the_puck_through_zooms_and_turns() {
+    let mut world = World::new(&MapStyle::light());
+    // A big dot, in the middle of downtown, with an accuracy circle and a heading (which labels don't avoid).
+    let style = crate::location::PuckStyle { dot_radius: 14.0, ..Default::default() };
+    let puck = PuckFrame { position: at(15.5).center, accuracy: Some(120.0), heading: Some(30.0), style: style.into() };
+    let stats = run_with(&mut world, &path(at(14.5), at(16.8), 120, |t| t), &[], Some(&puck));
+    assert_clean("zoom with the puck", &stats);
+    let turn = at(15.5).with_bearing(90.0).with_pitch(40.0);
+    let stats = run_with(&mut world, &path(at(15.5), turn, 120, |t| t), &pins(), Some(&puck));
+    assert_clean("turn with the puck and markers", &stats);
+    // Its dot was in view, and labels made room for it.
+    let transform = transform(at(15.5));
+    let dot = puck::obstacle(&transform, &world.icons, &puck).expect("in front");
+    assert_eq!(dot.max[0] - dot.min[0], 33.0);
 }
 
 /// Runs `frames` frames at rest at `camera` from frame `start`, with `markers` (at `generation`).
@@ -805,6 +835,7 @@ fn settle(
             moving: false,
             loading: false,
             markers,
+            puck: None,
         };
         symbols.update(&input);
     }
