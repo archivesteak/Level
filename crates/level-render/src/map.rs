@@ -10,9 +10,11 @@
 //!    frame's tile table and draws with depth test `Equal`, so a tile's geometry (which overhangs its square by the
 //!    MVT buffer) lands only where that tile won the prepass. A circle layer draws the same way, but unclipped (see
 //!    **Circles** below).
-//! 3. **Symbols** ([`Frame::symbols`]): text background boxes, glyphs and icons, in screen space over everything,
-//!    unclipped (see [`symbols`](crate::symbols)): the labels, then the location puck ([`puck`](crate::puck)), then the
-//!    app's icon markers.
+//! 3. **Symbols** ([`Frame::symbols`]): text background boxes, glyphs and icons, in screen space, unclipped (see
+//!    [`symbols`](crate::symbols)): the labels, then the location puck ([`puck`](crate::puck)), then the app's icon
+//!    markers, over everything. Where a style has layers of other kinds above symbol layers, the labels below them are
+//!    drawn between the layers instead, before the first layer above them ([`SymbolFrame::cuts`]), so those layers
+//!    cover them as the style orders it.
 //!
 //! Between a layer's draws nothing changes but the index range (and the page's buffers when the page changes): no
 //! bind groups or stencil references. This is what keeps encoding cheap (measured in `examples/draw_bench.rs`).
@@ -1202,8 +1204,20 @@ impl MapRenderer {
         indexing.begin(&mut pass);
         let mut clipped_group: Option<u32> = None;
         let mut bound_page: Option<u32> = None;
+        let mut next_cut = 0;
 
         for (layer_index, layer) in frame.layers.iter().enumerate() {
+            // Labels below this layer, where the style puts it above symbol layers.
+            if let Some(frame_symbols) = &frame.symbols
+                && symbols.draw_cuts(&mut pass, &pipelines.symbols, frame_symbols.atlases, layer_index, &mut next_cut)
+            {
+                // They bound their own groups and instances. The clip depth is untouched: symbols neither test nor
+                // write it.
+                pass.set_bind_group(0, &*frame_group, &[]);
+                pass.set_bind_group(1, paint_group, &[0]);
+                indexing.begin(&mut pass);
+                bound_page = None;
+            }
             let paint_offset = (layer_index as u64 * *paint_stride) as u32;
             let (group, draws, kinds): (u32, _, fn(MeshKind) -> bool) = match layer {
                 LayerDraw::Background { color } => {
@@ -1268,7 +1282,7 @@ impl MapRenderer {
         }
 
         if let Some(frame_symbols) = &frame.symbols {
-            symbols.draw(&mut pass, &pipelines.symbols, frame_symbols.atlases);
+            symbols.draw(&mut pass, &pipelines.symbols, frame_symbols.atlases, next_cut);
         }
     }
 }

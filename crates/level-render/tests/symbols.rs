@@ -12,7 +12,7 @@ use std::f32::consts::PI;
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use level_render::{
     AtlasPage, BoxInstance, FillPaint, Frame, Image, LayerDraw, PageWrite, PageWriteError, QuadBatch, QuadInstance,
-    SymbolAtlases, SymbolFrame, TILE_EXTENT,
+    SymbolAtlases, SymbolCut, SymbolFrame, TILE_EXTENT,
 };
 use level_text::{AtlasConfig, AtlasEntry, FontLibrary, GlyphAtlas, GlyphBitmap, GlyphKey, GlyphRasterizer, builtin};
 use skrifa::MetadataProvider;
@@ -101,6 +101,7 @@ fn symbols<'a>(
         quads,
         batches,
         below_puck: batches.len(),
+        cuts: &[],
         puck: &[],
     }
 }
@@ -789,6 +790,7 @@ fn snapped_icons_are_drawn_texel_for_pixel() {
             quads: &quads,
             batches: &batches,
             below_puck: batches.len(),
+            cuts: &[],
             puck: &[],
         };
         gpu.render(&frame(symbols, ratio, 263, 53), 263, 53)
@@ -984,6 +986,65 @@ fn batches_draw_from_their_pages_over_the_map() {
         assert!(near(actual, expected, 1.0), "{what} at ({x}, {y}) is {actual:?}");
     }
     assert!(image.rgba.chunks_exact(4).all(|p| p[3] == 255), "the target stays opaque");
+}
+
+/// Labels before a cut are drawn just before the cut's layer: over the layers below it, under it and the layers above.
+/// The rest are drawn after every layer, and so is a cut past the last layer.
+#[test]
+fn cuts_draw_labels_between_layers() {
+    const E: i16 = TILE_EXTENT as i16;
+    const LIGHT: [f32; 4] = [0.8, 0.9, 0.8, 1.0];
+    const GREEN: [f32; 4] = [0.0, 0.5, 0.0, 1.0];
+    let image = render("symbol-cuts", |gpu| {
+        let mut atlases = SymbolAtlases::new(&gpu.ctx);
+        let disc = put(gpu, &mut atlases, AtlasPage::Glyph(0), 64, [4, 4], DISC_SIZE, &disc_field());
+        let quads = [
+            // Before the cut: one under the top fill, one under nothing but the bottom fill.
+            quad([40.0, 40.0], disc, 1.0),
+            quad([40.0, 120.0], disc, 1.0),
+            // After every layer.
+            quad([120.0, 40.0], disc, 1.0),
+            // A cut past the last layer.
+            quad([240.0, 40.0], disc, 1.0),
+        ];
+        // Batches that would merge, if not for the cuts.
+        let batches = [
+            QuadBatch { atlas: AtlasPage::Glyph(0), instances: 0..2 },
+            QuadBatch { atlas: AtlasPage::Glyph(0), instances: 2..3 },
+            QuadBatch { atlas: AtlasPage::Glyph(0), instances: 3..4 },
+        ];
+        let boxes = [
+            BoxInstance { color: [255, 0, 0, 255], ..text_box([80.0, 20.0], [6.0, 6.0], 0.0, 0.0) },
+            BoxInstance { color: [0, 0, 255, 255], ..text_box([80.0, 60.0], [6.0, 6.0], 0.0, 0.0) },
+        ];
+        let cuts = [SymbolCut { layer: 1, boxes: 1, batches: 1 }, SymbolCut { layer: 5, boxes: 1, batches: 2 }];
+        // The bottom fill covers the tile, the top one its upper half.
+        let whole = gpu.fill(&[[0, 0], [E, 0], [0, E], [E, E]], &[0, 1, 2, 2, 1, 3]);
+        let upper = gpu.fill(&[[0, 0], [E, 0], [0, E / 2], [E, E / 2]], &[0, 1, 2, 2, 1, 3]);
+        let tiles = [support::tile(0.0, 0.0, 160.0)];
+        let layers = [
+            LayerDraw::Fill { group: 0, paint: FillPaint::solid(LIGHT), draws: vec![support::all(&whole, 0)] },
+            LayerDraw::Fill { group: 0, paint: FillPaint::solid(GREEN), draws: vec![support::all(&upper, 0)] },
+        ];
+        let frame = Frame {
+            symbols: Some(SymbolFrame { cuts: &cuts, ..symbols(&atlases, [320, 160], &boxes, &quads, &batches) }),
+            ..support::frame(&tiles, &layers, 320, 160)
+        };
+        gpu.render(&frame, 320, 160)
+    });
+    let black = [0.0, 0.0, 0.0, 1.0];
+    for ((x, y), expected, what) in [
+        ((40, 40), GREEN, "a label before the cut, under the top fill"),
+        ((40, 120), black, "a label before the cut, over the bottom fill"),
+        ((80, 20), GREEN, "a box before the cut, under the top fill"),
+        ((120, 40), black, "a label after the cut, over the top fill"),
+        ((80, 60), [0.0, 0.0, 1.0, 1.0], "a box after the cut, over the top fill"),
+        ((240, 40), black, "a label of a cut past the last layer"),
+        ((120, 120), LIGHT, "the bottom fill"),
+    ] {
+        let actual = pixel(&image, x, y);
+        assert!(near(actual, expected, 1.0), "{what} at ({x}, {y}) is {actual:?}");
+    }
 }
 
 /// A renderer draws frame after frame: its instance buffer grows when a frame has many more symbols, and nothing of

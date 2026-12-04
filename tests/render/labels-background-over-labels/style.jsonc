@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "sources": { "fixtures": { "type": "vector", "tiles": ["fixture://{z}/{x}/{y}"], "minzoom": 10, "maxzoom": 14 } },
+  "layers": [
+    { "id": "land", "type": "background", "color": "#e8ecef" },
+    { "id": "roads", "type": "line", "source": "fixtures", "source_layer": "transportation", "color": "#ffffff", "width": 3 },
+    { "id": "streets", "type": "symbol", "source": "fixtures", "source_layer": "transportation_name", "text": "name",
+      "placement": "line", "text_size": 14, "text_color": "#1a1a1a", "halo_color": "#ffffff", "halo_width": 1.5 },
+    // Over the street names, overlapping them.
+    { "id": "pois", "type": "symbol", "source": "fixtures", "source_layer": "poi", "filter": "rank <= 2",
+      "text": "name", "text_size": 12, "text_max_width": 8, "text_color": "#ffffff",
+      "allow_overlap": true, "ignore_placement": true,
+      "text_background": { "color": "#2b6cb0", "padding": [8, 4], "radius": 99 } }
+  ]
+}

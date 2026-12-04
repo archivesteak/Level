@@ -55,7 +55,7 @@ fn symbols_frame<'a>(
     height: u32,
 ) -> Frame<'a> {
     let viewport = [width as f32 / ratio, height as f32 / ratio];
-    let symbols = SymbolFrame { atlases, viewport, boxes: &[], quads, batches, below_puck, puck };
+    let symbols = SymbolFrame { atlases, viewport, boxes: &[], quads, batches, below_puck, cuts: &[], puck };
     Frame { pixel_ratio: ratio, symbols: Some(symbols), ..support::frame(&[], &[], width, height) }
 }
 

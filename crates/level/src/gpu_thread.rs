@@ -30,7 +30,7 @@ use level_geo::{ControllerEvent, CubicBezier, DVec2, Easing, TileCoverOptions, T
 use level_render::{
     Acquired, AtlasPage, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image,
     LayerDraw, MapRenderer, MeshKind as RenderMesh, OffscreenTarget, PageWrite, Pipelines, SurfaceTarget,
-    SymbolAtlases, SymbolFrame, TILE_EXTENT, TileDraw,
+    SymbolAtlases, SymbolCut, SymbolFrame, TILE_EXTENT, TileDraw,
 };
 use level_style::{Layer, LayerKind, Palette, Style, StyleChange};
 use level_text::IconKind;
@@ -1931,6 +1931,8 @@ fn encode(
     }
     let colors: Vec<[f32; 4]> = palette.iter().map(|(_, color)| color.to_array()).collect();
     let mut layers: Vec<LayerDraw> = Vec::new();
+    // Each draw's style layer, to place the labels' cuts.
+    let mut layer_styles: Vec<u32> = Vec::new();
     let mut style_clear = None;
     if let Some(style) = style {
         for (i, layer) in style.layers.iter().enumerate() {
@@ -1940,6 +1942,10 @@ fn encode(
             let uniforms =
                 |eval_zoom: Option<u8>| style.uniforms(layer, zoom, eval_zoom.map_or(zoom.floor(), f64::from), palette);
             let split = layer.samples_zoom;
+            let mut push = |draw| {
+                layers.push(draw);
+                layer_styles.push(layer.index);
+            };
             match layer.draw {
                 DrawKind::Background => {
                     // The map's own background overrides the style's bottom one.
@@ -1951,20 +1957,20 @@ fn encode(
                     if i == 0 && color[3] >= 1.0 {
                         style_clear = Some(color);
                     } else if color[3] > 0.0 {
-                        layers.push(LayerDraw::Background { color });
+                        push(LayerDraw::Background { color });
                     }
                 }
                 DrawKind::Fill { source, outline, .. } => {
                     let Some(group) = groups.get(source) else { continue };
                     for (eval_zoom, draws) in part_draws(&ready, group, layer.key, Part::Fill, split) {
                         if let LayerUniforms::Fill { fill, .. } = uniforms(eval_zoom) {
-                            layers.push(LayerDraw::Fill { group: source as u32, paint: fill, draws });
+                            push(LayerDraw::Fill { group: source as u32, paint: fill, draws });
                         }
                     }
                     if outline.is_some() {
                         for (eval_zoom, draws) in part_draws(&ready, group, layer.key, Part::Outline, split) {
                             if let LayerUniforms::Fill { outline: Some(paint), .. } = uniforms(eval_zoom) {
-                                layers.push(LayerDraw::Line { group: source as u32, paint, draws });
+                                push(LayerDraw::Line { group: source as u32, paint, draws });
                             }
                         }
                     }
@@ -1973,7 +1979,7 @@ fn encode(
                     let Some(group) = groups.get(source) else { continue };
                     for (eval_zoom, draws) in part_draws(&ready, group, layer.key, Part::Line, split) {
                         if let LayerUniforms::Line(paint) = uniforms(eval_zoom) {
-                            layers.push(LayerDraw::Line { group: source as u32, paint, draws });
+                            push(LayerDraw::Line { group: source as u32, paint, draws });
                         }
                     }
                 }
@@ -1981,16 +1987,26 @@ fn encode(
                     let Some(group) = groups.get(source) else { continue };
                     for (eval_zoom, draws) in part_draws(&ready, group, layer.key, Part::Circle, split) {
                         if let LayerUniforms::Circle(paint) = uniforms(eval_zoom) {
-                            layers.push(LayerDraw::Circle { group: source as u32, paint, draws });
+                            push(LayerDraw::Circle { group: source as u32, paint, draws });
                         }
                     }
                 }
-                // Drawn after every layer, with the frame's symbols.
+                // Drawn with the frame's symbols: after every layer, or before the first above them (cuts).
                 DrawKind::Symbol { .. } => {}
             }
         }
     }
     let clear = background.or(style_clear).unwrap_or(DEFAULT_BACKGROUND);
+    // Each cut's labels go before the first draw of its layer, or of a layer above it.
+    let cuts: Vec<SymbolCut> = symbols
+        .cuts
+        .iter()
+        .map(|cut| SymbolCut {
+            layer: layer_styles.partition_point(|&style| style < cut.layer),
+            boxes: cut.boxes,
+            batches: cut.batches,
+        })
+        .collect();
     let frame = Frame {
         clear,
         pixel_ratio,
@@ -2007,6 +2023,7 @@ fn encode(
                 quads: &symbols.quads,
                 batches: &symbols.batches,
                 below_puck: symbols.below_puck,
+                cuts: &cuts,
                 puck: &symbols.puck_parts,
             },
         ),

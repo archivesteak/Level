@@ -320,8 +320,12 @@ rebuilding geometry (see [Evaluation classes](#10-evaluation-classes) for the on
 
 ## 7. Layers
 
-`layers` is an ordered array: each layer is drawn over the ones before it. Symbol layers are overlays: they are drawn
-above all other layers, and in layer order among themselves.
+`layers` is an ordered array: each layer is drawn over the ones before it. Symbol layers too: their labels are drawn
+over the layers below them and under the layers above, so a circle layer added over a base map's labels (an app's
+pins) covers them. Symbol layers next to each other draw as one, which keeps one label's halo off another's text: all
+their halos, then their glyphs and icons. A layer with `text_background` starts afresh: its boxes go over the labels
+of the symbol layers below it, and its text over its boxes. The location puck and an app's markers are drawn over
+every layer.
 
 ### 7.1 Common fields
 

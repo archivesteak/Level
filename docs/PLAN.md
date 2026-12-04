@@ -466,7 +466,9 @@ credits itself. OpenStreetMap-based data requires visible attribution.
 **Frame.** One render pass:
 1. Stencil prepass for tile clip IDs.
 2. Style layers in order (layer-major, then tile), with fills and lines stencil-tested.
-3. Symbols and circles as overlays: the labels, then the location puck, then the app's icon markers.
+3. Symbols in screen space: the labels, then the location puck, then the app's icon markers. Where a style puts
+   layers of other kinds above symbol layers (an app's pins), the labels below them are drawn between the layers
+   instead, just before them (`SymbolFrame::cuts`).
 4. Debug overlays.
 5. MSAA resolve (`TRANSIENT_ATTACHMENT` + `StoreOp::Discard` on Vulkan/Metal), then present.
 

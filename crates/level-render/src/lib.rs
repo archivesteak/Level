@@ -18,6 +18,6 @@ pub use map::{
 };
 pub use puck::{PuckPart, PuckShape};
 pub use symbols::{
-    AtlasPage, BoxInstance, PageWrite, PageWriteError, QuadBatch, QuadInstance, SymbolAtlases, SymbolFrame,
+    AtlasPage, BoxInstance, PageWrite, PageWriteError, QuadBatch, QuadInstance, SymbolAtlases, SymbolCut, SymbolFrame,
 };
 pub use target::{Acquired, FrameViews, Image, OffscreenTarget, SurfaceFrame, SurfaceTarget, TextureTarget};

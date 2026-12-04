@@ -2,24 +2,30 @@
 //!
 //! Symbols come to the renderer finished: the CPU has shaped, placed and projected every glyph, icon and box, walked
 //! line labels along their paths and folded fade opacity into the colours. What's left is screen-space quads, which
-//! [`MapRenderer`](crate::MapRenderer) draws after every layer of the frame, in the same render pass, on top: no depth
-//! test and no tile clipping. A frame's symbols ([`SymbolFrame`]) are
+//! [`MapRenderer`](crate::MapRenderer) draws in the frame's render pass after the layers below them (all of them, unless
+//! the frame has [cuts](SymbolFrame::cuts)): no depth test and no tile clipping. A frame's symbols ([`SymbolFrame`])
+//! are
 //!
 //! - [`BoxInstance`]s: text backgrounds (pill labels), rounded rectangles with an optional drop shadow;
 //! - [`QuadInstance`]s: one per glyph or icon (32 bytes), in runs of one atlas page each ([`QuadBatch`]).
 //!
-//! **Order.**
+//! **Order.** The labels (the boxes, and the batches below the puck) come in sections: one before each of the frame's
+//! [cuts](SymbolFrame::cuts), drawn just before the cut's layer, and the rest, drawn after every layer. Each section:
 //!
-//! 1. Box shadows, all of them, then the boxes, so a box covers its own shadow and its neighbours'.
-//! 2. Halos of every batch below the puck (the labels) on an SDF page (glyphs and SDF icons), in batch order.
-//! 3. Fills of those batches in batch order: SDF glyphs and icons in their colour, colour icons sampled and multiplied
+//! 1. Box shadows, all of the section's, then its boxes, so a box covers its own shadow and its neighbours'.
+//! 2. Halos of its batches on an SDF page (glyphs and SDF icons), in batch order.
+//! 3. Fills of its batches in batch order: SDF glyphs and icons in their colour, colour icons sampled and multiplied
 //!    by theirs.
+//!
+//! After the last section:
+//!
 //! 4. The location puck, its parts bottom first ([`puck`](crate::puck)).
 //! 5. Halos, then fills, of the batches above the puck (the app's markers).
 //!
-//! Drawing all halos before any fill (PLAN §4.6) keeps a halo from covering a neighbouring glyph's fill, however the
-//! quads overlap. Each batch is one instanced draw per pass (so two per SDF page, one per colour page), and batches
-//! next to each other on the same page, in the instance buffer and on the same side of the puck merge into one.
+//! Drawing a section's halos before any of its fills (PLAN §4.6) keeps a halo from covering a neighbouring glyph's
+//! fill, however the quads overlap. Each batch is one instanced draw per pass (so two per SDF page, one per colour
+//! page), and batches next to each other on the same page, in the instance buffer, in the same section and on the same
+//! side of the puck merge into one.
 //!
 //! **SDF shading.** Glyph and SDF-icon pages hold `level_text`'s encoding: a texel value `v` (0‥1) is the signed
 //! distance `(0.75 − v) · 8` texels from the outline, positive outside, which reaches 0 at 6 texels outside and 1 at 2
@@ -234,8 +240,25 @@ pub struct SymbolFrame<'a> {
     pub batches: &'a [QuadBatch],
     /// How many of `batches` (the labels) are drawn below the puck; the rest (the app's markers) are drawn above it.
     pub below_puck: usize,
+    /// Labels drawn between the frame's layers, bottom first, where a style has layers of other kinds above symbol
+    /// layers (an app's pins over the base map's labels, say): each cut's labels are drawn just before its layer. The
+    /// labels after the last cut are drawn after every layer. Empty: every label is drawn after every layer.
+    pub cuts: &'a [SymbolCut],
     /// The location puck, bottom first (see [`puck`](crate::puck)). Empty draws none.
     pub puck: &'a [PuckPart],
+}
+
+/// Labels drawn before one of the frame's layers ([`SymbolFrame::cuts`]): the boxes and batches from where the cut
+/// before it ended (or the start) up to its ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymbolCut {
+    /// The layer (an index into [`Frame::layers`](crate::Frame::layers)) they're drawn before. Cuts' layers don't
+    /// decrease; a cut at or past the last layer is drawn after every layer.
+    pub layer: usize,
+    /// Where they end in [`SymbolFrame::boxes`] (exclusive).
+    pub boxes: usize,
+    /// Where they end in [`SymbolFrame::batches`] (exclusive), at most [`SymbolFrame::below_puck`].
+    pub batches: usize,
 }
 
 /// Texels to write into an atlas page (the icon atlases' uploads; glyph uploads go through
@@ -631,6 +654,16 @@ enum PuckDraw {
     Icon(AtlasPage, u64),
 }
 
+/// A section of the labels: what's drawn before frame layer `layer` (`usize::MAX`: after every layer).
+#[derive(Clone, Debug)]
+struct Section {
+    layer: usize,
+    /// A range of the frame's boxes.
+    boxes: Range<u32>,
+    /// A range of [`SymbolRenderer::runs`].
+    runs: Range<usize>,
+}
+
 /// Per-map symbol state: the instance buffer and uniforms, and this frame's runs. Part of
 /// [`MapRenderer`](crate::MapRenderer).
 #[derive(Debug)]
@@ -645,6 +678,8 @@ pub(crate) struct SymbolRenderer {
     runs: Vec<Run>,
     /// How many of `runs` are below the puck.
     runs_below: usize,
+    /// The labels' sections: one per cut, then the rest (at layer `usize::MAX`).
+    sections: Vec<Section>,
     /// The puck's parts, bottom first.
     puck: Vec<PuckDraw>,
 }
@@ -670,12 +705,13 @@ impl SymbolRenderer {
             quad_base: 0,
             runs: Vec::new(),
             runs_below: 0,
+            sections: Vec::new(),
             puck: Vec::new(),
         }
     }
 
     /// Adds the valid `batches` to the runs, merging each with the run before it where it can, but not with runs
-    /// before `first` (the other side of the puck).
+    /// before `first` (another section, or the other side of the puck).
     fn add_runs(&mut self, batches: &[QuadBatch], first: usize, quad_count: u32, atlases: &SymbolAtlases) {
         for batch in batches {
             let instances = batch.instances.start.min(quad_count)..batch.instances.end.min(quad_count);
@@ -696,6 +732,7 @@ impl SymbolRenderer {
         self.boxes = 0;
         self.runs.clear();
         self.runs_below = 0;
+        self.sections.clear();
         self.puck.clear();
         let Some(frame) = frame else { return };
         let [width, height] = frame.viewport;
@@ -703,11 +740,25 @@ impl SymbolRenderer {
             return;
         }
         let quad_count = frame.quads.len().min(u32::MAX as usize) as u32;
-        let (below, above) = frame.batches.split_at(frame.below_puck.min(frame.batches.len()));
-        self.add_runs(below, 0, quad_count, frame.atlases);
-        self.runs_below = self.runs.len();
-        self.add_runs(above, self.runs_below, quad_count, frame.atlases);
         self.boxes = frame.boxes.len().min(u32::MAX as usize) as u32;
+        let below_puck = frame.below_puck.min(frame.batches.len());
+        // The labels by section, each cut's clamped to follow the one before.
+        let rest = SymbolCut { layer: usize::MAX, boxes: self.boxes as usize, batches: below_puck };
+        let (mut layer, mut boxes, mut batches) = (0, 0, 0);
+        for cut in frame.cuts.iter().chain([&rest]) {
+            layer = cut.layer.max(layer);
+            let box_end = cut.boxes.clamp(boxes, self.boxes as usize);
+            let batch_end = cut.batches.clamp(batches, below_puck);
+            let first = self.runs.len();
+            self.add_runs(&frame.batches[batches..batch_end], first, quad_count, frame.atlases);
+            if box_end > boxes || self.runs.len() > first {
+                let boxes = boxes as u32..box_end as u32;
+                self.sections.push(Section { layer, boxes, runs: first..self.runs.len() });
+            }
+            (boxes, batches) = (box_end, batch_end);
+        }
+        self.runs_below = self.runs.len();
+        self.add_runs(&frame.batches[below_puck..], self.runs_below, quad_count, frame.atlases);
         let mut puck_quads: Vec<QuadInstance> = Vec::new();
         let mut puck_shapes: Vec<PuckShape> = Vec::new();
         for part in frame.puck {
@@ -765,23 +816,66 @@ impl SymbolRenderer {
         }
     }
 
-    /// Draws what [`prepare`](Self::prepare) set up: box shadows, boxes, the labels' halos and fills, the puck, then
-    /// the markers' halos and fills.
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, pipelines: &SymbolPipelines, atlases: &SymbolAtlases) {
+    /// Draws the labels of the sections due before frame layer `layer`, from section `*next` on, and moves `*next`
+    /// past them. Returns whether it drew anything: then the pass's bind groups and vertex buffer are the symbols'.
+    pub(crate) fn draw_cuts(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipelines: &SymbolPipelines,
+        atlases: &SymbolAtlases,
+        layer: usize,
+        next: &mut usize,
+    ) -> bool {
+        let mut drew = false;
+        while let Some(section) = self.sections.get(*next).filter(|s| s.layer <= layer) {
+            drew |= self.draw_section(pass, section, pipelines, atlases);
+            *next += 1;
+        }
+        drew
+    }
+
+    /// Draws a section of the labels: its box shadows, its boxes, then its batches' halos and fills.
+    fn draw_section(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        section: &Section,
+        pipelines: &SymbolPipelines,
+        atlases: &SymbolAtlases,
+    ) -> bool {
+        let Some(buffer) = &self.instances else { return false };
+        pass.set_bind_group(0, &self.group, &[]);
+        let boxes = section.boxes.len() as u32;
+        if boxes > 0 {
+            // From instance 0, as quads (no base instance on GLES 3.0).
+            let bytes = |i: u32| u64::from(i) * BOX_BYTES;
+            pass.set_vertex_buffer(0, buffer.slice(bytes(section.boxes.start)..bytes(section.boxes.end)));
+            pass.set_pipeline(&pipelines.shadow);
+            pass.draw(0..4, 0..boxes);
+            pass.set_pipeline(&pipelines.boxes);
+            pass.draw(0..4, 0..boxes);
+        }
+        self.draw_runs(pass, &self.runs[section.runs.clone()], pipelines, atlases, buffer);
+        true
+    }
+
+    /// Draws the rest of what [`prepare`](Self::prepare) set up, after every layer: the labels' sections from `next`
+    /// on (those [`draw_cuts`](Self::draw_cuts) hasn't drawn), the puck, then the markers' halos and fills.
+    pub(crate) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipelines: &SymbolPipelines,
+        atlases: &SymbolAtlases,
+        next: usize,
+    ) {
+        for section in self.sections.get(next..).unwrap_or_default() {
+            self.draw_section(pass, section, pipelines, atlases);
+        }
         let Some(buffer) = &self.instances else { return };
-        if self.boxes == 0 && self.runs.is_empty() && self.puck.is_empty() {
+        let above = &self.runs[self.runs_below..];
+        if self.puck.is_empty() && above.is_empty() {
             return;
         }
         pass.set_bind_group(0, &self.group, &[]);
-        if self.boxes > 0 {
-            pass.set_vertex_buffer(0, buffer.slice(..u64::from(self.boxes) * BOX_BYTES));
-            pass.set_pipeline(&pipelines.shadow);
-            pass.draw(0..4, 0..self.boxes);
-            pass.set_pipeline(&pipelines.boxes);
-            pass.draw(0..4, 0..self.boxes);
-        }
-        let (below, above) = self.runs.split_at(self.runs_below);
-        self.draw_runs(pass, below, pipelines, atlases, buffer);
         for part in &self.puck {
             match *part {
                 PuckDraw::Shape(offset) => {

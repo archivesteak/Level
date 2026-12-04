@@ -18,7 +18,9 @@
 //!    labels at the variant placed, line labels walked glyph by glyph along their projected line and turned to read
 //!    left to right, with 10° of hysteresis so they don't flip back and forth), and its text background box.
 //!    Quads are batched bottom to top by layer, each layer's icons below its text, then the location puck, and icon
-//!    markers above them all.
+//!    markers above them all. Where the style puts a layer of another kind above symbol layers (an app's pins over the
+//!    base map's labels), or a symbol layer with text backgrounds, the labels below it are cut off there
+//!    ([`LabelCut`]), to be drawn before it.
 //!
 //! Between passes, labels keep their places and follow the camera, so a pan never makes labels jump; they only
 //! appear, disappear or change anchors at a pass, fading over 200 ms.
@@ -247,6 +249,19 @@ impl Motion {
     }
 }
 
+/// Labels drawn below a layer of another kind that the style puts above symbol layers, or below a symbol layer with
+/// text backgrounds: the frame's boxes and batches from where the cut before ended (or the start) up to these ends. The
+/// renderer's `SymbolCut`, by style layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LabelCut {
+    /// The style index of the layer they're drawn below.
+    pub layer: u32,
+    /// Where they end in [`MapSymbols::boxes`] (exclusive).
+    pub boxes: usize,
+    /// Where they end in [`MapSymbols::batches`] (exclusive).
+    pub batches: usize,
+}
+
 /// One map's labels and icons: placement state, and the quads of the last frame.
 #[derive(Default)]
 pub(crate) struct MapSymbols {
@@ -276,6 +291,11 @@ pub(crate) struct MapSymbols {
     pub batches: Vec<QuadBatch>,
     /// How many of `batches` (the labels') are drawn below the puck; the rest are the markers'.
     pub below_puck: usize,
+    /// Where the labels are cut by the style's layers of other kinds, bottom first.
+    pub cuts: Vec<LabelCut>,
+    /// Scratch: the frame's boxes with their order, and the style layers that cut the labels.
+    sorted_boxes: Vec<(u64, BoxInstance)>,
+    cut_layers: Vec<u32>,
     /// The frame's location puck, bottom first.
     pub puck_parts: Vec<PuckPart>,
     /// The last pass's symbols in placement order (its candidates, the same order).
@@ -849,7 +869,9 @@ impl MapSymbols {
         self.quads.clear();
         self.boxes.clear();
         self.batches.clear();
+        self.cuts.clear();
         self.sorted.clear();
+        self.sorted_boxes.clear();
         self.paths.clear();
         let by_key: FxHashMap<TileKey, usize> = tiles.iter().enumerate().map(|(i, t)| (t.key(), i)).collect();
         let mut blends = Blends::default();
@@ -867,7 +889,7 @@ impl MapSymbols {
             let values = layer.values(tile.values(), symbol.values, tile.eval_zoom, &mut blends, input);
             let Some(anchor) = project(input.transform, tile.tile, symbol.anchor) else { continue };
             let order = u64::from(layer.order) << 1;
-            let mut out = Output { sorted: &mut self.sorted, boxes: &mut self.boxes };
+            let mut out = Output { sorted: &mut self.sorted, boxes: &mut self.sorted_boxes };
             let line = symbol.line.as_ref().and_then(|line| {
                 let path = self.paths.project(input.transform, tile_index as u32, tile, line.path.clone())?;
                 Some((path, line.segment as usize))
@@ -944,26 +966,65 @@ impl MapSymbols {
             }
         }
         self.flipped = seen_flips;
-        let mut out = Output { sorted: &mut self.sorted, boxes: &mut self.boxes };
+        let mut out = Output { sorted: &mut self.sorted, boxes: &mut self.sorted_boxes };
         self.markers.draw(&mut out, input.transform, input.icons, &input.markers, &self.placement, input.now_ns);
-        // Bottom to top by layer, icons below text; within that, by page, keeping the order. The markers' batches start
-        // afresh, above the puck.
+
+        // The cuts, where labels below must be drawn before what comes next: each layer of another kind, and each
+        // symbol layer with text backgrounds (drawn before every glyph of their section), with symbol layers below
+        // it since the cut before.
+        self.cut_layers.clear();
+        let mut labels_below = false;
+        for layer in &input.style.layers {
+            let boxed = matches!(layer.draw, DrawKind::Symbol { .. })
+                && layers.get(layer.key).is_some_and(|l| l.symbol.paint.text_background.is_some());
+            if labels_below && (boxed || !matches!(layer.draw, DrawKind::Symbol { .. })) {
+                self.cut_layers.push(layer.index);
+                labels_below = false;
+            }
+            labels_below |= matches!(layer.draw, DrawKind::Symbol { .. });
+        }
+        // Which section a quad or box of `order` is in: how many cuts are at or below its layer (a boxed layer's own
+        // labels come after its cut). Markers come after them all.
+        let cuts = &self.cut_layers;
+        let section = |order: u64| {
+            if order >= MARKER_ORDER { cuts.len() } else { cuts.partition_point(|&cut| u64::from(cut) <= order >> 1) }
+        };
+        // Boxes bottom to top by layer, keeping the order.
+        self.sorted_boxes.sort_by_key(|(order, _)| *order);
+        for (i, &layer) in cuts.iter().enumerate() {
+            let boxes = self.sorted_boxes.partition_point(|(order, _)| section(*order) <= i);
+            self.cuts.push(LabelCut { layer, boxes, batches: 0 });
+        }
+        self.boxes.extend(self.sorted_boxes.drain(..).map(|(_, b)| b));
+
+        // Bottom to top by layer, icons below text; within that, by page, keeping the order. The labels after a cut
+        // start a batch, and the markers' batches start afresh, above the puck.
         self.sorted.sort_by_key(|(order, page, _)| (*order, page_rank(*page)));
         self.below_puck = usize::MAX;
+        let mut current = 0;
         for (order, page, quad) in self.sorted.drain(..) {
             let index = self.quads.len() as u32;
+            let now = section(order);
+            let crossed = now != current;
+            while current < now {
+                self.cuts[current].batches = self.batches.len();
+                current += 1;
+            }
             // The first marker's quad starts the batches above the puck.
             let first_above = order >= MARKER_ORDER && self.below_puck == usize::MAX;
             if first_above {
                 self.below_puck = self.batches.len();
             }
             match self.batches.last_mut() {
-                Some(batch) if !first_above && batch.atlas == page && batch.instances.end == index => {
+                Some(batch) if !first_above && !crossed && batch.atlas == page && batch.instances.end == index => {
                     batch.instances.end += 1;
                 }
                 _ => self.batches.push(QuadBatch { atlas: page, instances: index..index + 1 }),
             }
             self.quads.push(quad);
+        }
+        for cut in &mut self.cuts[current..] {
+            cut.batches = self.batches.len();
         }
         self.below_puck = self.below_puck.min(self.batches.len());
         match input.puck {
@@ -1354,7 +1415,8 @@ fn straight_bounds(width_em: f32, size: f64) -> [f64; 4] {
 /// Where quads go before batching.
 struct Output<'a> {
     sorted: &'a mut Vec<(u64, AtlasPage, QuadInstance)>,
-    boxes: &'a mut Vec<BoxInstance>,
+    /// Boxes, with their order (as quads'), drawn below every glyph and icon of their section.
+    boxes: &'a mut Vec<(u64, BoxInstance)>,
 }
 
 /// Straight-alpha colour bytes, with alpha multiplied by `opacity`.
@@ -1447,20 +1509,23 @@ fn draw_straight_text(
         let center = add(anchor, rotate([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0], angle));
         let alpha = values.text_opacity * opacity.text;
         let shadow = background.shadow.as_ref();
-        out.boxes.push(BoxInstance {
-            center: [center[0] as f32, center[1] as f32],
-            half_size: [
-                ((b[2] - b[0]) / 2.0) as f32 + background.padding[0],
-                ((b[3] - b[1]) / 2.0) as f32 + background.padding[1],
-            ],
-            angle: angle as f32,
-            radius: background.radius,
-            color: color_bytes(background.color, alpha),
-            shadow_color: shadow.map_or([0; 4], |s| color_bytes(s.color, alpha)),
-            shadow_offset: shadow.map_or([0.0; 2], |s| s.offset),
-            shadow_blur: shadow.map_or(0.0, |s| s.blur),
-            _pad: 0.0,
-        });
+        out.boxes.push((
+            order,
+            BoxInstance {
+                center: [center[0] as f32, center[1] as f32],
+                half_size: [
+                    ((b[2] - b[0]) / 2.0) as f32 + background.padding[0],
+                    ((b[3] - b[1]) / 2.0) as f32 + background.padding[1],
+                ],
+                angle: angle as f32,
+                radius: background.radius,
+                color: color_bytes(background.color, alpha),
+                shadow_color: shadow.map_or([0; 4], |s| color_bytes(s.color, alpha)),
+                shadow_offset: shadow.map_or([0.0; 2], |s| s.offset),
+                shadow_blur: shadow.map_or(0.0, |s| s.blur),
+                _pad: 0.0,
+            },
+        ));
     }
     for glyph in glyphs {
         if glyph.atlas.is_empty() {

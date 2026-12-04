@@ -1,0 +1,6 @@
+{
+  "description": "Layers keep their place among symbol layers: POI names on pills, then a circle layer at the same points (an app's pins), then street names. The red pins cover the pills' middles, box and text alike, and the street names draw over everything; labels still keep clear of each other.",
+  "tile_corner": [15, 5218, 11720],
+  "zoom": 15.4,
+  "size": [384, 384]
+}

@@ -217,6 +217,7 @@ impl Symbols {
                 quads: &self.quads,
                 batches: &self.batches,
                 below_puck: self.batches.len(),
+                cuts: &[],
                 puck: &[],
             }),
         };

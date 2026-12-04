@@ -1,0 +1,6 @@
+{
+  "description": "A symbol layer with text backgrounds over another symbol layer: POI names on pills, allowed to overlap, above street names. The pills cover the street names where they meet, as the layer order says, rather than the street names' glyphs showing through them.",
+  "tile_corner": [15, 5218, 11720],
+  "zoom": 15.4,
+  "size": [384, 384]
+}
