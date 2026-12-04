@@ -111,7 +111,7 @@ fun LevelMap(
     val currentOnLongClick by rememberUpdatedState(onLongClick)
     val engine = remember { LevelEngine.get(context) }
     val map = remember(engine) {
-        val c = state.initialCamera
+        val c = state.startCamera
         Native.mapNew(engine.handle, c.center.lng, c.center.lat, c.zoom, c.bearing, c.pitch)
     }
     val layer = remember(context) { MarkerLayer(context) }
@@ -122,6 +122,8 @@ fun LevelMap(
         state.handle = map
         state.attached(map)
         onDispose {
+            // A map that takes the state up later starts here.
+            state.refresh()
             state.handle = 0L
             Native.mapFree(map)
         }

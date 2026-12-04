@@ -1450,4 +1450,11 @@ fn maps_report_their_attributions_and_accessible_features() {
     let events = events_until(&engine, &map, |events| accessible(events).is_some() && attributions(events).is_some());
     assert_eq!((accessible(&events).unwrap().len(), attributions(&events).unwrap().len()), (0, 0));
     assert!(map.attributions().is_empty());
+
+    // A snapshot's taker can credit what it shows at once (a static map).
+    let still = engine.create_map(Camera::new(LngLat::new(0.0, 0.0), 2.0));
+    still.resize(SIZE, SIZE, 1.0);
+    still.set_style(MapStyle::from_jsonc(&labelled).expect("valid style"));
+    snapshot(&still, "attributed-snapshot");
+    assert_eq!(still.attributions(), ["© Places"]);
 }

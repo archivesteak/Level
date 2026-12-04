@@ -57,8 +57,17 @@ fun LevelAttribution(
     contentColor: Color = Color(0xFF3A3A3C),
     background: Color = Color.White.copy(alpha = 0.85f),
     expandedInitially: Boolean = false,
+) = LevelAttribution(state.attributions, modifier, contentColor, background, expandedInitially)
+
+/** [LevelAttribution] for [attributions] (HTML, as [LevelMapState.attributions] has them): for a [StaticMap], say. */
+@Composable
+fun LevelAttribution(
+    attributions: List<String>,
+    modifier: Modifier = Modifier,
+    contentColor: Color = Color(0xFF3A3A3C),
+    background: Color = Color.White.copy(alpha = 0.85f),
+    expandedInitially: Boolean = false,
 ) {
-    val attributions = state.attributions
     if (attributions.isEmpty()) return
     var expanded by rememberSaveable { mutableStateOf(expandedInitially) }
     val text = remember(attributions) { attributionText(attributions) }

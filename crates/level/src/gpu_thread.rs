@@ -988,8 +988,11 @@ impl GpuThread {
             let stats = &self.shared.builds;
             let pipelines = &mut self.pipelines;
             let arena = &mut self.arena;
+            let shared = &self.shared;
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 prepare(state, id, frame_time_ns, now_ns, loader, sender, stats, ctx, arena, &mut budget);
+                // Before snapshots are served: whoever waits on one can read the attributions it shows.
+                report_attributions(shared, id, state);
                 place_symbols(state, &resources, frame_time_ns);
                 // A host-paced map drawn for a snapshot isn't shown: the host shows its frames.
                 let own_frame_of_host_paced = state.host_paced && matches!(via, Via::Own);
@@ -1002,7 +1005,6 @@ impl GpuThread {
                 outcome
             }));
             report_camera(&self.shared, id, state, &resources, frame_time_ns);
-            report_attributions(&self.shared, id, state);
             accessibility::report(&self.shared, id, state, &resources, now_ns);
             match outcome {
                 Ok(DrawOutcome::Headless) => state.dirty = false,

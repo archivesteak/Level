@@ -79,7 +79,8 @@ sealed interface LevelStyle {
 }
 
 /**
- * Reads and moves a [LevelMap]'s camera. Create it with [rememberLevelMapState]; use it on the main thread.
+ * Reads and moves a [LevelMap]'s camera. Create it with [rememberLevelMapState]; use it on the main thread. It can
+ * outlive its map (kept in a ViewModel, say): a map that takes it up again starts where the last one left the camera.
  *
  * Every call applies at once: [camera], [project] and [unproject] see it straight away, and the map shows it in its
  * next frame. Compose code that reads [camera], [isMoving] or [moveReason] recomposes when they change, at most once a
@@ -107,6 +108,10 @@ class LevelMapState(initialCamera: Camera) {
 
     /** The camera now. */
     var camera: Camera by mutableStateOf(initialCamera)
+        private set
+
+    /** [camera], unobserved: where a map that takes this state up starts (the last one's camera, or the initial one). */
+    internal var startCamera: Camera = initialCamera
         private set
 
     /** The camera is moving: a gesture, momentum or an animation. False once everything has settled. */
@@ -273,6 +278,7 @@ class LevelMapState(initialCamera: Camera) {
         Native.mapCamera(handle, buffer)
         val now = Camera(LngLat(buffer[0], buffer[1]), buffer[2], buffer[3], buffer[4])
         if (now != camera) camera = now
+        startCamera = now
     }
 
     /** The map [map] is this state's now: what it credits and offers is its own. */

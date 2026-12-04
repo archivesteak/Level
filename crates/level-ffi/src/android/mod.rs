@@ -554,6 +554,29 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_mapResize(
     unsafe { map(handle) }.map.resize(width.max(1) as u32, height.max(1) as u32, density);
 }
 
+/// `mapSnapshot(map, timeoutMillis, info)`: renders the map offscreen once everything in view has loaded, or when the
+/// timeout passes, and returns its pixels: RGBA, opaque, at the size from `mapResize`. **Blocks**: call it off the main
+/// thread. `info` gets `[width, height, complete]` (complete 1 if everything had loaded). Null if it can't render.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapSnapshot<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    timeout_millis: jlong,
+    info: JIntArray<'caller>,
+) -> JByteArray<'caller> {
+    env.with_env(|env| -> jni::errors::Result<JByteArray<'caller>> {
+        let timeout = std::time::Duration::from_millis(u64::try_from(timeout_millis).unwrap_or(0));
+        // SAFETY: live map handle.
+        let Ok(snapshot) = unsafe { map(handle) }.map.snapshot(timeout) else { return Ok(JByteArray::null()) };
+        let image = &snapshot.image;
+        let size = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
+        info.set_region(env, 0, &[size(image.width), size(image.height), i32::from(snapshot.complete)])?;
+        env.byte_array_from_slice(&image.rgba)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// Blocks until the engine has released the surface, then releases the window: exactly what
 /// `SurfaceHolder.Callback.surfaceDestroyed` requires.
 #[unsafe(no_mangle)]

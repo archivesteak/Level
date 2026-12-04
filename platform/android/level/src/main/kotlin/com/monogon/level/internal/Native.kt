@@ -324,4 +324,10 @@ internal object Native {
 
     /** The attributions of the sources the map draws, as a JSON array of strings. */
     @JvmStatic external fun mapAttributions(map: Long): String
+
+    /**
+     * Renders the map offscreen once everything in view has loaded or [timeoutMillis] pass: RGBA pixels, opaque.
+     * Blocks. [info] gets width, height and whether everything had loaded (1). Null if it can't render.
+     */
+    @JvmStatic external fun mapSnapshot(map: Long, timeoutMillis: Long, info: IntArray): ByteArray?
 }

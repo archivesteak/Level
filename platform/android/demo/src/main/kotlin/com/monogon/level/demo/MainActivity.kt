@@ -34,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -52,6 +53,7 @@ import com.monogon.level.LocationPuck
 import com.monogon.level.Marker
 import com.monogon.level.MarkerIcon
 import com.monogon.level.MarkerView
+import com.monogon.level.StaticMap
 import com.monogon.level.StyleLayer
 import com.monogon.level.UserLocation
 import com.monogon.level.VectorIcon
@@ -145,6 +147,15 @@ class MainActivity : ComponentActivity() {
                             StyleLayer(STOPS_LAYER, before = "street-names")
                         }
                     }
+                    // A still picture of Seattle, drawn once offscreen (no live map behind it): tap it to fly there.
+                    StaticMap(
+                        Seattle,
+                        Modifier.align(Alignment.TopStart).safeDrawingPadding().padding(12.dp).size(128.dp, 96.dp)
+                            .clip(RoundedCornerShape(12.dp)).clickable { state.flyTo(Seattle) },
+                        theme = if (isSystemInDarkTheme()) "dark" else null,
+                        contentDescription = "Seattle. Fly there",
+                        placeholder = Color(0xFFE9ECEF),
+                    )
                     Column(
                         Modifier.align(Alignment.BottomStart).safeDrawingPadding().padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
