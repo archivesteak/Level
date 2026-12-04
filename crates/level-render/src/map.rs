@@ -348,6 +348,7 @@ impl Output {
 #[derive(Clone, Copy)]
 struct PipelineBuilder<'a> {
     device: &'a wgpu::Device,
+    cache: Option<&'a wgpu::PipelineCache>,
     layout: &'a wgpu::PipelineLayout,
     shader: &'a wgpu::ShaderModule,
     format: wgpu::TextureFormat,
@@ -388,7 +389,7 @@ impl PipelineBuilder<'_> {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: self.cache,
         })
     }
 }
@@ -543,6 +544,7 @@ impl Pipelines {
         });
         let builder = PipelineBuilder {
             device,
+            cache: ctx.pipeline_cache(),
             layout: &layout,
             shader: &shader,
             format,

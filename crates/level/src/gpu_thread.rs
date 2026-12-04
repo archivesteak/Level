@@ -28,9 +28,9 @@ use level_core::bucket::{BuildSpec, Builder, Part};
 use level_core::symbol::{SymbolResources, lock_atlas};
 use level_geo::{ControllerEvent, CubicBezier, DVec2, Easing, TileCoverOptions, TileId, Transform};
 use level_render::{
-    Acquired, AtlasPage, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena, GpuContext, GpuOptions, Image,
-    LayerDraw, MapRenderer, MeshKind as RenderMesh, OffscreenTarget, PageWrite, Pipelines, SurfaceTarget,
-    SymbolAtlases, SymbolCut, SymbolFrame, TILE_EXTENT, TileDraw,
+    Acquired, AtlasPage, BackendChoice, COLOR_FORMAT, Frame, FrameTile, FrameViews, GeometryAllocator, GeometryArena,
+    GpuContext, GpuOptions, Image, LayerDraw, MapRenderer, MeshKind as RenderMesh, OffscreenTarget, PageWrite,
+    Pipelines, SurfaceTarget, SymbolAtlases, SymbolCut, SymbolFrame, TILE_EXTENT, TileDraw,
 };
 use level_style::{Layer, LayerKind, Palette, Style, StyleChange};
 use level_text::IconKind;
@@ -53,8 +53,6 @@ use crate::tiles::{BuiltTile, GpuUploader, Patch, ReadyTile, TileSet, UploadBudg
 
 /// The background before a style says otherwise: Level Light's land colour.
 const DEFAULT_BACKGROUND: [f32; 4] = [0.953, 0.953, 0.953, 1.0];
-/// GPU memory for one source's tiles in one map, beyond what the view needs.
-const TILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// Retry a source whose TileJSON couldn't be loaded after this long (doubling, capped).
 const SOURCE_RETRY_NS: u64 = 2_000_000_000;
 const SOURCE_RETRY_MAX_NS: u64 = 120_000_000_000;
@@ -187,6 +185,8 @@ pub(crate) enum Msg {
     Vsync(u64),
     Pause(Sender<()>),
     Resume,
+    /// Free what can be had again ([`Engine::trim`](crate::Engine::trim)).
+    Trim,
     Shutdown,
 }
 
@@ -508,6 +508,7 @@ struct GpuThread {
     icon_surfaces: crate::icon_surface::IconSurfaces,
     paused: bool,
     vsync_requested: bool,
+    canary: Canary,
 }
 
 pub(crate) fn spawn(
@@ -516,6 +517,7 @@ pub(crate) fn spawn(
     options: GpuOptions,
     clock: FrameClock,
     allocator: GeometryAllocator,
+    canary: Canary,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("level-gpu".into())
@@ -533,6 +535,7 @@ pub(crate) fn spawn(
                 icon_surfaces: Default::default(),
                 paused: false,
                 vsync_requested: false,
+                canary,
             };
             thread.init(&options);
             thread.run();
@@ -550,8 +553,24 @@ impl GpuThread {
         // Android: the extensions compositor presentation needs, where the device has them all.
         #[cfg(all(target_os = "android", feature = "vulkan"))]
         let options = &GpuOptions { vulkan_extensions: crate::compositor::VULKAN_EXTENSIONS, ..options.clone() };
-        match catch_unwind(|| GpuContext::new(options)) {
-            Ok(Ok(ctx)) => {
+        let vulkan = options.backend == BackendChoice::Vulkan;
+        if vulkan {
+            self.canary.arm();
+        }
+        let mut started = start_gpu(options);
+        // Vulkan that won't start (its driver denied, failing or panicking, in setup or compiling the map's shaders)
+        // makes way for OpenGL ES.
+        let mut fallback = None;
+        if vulkan && let Err(e) = &started {
+            log::warn!("Vulkan didn't start ({e}): using OpenGL ES");
+            fallback = Some(e.clone());
+            started = start_gpu(&GpuOptions { backend: BackendChoice::Gles, ..options.clone() });
+        }
+        // Vulkan started, or showed it won't without taking the process down.
+        self.canary.disarm();
+        self.canary.presenting = vulkan && fallback.is_none();
+        match started {
+            Ok((ctx, pipelines)) => {
                 // Before `GpuReady`, so hosts hearing of it can rely on this.
                 #[cfg(all(target_os = "android", feature = "vulkan"))]
                 {
@@ -560,15 +579,16 @@ impl GpuThread {
                         .icon_surfaces
                         .store(if supported { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
                 }
+                self.atlases = Some(SymbolAtlases::new(&ctx));
+                self.pipelines.insert(COLOR_FORMAT, pipelines);
                 self.shared.push_event(Event::GpuReady {
                     backend: format!("{:?}", ctx.info.backend),
                     adapter: ctx.info.name.clone(),
+                    fallback,
                 });
-                self.atlases = Some(SymbolAtlases::new(&ctx));
                 self.ctx = Some(ctx);
             }
-            Ok(Err(e)) => self.fail(e.to_string()),
-            Err(_) => self.fail("the GPU driver panicked during initialisation".into()),
+            Err(e) => self.fail(e),
         }
     }
 
@@ -839,6 +859,17 @@ impl GpuThread {
                     self.icon_surface_frame(serial);
                 }
             }
+            Msg::Trim => {
+                free_tiles(&mut self.maps, &mut self.arena, &self.shared, 0, 0);
+                for state in self.maps.values_mut() {
+                    state.snapshot_renderer = None;
+                }
+                log::info!(
+                    "trimmed: {} KB of tiles and {} KB of geometry buffers left",
+                    self.shared.tile_bytes.load(std::sync::atomic::Ordering::Relaxed) / 1024,
+                    self.shared.geometry_bytes.load(std::sync::atomic::Ordering::Relaxed) / 1024,
+                );
+            }
             Msg::Shutdown => {}
         }
         self.schedule_frame();
@@ -980,6 +1011,11 @@ impl GpuThread {
         let resources = self.shared.resources.symbols();
         upload_atlases(ctx, atlases, &resources);
         let atlases = &*atlases;
+        // The first present on Vulkan is watched by the canary (once armed, until a present goes through).
+        let canary = &mut self.canary;
+        if canary.presenting && maps.iter().any(|(id, _)| self.maps.get(id).is_some_and(|m| m.target.is_some())) {
+            canary.arm();
+        }
         for (id, via) in maps {
             let Some(state) = self.maps.get_mut(&id) else { continue };
             state.presented_host_frame = false;
@@ -1010,6 +1046,10 @@ impl GpuThread {
                 Ok(DrawOutcome::Headless) => state.dirty = false,
                 Ok(DrawOutcome::Presented { complete }) => {
                     state.dirty = false;
+                    if canary.presenting {
+                        canary.presenting = false;
+                        canary.disarm();
+                    }
                     if complete && !state.presented_complete {
                         state.presented_complete = true;
                         self.shared.push_event(Event::FirstFrame(id));
@@ -1033,6 +1073,8 @@ impl GpuThread {
         }
         // Glyphs this frame used stay put until the next; the rest may be evicted (unless tiles pin them).
         lock_atlas(&resources.glyphs).next_epoch();
+        let max_bytes = self.shared.tile_cache_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        free_tiles(&mut self.maps, &mut self.arena, &self.shared, max_bytes, 1);
         skipped
     }
 }
@@ -1668,7 +1710,7 @@ fn prepare(
         if let Some(at) = update.next_retry_ns {
             deadline = Some(deadline.map_or(at, |d| d.min(at)));
         }
-        source.tiles.evict(TILE_CACHE_BYTES);
+        source.tiles.forget_failed();
     }
     // Prefetched tiles get what the frame's upload budget has left once every view's tiles are up.
     for source in &mut state.sources {
@@ -1747,6 +1789,89 @@ struct Scene<'a> {
     atlases: &'a SymbolAtlases,
 }
 
+/// Frees built tiles beyond `max_bytes`, least recently used first across every map (the tiles each map shows stay),
+/// then the GPU buffers of geometry pages left empty, keeping `spare_pages` of each kind for the tiles that load next.
+/// Then reports what's left ([`Engine::memory`](crate::Engine::memory)).
+fn free_tiles(
+    maps: &mut BTreeMap<MapId, MapState>,
+    arena: &mut GeometryArena,
+    shared: &Shared,
+    max_bytes: u64,
+    spare_pages: usize,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::tiles::evict(maps.values_mut().flat_map(|m| m.sources.iter_mut().map(|s| &mut s.tiles)), max_bytes);
+    arena.trim(spare_pages);
+    let tiles = maps.values().flat_map(|m| &m.sources).map(|s| s.tiles.ready_bytes()).sum();
+    shared.tile_bytes.store(tiles, Relaxed);
+    shared.geometry_bytes.store(arena.gpu_bytes(), Relaxed);
+}
+
+/// Opens the GPU and builds the pipelines of Android surfaces, the compositor and snapshots, so a map's first frame
+/// doesn't wait for shaders to compile (and a driver that can't compile them shows it before any map does).
+fn start_gpu(options: &GpuOptions) -> Result<(GpuContext, Arc<Pipelines>), String> {
+    match catch_unwind(|| GpuContext::new(options)) {
+        Ok(Ok(ctx)) => match catch_unwind(AssertUnwindSafe(|| build_pipelines(&ctx, COLOR_FORMAT))) {
+            Ok(pipelines) => Ok((ctx, pipelines)),
+            Err(_) => Err("the GPU driver panicked building pipelines".into()),
+        },
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("the GPU driver panicked during initialisation".into()),
+    }
+}
+
+/// A file that exists while the engine does what a bad Vulkan driver crashes in: opening the GPU and compiling the
+/// map's shaders, then presenting the first frame. Should the process die meanwhile, the file outlives it, and the
+/// Android SDK uses OpenGL ES from then on (on that system version; docs/PLAN.md §4.9).
+pub(crate) struct Canary {
+    /// `{cache_dir}/vulkan.canary`; `None` without a cache folder.
+    path: Option<std::path::PathBuf>,
+    /// The first frame is still to be presented on Vulkan.
+    presenting: bool,
+}
+
+impl Canary {
+    pub(crate) const FILE: &'static str = "vulkan.canary";
+
+    pub(crate) fn new(cache_dir: Option<&std::path::Path>) -> Self {
+        Self { path: cache_dir.map(|dir| dir.join(Self::FILE)), presenting: false }
+    }
+
+    fn arm(&self) {
+        if let Some(path) = &self.path
+            && let Err(e) = std::fs::write(path, b"")
+        {
+            log::warn!("Vulkan canary not written ({}): {e}", path.display());
+        }
+    }
+
+    fn disarm(&self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Builds the pipelines for `format`, and keeps what the driver compiled for the next run (where it can).
+fn build_pipelines(ctx: &GpuContext, format: wgpu::TextureFormat) -> Arc<Pipelines> {
+    let started = clock::now_ns();
+    let pipelines = Arc::new(Pipelines::new(ctx, format));
+    let cached = if ctx.pipeline_cache().is_some() { ", through the pipeline cache" } else { "" };
+    log::info!("pipelines for {format:?} built in {:.1} ms{cached}", (clock::now_ns() - started) as f64 / 1e6);
+    if let Some(save) = ctx.pipeline_cache_save() {
+        // File IO, off the GPU thread.
+        let spawned = std::thread::Builder::new().name("level-pipelines".into()).spawn(move || {
+            if let Err(e) = save.write() {
+                log::warn!("pipeline cache not saved: {e}");
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("pipeline cache not saved: {e}");
+        }
+    }
+    pipelines
+}
+
 /// The renderer in `slot`, (re)created for `format`.
 fn renderer_for<'r>(
     ctx: &GpuContext,
@@ -1755,7 +1880,7 @@ fn renderer_for<'r>(
     format: wgpu::TextureFormat,
 ) -> &'r mut MapRenderer {
     if slot.as_ref().is_none_or(|r| r.pipelines().format() != format) {
-        let pipelines = pipelines.entry(format).or_insert_with(|| Arc::new(Pipelines::new(ctx, format))).clone();
+        let pipelines = pipelines.entry(format).or_insert_with(|| build_pipelines(ctx, format)).clone();
         *slot = Some(MapRenderer::new(ctx, pipelines));
     }
     slot.as_mut().expect("created above")

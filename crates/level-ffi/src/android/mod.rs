@@ -147,6 +147,44 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_engineResume(
     unsafe { engine(handle) }.engine.resume();
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineTrim(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: live handle from engineNew.
+    unsafe { engine(handle) }.engine.trim();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineSetTileCacheBytes(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    bytes: jlong,
+) {
+    // SAFETY: live handle from engineNew.
+    unsafe { engine(handle) }.engine.set_tile_cache_bytes(u64::try_from(bytes).unwrap_or(0));
+}
+
+/// `engineMemory(engine, out)`: writes the built tiles' bytes and the geometry buffers' bytes to `out`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineMemory<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    out: JLongArray<'caller>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        // SAFETY: live handle from engineNew.
+        let memory = unsafe { engine(handle) }.engine.memory();
+        let long = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        out.set_region(env, 0, &[long(memory.tiles), long(memory.geometry_buffers)])
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// `fetchComplete(engine, id, status, body)`: `status` is the HTTP status, `-1` for a network failure (with the
 /// message in `body` as UTF-8), `-2` when cancelled.
 #[unsafe(no_mangle)]

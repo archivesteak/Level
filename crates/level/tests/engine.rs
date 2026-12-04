@@ -542,6 +542,45 @@ fn prefetched_parents_make_zooming_out_instant() {
     assert_eq!(snapshot(&fresh, "prefetch-fresh").rgba, zoomed_out.image.rgba);
 }
 
+/// What `engine` holds once its frames so far are over (snapshots are served mid-frame; a new one waits for a frame
+/// that starts after them).
+fn memory_after_frame(engine: &Engine, map: &Map) -> level::MemoryUse {
+    map.snapshot(Duration::ZERO).expect("snapshot");
+    engine.memory()
+}
+
+#[test]
+fn memory_pressure_frees_what_no_view_needs_and_keeps_the_picture() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let map = headless_map(&engine, downtown());
+    let downtown_before = snapshot(&map, "trim-downtown");
+    // Over to the fixtures' north-west corner: mostly other tiles, so downtown's are spare now.
+    map.jump_to(Camera::new(tile_corner(14, 2608, 5859), 14.5));
+    let north_west = snapshot(&map, "trim-north-west");
+    let held = memory_after_frame(&engine, &map);
+    assert!(held.tiles > 0 && held.geometry_buffers >= held.tiles / 4, "{held:?}");
+
+    // A smaller budget frees spare tiles at the next frame; trimming frees every one, and empty geometry buffers.
+    engine.set_tile_cache_bytes(0);
+    let after_budget = map.snapshot(Duration::ZERO).expect("snapshot");
+    let budgeted = memory_after_frame(&engine, &map);
+    assert!(budgeted.tiles < held.tiles, "{budgeted:?} after {held:?}");
+    engine.trim();
+    let after_trim = map.snapshot(Duration::ZERO).expect("snapshot");
+    let trimmed = memory_after_frame(&engine, &map);
+    assert!(trimmed.tiles <= budgeted.tiles && trimmed.geometry_buffers <= budgeted.geometry_buffers);
+    // The view's tiles stayed: the same picture at once, nothing missing.
+    for after in [&after_budget, &after_trim] {
+        assert!(after.complete);
+        assert_eq!(after.image.rgba, north_west.rgba);
+    }
+
+    // Downtown's tiles load again on the way back.
+    engine.set_tile_cache_bytes(level::DEFAULT_TILE_CACHE_BYTES);
+    map.jump_to(downtown());
+    assert_eq!(snapshot(&map, "trim-downtown-again").rgba, downtown_before.rgba);
+}
+
 /// The fixture style in palette tokens, with a `dark` theme and a slow transition. Residential landuse computes its
 /// colour with tokens, so the source's tiles bake the palette in and get rebuilt on theme switches.
 fn themed_style() -> MapStyle {

@@ -42,7 +42,9 @@ pub(crate) fn features(features: &[RenderedFeature]) -> String {
 /// `event` as a JSON object.
 pub(crate) fn event(event: &Event) -> String {
     let value = match event {
-        Event::GpuReady { backend, adapter } => json!({ "type": "gpu_ready", "backend": backend, "adapter": adapter }),
+        Event::GpuReady { backend, adapter, fallback } => {
+            json!({ "type": "gpu_ready", "backend": backend, "adapter": adapter, "fallback": fallback })
+        }
         Event::Failed { message } => json!({ "type": "failed", "message": message }),
         Event::FirstFrame(map) => json!({ "type": "first_frame", "map": map.0 }),
         Event::CameraChanged { map, reason } => {
@@ -118,7 +120,12 @@ mod tests {
             features: vec![feature],
         };
         let events = [
-            Event::GpuReady { backend: "Vulkan".into(), adapter: "Mali \"G715\"\t".into() },
+            Event::GpuReady { backend: "Vulkan".into(), adapter: "Mali \"G715\"\t".into(), fallback: None },
+            Event::GpuReady {
+                backend: "Gl".into(),
+                adapter: "PowerVR B-Series BXM-8-256".into(),
+                fallback: Some("Level doesn't use Vulkan on PowerVR B-Series GPUs (before the CXT)".into()),
+            },
             Event::Failed { message: "no GPU".into() },
             Event::FirstFrame(MapId(3)),
             Event::CameraChanged { map: MapId(3), reason: ChangeReason::Gesture },
@@ -144,6 +151,7 @@ mod tests {
             types,
             [
                 "gpu_ready",
+                "gpu_ready",
                 "failed",
                 "first_frame",
                 "camera_changed",
@@ -157,24 +165,29 @@ mod tests {
             .map(Value::from)
         );
         assert_eq!(
-            (parsed(&events[7])["source"].as_str(), parsed(&events[7])["message"].as_str()),
+            (parsed(&events[8])["source"].as_str(), parsed(&events[8])["message"].as_str()),
             (Some("places"), Some("bad GeoJSON"))
         );
         assert_eq!(parsed(&events[0])["adapter"], "Mali \"G715\"\t", "escaped, not mangled");
-        assert_eq!(parsed(&events[3])["reason"], "gesture");
-        let click = parsed(&events[5]);
+        assert!(parsed(&events[0])["fallback"].is_null(), "Vulkan started: no fallback");
+        assert_eq!(
+            parsed(&events[1])["fallback"],
+            "Level doesn't use Vulkan on PowerVR B-Series GPUs (before the CXT)"
+        );
+        assert_eq!(parsed(&events[4])["reason"], "gesture");
+        let click = parsed(&events[6]);
         assert_eq!(
             (click["map"].as_u64(), click["x"].as_f64(), click["lat"].as_f64()),
             (Some(3), Some(10.5), Some(45.5))
         );
-        assert!(parsed(&events[6]).get("lng").is_none(), "above the horizon: no coordinate");
+        assert!(parsed(&events[7]).get("lng").is_none(), "above the horizon: no coordinate");
         assert_eq!(
             (click["features"][0]["layer"].as_str(), click["features"][0]["id"].as_u64()),
             (Some("poi"), Some(7)),
             "the tap's features"
         );
-        assert_eq!(parsed(&events[8])["attributions"][0], "© <a href=\"https://osm.org\">OSM</a>");
-        let accessible = &parsed(&events[9])["features"][0];
+        assert_eq!(parsed(&events[9])["attributions"][0], "© <a href=\"https://osm.org\">OSM</a>");
+        let accessible = &parsed(&events[10])["features"][0];
         assert_eq!(
             (accessible["label"].as_str(), accessible["rect"][2].as_f64(), accessible["feature"]["id"].as_u64()),
             (Some("Café"), Some(30.5), Some(7))

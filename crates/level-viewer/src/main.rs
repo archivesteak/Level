@@ -565,7 +565,7 @@ impl ApplicationHandler<EngineWake> for App {
                 log::info!("{event:?}");
             }
             match event {
-                Event::GpuReady { backend, adapter } => self.status.gpu = Some(format!("{adapter} ({backend})")),
+                Event::GpuReady { backend, adapter, .. } => self.status.gpu = Some(format!("{adapter} ({backend})")),
                 Event::Failed { message } => self.status.failure = Some(message),
                 // Also after each new style: only the start-up one is timed.
                 Event::FirstFrame(_) if self.status.first_frame.is_none() => {

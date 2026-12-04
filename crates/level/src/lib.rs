@@ -37,8 +37,8 @@ pub use compositor::HostTransaction;
 #[cfg(any(all(target_os = "android", feature = "vulkan"), all(target_vendor = "apple", feature = "metal")))]
 pub use engine::HostFrame;
 pub use engine::{
-    Engine, EngineConfig, Event, FrameClock, HostFrameResult, Map, MapId, MapTap, Snapshot, TileBuilds, VsyncRequester,
-    VsyncSink,
+    DEFAULT_TILE_CACHE_BYTES, Engine, EngineConfig, Event, FrameClock, HostFrameResult, Map, MapId, MapTap, MemoryUse,
+    Snapshot, TileBuilds, VsyncRequester, VsyncSink,
 };
 pub use feature_state::StateJson;
 pub use fetch::{FetchCompletion, FetchRequest, FetchResult, Fetcher, RequestId};

@@ -282,7 +282,7 @@ struct Entry {
     refresh: Option<Refresh>,
     /// The ready tile bakes in colours of a palette that's no longer shown.
     palette_stale: bool,
-    /// The frame this tile was last wanted, prefetched or drawn in.
+    /// The frame this tile was last wanted, prefetched or drawn in ([`TileSet::frame`]).
     last_used: u64,
     /// Failed attempts in a row (for the retry backoff).
     failures: u32,
@@ -398,6 +398,8 @@ pub(crate) type Load<'a> = dyn FnMut(TileId, u8, i32, Option<Arc<[u32]>>) -> Loa
 #[derive(Default)]
 pub(crate) struct TileSet {
     entries: HashMap<TileId, Entry>,
+    /// The last update's frame: its time in ns (or one more than the last frame's, if that's later), so frames
+    /// compare across tile sets and [`evict`] can free the least recently used tiles of them all.
     frame: u64,
     /// The tiles covering the view, nearest the centre first.
     wanted: Vec<WrappedTileId>,
@@ -628,7 +630,7 @@ impl TileSet {
         load: &mut Load<'_>,
         uploader: &mut dyn Uploader,
     ) -> UpdateResult {
-        self.frame += 1;
+        self.frame = (self.frame + 1).max(now_ns);
         let frame = self.frame;
         view.transform.covering_tiles_into(view.options, &mut self.wanted);
         self.wanted_ids.clear();
@@ -833,29 +835,15 @@ impl TileSet {
         })
     }
 
-    /// Frees ready tiles that weren't used this frame, least recently used first, until at most `max_bytes` of
-    /// geometry remain; and trims the records of empty and bad tiles.
-    pub fn evict(&mut self, max_bytes: u64) {
+    /// What the ready tiles hold, on the GPU and off ([`ReadyTile::bytes`]).
+    pub fn ready_bytes(&self) -> u64 {
+        self.ready_bytes
+    }
+
+    /// Forgets tiles that couldn't be had once they leave the view, and the oldest records of empty and bad tiles
+    /// beyond [`MAX_NEGATIVE_ENTRIES`].
+    pub fn forget_failed(&mut self) {
         let frame = self.frame;
-        if self.ready_bytes > max_bytes {
-            let mut candidates: Vec<(u64, TileId, u64)> = self
-                .entries
-                .iter()
-                .filter(|(_, e)| e.last_used < frame)
-                .filter_map(|(id, e)| match &e.slot {
-                    Slot::Ready(ready) => Some((e.last_used, *id, ready.bytes())),
-                    _ => None,
-                })
-                .collect();
-            candidates.sort_unstable_by_key(|&(last_used, ..)| last_used);
-            for (_, id, bytes) in candidates {
-                if self.ready_bytes <= max_bytes {
-                    break;
-                }
-                self.entries.remove(&id);
-                self.ready_bytes -= bytes;
-            }
-        }
         // Unavailable tiles that left the view are forgotten (they'll be tried afresh if they come back).
         self.entries.retain(|_, e| !(matches!(e.slot, Slot::Unavailable { .. }) && e.last_used < frame));
         let negative = self.entries.values().filter(|e| matches!(e.slot, Slot::Empty | Slot::Corrupt)).count();
@@ -872,6 +860,38 @@ impl TileSet {
             }
         }
     }
+}
+
+/// Frees ready tiles that weren't used in their set's last frame, least recently used first across all `sets`, until
+/// at most `max_bytes` of ready tiles remain in all of them, or none is left to free (the tiles of each set's view
+/// and prefetch always stay). Returns the bytes freed.
+pub(crate) fn evict<'a>(sets: impl IntoIterator<Item = &'a mut TileSet>, max_bytes: u64) -> u64 {
+    let mut sets: Vec<&mut TileSet> = sets.into_iter().collect();
+    let total: u64 = sets.iter().map(|set| set.ready_bytes).sum();
+    if total <= max_bytes {
+        return 0;
+    }
+    let mut candidates: Vec<(u64, usize, TileId, u64)> = Vec::new();
+    for (i, set) in sets.iter().enumerate() {
+        let frame = set.frame;
+        candidates.extend(set.entries.iter().filter(|(_, e)| e.last_used < frame).filter_map(
+            |(id, e)| match &e.slot {
+                Slot::Ready(ready) => Some((e.last_used, i, *id, ready.bytes())),
+                _ => None,
+            },
+        ));
+    }
+    candidates.sort_unstable_by_key(|&(last_used, ..)| last_used);
+    let mut freed = 0;
+    for (_, i, id, bytes) in candidates {
+        if total - freed <= max_bytes {
+            break;
+        }
+        sets[i].entries.remove(&id);
+        sets[i].ready_bytes -= bytes;
+        freed += bytes;
+    }
+    freed
 }
 
 /// Uploads the built tiles and rebuilds among `tiles`, in order, while the budget lasts. Tiles built with a feature
@@ -1448,5 +1468,62 @@ mod tests {
         assert_eq!(budget.0, 0);
         assert_eq!(ranges(&tiles)[&tile], [(0, 0, 0), (1, 1, 100), (2, 0, 0)]);
         assert!(tiles.entries[&tile].refresh.is_none());
+    }
+
+    /// Brings `tiles` to show `view` at `now_ns`, every tile holding `bytes` of data.
+    fn settle(tiles: &mut TileSet, view: &View<'_>, now_ns: u64, bytes: usize) {
+        let (_, loads) = frame(tiles, view, now_ns, &mut Budget(u32::MAX));
+        for &(tile, eval, _) in &loads {
+            let Loaded::Data { mut value, stale } = built(eval) else { unreachable!() };
+            value.data = Some(vec![0; bytes].into());
+            tiles.loaded(tile, Loaded::Data { value, stale }, now_ns);
+        }
+        let (result, _) = frame(tiles, view, now_ns + 1, &mut Budget(u32::MAX));
+        assert!(result.complete);
+    }
+
+    /// The bytes of `tiles` its last frame didn't use, which eviction may free.
+    fn spare_bytes(tiles: &TileSet) -> u64 {
+        tiles
+            .entries
+            .values()
+            .filter(|e| e.last_used < tiles.frame)
+            .map(|e| match &e.slot {
+                Slot::Ready(ready) => ready.bytes(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn eviction_frees_the_oldest_tiles_of_every_set_and_keeps_every_view() {
+        let options = options();
+        let (portland, seattle, boise) = (transform(12.0), transform_at(-122.33, 47.6), transform_at(-116.2, 43.6));
+        let view = |transform| View { transform, predicted: None, options: &options, overzoom_eval: None };
+        // Two maps: one looked at Portland, then Boise; the other at Seattle, then Boise, later.
+        let (mut old, mut newer) = (TileSet::default(), TileSet::default());
+        settle(&mut old, &view(&portland), 1_000, 1000);
+        settle(&mut newer, &view(&seattle), 2_000, 1000);
+        settle(&mut old, &view(&boise), 3_000, 1000);
+        settle(&mut newer, &view(&boise), 4_000, 1000);
+        let (old_spare, newer_spare) = (spare_bytes(&old), spare_bytes(&newer));
+        assert!(old_spare > 0 && newer_spare > 0);
+        let in_view = old.ready_bytes() - old_spare + newer.ready_bytes() - newer_spare;
+        let total = old.ready_bytes() + newer.ready_bytes();
+
+        // Within the budget: nothing goes.
+        assert_eq!(evict([&mut old, &mut newer], total), 0);
+        // Room for all but the old map's spare tiles: exactly those go, though they're in another set.
+        assert_eq!(evict([&mut old, &mut newer], total - old_spare), old_spare);
+        assert_eq!((spare_bytes(&old), spare_bytes(&newer)), (0, newer_spare));
+        // Nothing to spare: the rest goes, but every view stays whole.
+        assert_eq!(evict([&mut old, &mut newer], 0), newer_spare);
+        assert_eq!(old.ready_bytes() + newer.ready_bytes(), in_view);
+        assert!(drawn(&old).len() == old.wanted.len() && drawn(&newer).len() == newer.wanted.len());
+    }
+
+    /// A 1024×768 view at zoom 12 of (`lng`, `lat`).
+    fn transform_at(lng: f64, lat: f64) -> Transform {
+        Transform::new(Camera::new(LngLat::new(lng, lat), 12.0), Viewport::new(1024.0, 768.0, 1.0))
     }
 }

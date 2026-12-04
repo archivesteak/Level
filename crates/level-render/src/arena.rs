@@ -24,9 +24,11 @@ use parking_lot::Mutex;
 
 use crate::context::GpuContext;
 
-/// Vertex bytes per page: 4 MiB, whatever the kind (so 1 Mi fill vertices, or 113 Ki paint-line vertices).
-const PAGE_VERTEX_BYTES: u32 = 4 << 20;
-/// Indices per page, per vertex it holds: 8 MiB of `u32` for a page of fills.
+/// Vertex bytes per page: 1 MiB, whatever the kind (so 256 Ki fill vertices, or 29 Ki paint-line vertices). Every kind
+/// in use needs pages of its own, and the room tiles leave in them is memory spent, so pages stay small: a few MB
+/// all told when the map holds little. A tile bigger than a page gets a page of its own size.
+const PAGE_VERTEX_BYTES: u32 = 1 << 20;
+/// Indices per page, per vertex it holds: 2 MiB of `u32` for a page of fills.
 const PAGE_INDICES_PER_VERTEX: u32 = 2;
 
 /// What a mesh's vertices are: this decides their stride, their pages and the pipelines that draw them.
@@ -438,14 +440,39 @@ impl GeometryArena {
         ctx.queue.write_buffer(&buffers.vertices, offset, bytes);
     }
 
-    /// Releases the buffers of pages that are empty (after tiles were evicted).
-    pub fn trim(&mut self) {
+    /// Releases the buffers of pages left empty (once their tiles are freed), but for `spare` pages of each kind,
+    /// kept for the tiles that load next. Each page holds several MB.
+    pub fn trim(&mut self, spare: usize) {
         let state = self.allocator.0.lock();
+        let mut kept = [0; MeshKind::ALL.len()];
         for (page, buffers) in state.pages.iter().zip(&mut self.pages) {
-            if page.vertices.is_unused(page.vertex_capacity) && page.indices.is_unused(page.index_capacity) {
+            let empty = page.vertices.is_unused(page.vertex_capacity) && page.indices.is_unused(page.index_capacity);
+            if buffers.is_none() || !empty {
+                continue;
+            }
+            let kept = &mut kept[MeshKind::ALL.iter().position(|&k| k == page.kind).unwrap_or(0)];
+            if *kept < spare {
+                *kept += 1;
+            } else {
                 *buffers = None;
             }
         }
+    }
+
+    /// Bytes of the GPU buffers the pages hold: at least the geometry in them, at most a page per kind more (and the
+    /// spare pages [`trim`](Self::trim) keeps).
+    pub fn gpu_bytes(&self) -> u64 {
+        let state = self.allocator.0.lock();
+        state
+            .pages
+            .iter()
+            .zip(&self.pages)
+            .filter(|(_, buffers)| buffers.is_some())
+            .map(|(page, _)| {
+                u64::from(page.vertex_capacity) * u64::from(page.kind.vertex_bytes())
+                    + u64::from(page.index_capacity) * 4
+            })
+            .sum()
     }
 
     pub(crate) fn page(&self, page: u32) -> Option<&PageBuffers> {
@@ -518,7 +545,7 @@ mod tests {
             assert_eq!(u8::from(kind.is_fill()) + u8::from(kind.is_line()) + u8::from(kind.is_circle()), 1, "{kind:?}");
         }
         // A page of fills is unchanged by kinds: 1 Mi vertices and 2 Mi indices.
-        assert_eq!(MeshKind::Fill.page_vertices(), 1 << 20);
+        assert_eq!(MeshKind::Fill.page_vertices(), 1 << 18);
         for kind in MeshKind::ALL {
             assert!(kind.vertex_bytes().is_multiple_of(4), "buffer writes need 4-byte multiples");
             assert!(kind.page_vertices() * kind.vertex_bytes() <= PAGE_VERTEX_BYTES);
@@ -572,8 +599,8 @@ mod tests {
     fn big_meshes_of_wide_kinds_get_their_own_page() {
         let allocator = GeometryAllocator::new();
         let capacity = MeshKind::LinePaint.page_vertices() as usize;
-        // 4 MiB of 36-byte vertices.
-        assert_eq!(capacity, (4 << 20) / 36);
+        // 1 MiB of 36-byte vertices.
+        assert_eq!(capacity, (1 << 20) / 36);
         let full = allocator.prepare(MeshKind::LinePaint, vec![LinePaintVertex::default(); capacity], vec![0]).unwrap();
         let big =
             allocator.prepare(MeshKind::LinePaint, vec![LinePaintVertex::default(); capacity + 1], vec![0]).unwrap();

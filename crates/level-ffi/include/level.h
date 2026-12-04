@@ -381,6 +381,30 @@ void lvl_engine_pause(const struct LvlEngine *engine);
 // `engine` must be a live engine.
 void lvl_engine_resume(const struct LvlEngine *engine);
 
+// Frees what can be had again: built tiles no map's view needs, and GPU buffers left empty. Maps keep what they
+// show. Call it on memory warnings (`UIApplication.didReceiveMemoryWarningNotification`). Any thread.
+//
+// # Safety
+// `engine` must be a live engine.
+void lvl_engine_trim(const struct LvlEngine *engine);
+
+// Sets the memory for built tiles across every map (64 MB unless set): tiles in view always stay, and others are
+// kept, least recently used first, up to this. Low-RAM devices do with 24 MB. Any thread.
+//
+// # Safety
+// `engine` must be a live engine.
+void lvl_engine_set_tile_cache_bytes(const struct LvlEngine *engine,
+                                     uint64_t bytes);
+
+// What the engine's caches hold, as of its last frame, in bytes: built tiles across every map, and the GPU buffers
+// their geometry lives in. Any thread.
+//
+// # Safety
+// `engine` must be a live engine, and `tiles` and `geometry_buffers` valid to write.
+void lvl_engine_memory(const struct LvlEngine *engine,
+                       uint64_t *tiles,
+                       uint64_t *geometry_buffers);
+
 // Delivers a vsync requested through `LvlHost.request_vsync`. `frame_time_ns` is the display's timestamp for the
 // frame being produced (CADisplayLink's `targetTimestamp`), in nanoseconds of a monotonic clock. Any thread.
 //

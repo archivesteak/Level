@@ -85,11 +85,29 @@ impl fmt::Debug for FrameClock {
 }
 
 /// Engine configuration.
+/// [`EngineConfig::tile_cache_bytes`] by default. Low-RAM devices do with 24 MB (Android's SDK sets that).
+pub const DEFAULT_TILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What the engine's caches hold now ([`Engine::memory`]), as of its last frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUse {
+    /// Built tiles across every map: their geometry, data and stateful features ([`EngineConfig::tile_cache_bytes`]
+    /// bounds this, beyond the tiles in view).
+    pub tiles: u64,
+    /// The GPU buffers tile geometry lives in: the geometry, the free room in them and a few spare buffers.
+    pub geometry_buffers: u64,
+}
+
 pub struct EngineConfig {
-    /// Where tiles are cached (the OS cache folder). `None` disables the disk cache.
+    /// Where tiles are cached (the OS cache folder), and the driver's compiled pipelines unless
+    /// [`GpuOptions::pipeline_cache_dir`] says otherwise. `None` disables the disk cache.
     pub cache_dir: Option<PathBuf>,
     /// Disk cache size cap in bytes.
     pub cache_max_bytes: u64,
+    /// Memory for built tiles (their geometry on the GPU, their data and stateful features), across every map: tiles
+    /// in view always stay, and others are kept, least recently used first, up to this. See
+    /// [`Engine::set_tile_cache_bytes`].
+    pub tile_cache_bytes: u64,
     /// GPU setup: backend, software adapter, MSAA.
     pub gpu: GpuOptions,
     /// Worker threads for tile work; 0 picks [`WorkerPool::default_threads`].
@@ -108,6 +126,7 @@ impl fmt::Debug for EngineConfig {
         f.debug_struct("EngineConfig")
             .field("cache_dir", &self.cache_dir)
             .field("cache_max_bytes", &self.cache_max_bytes)
+            .field("tile_cache_bytes", &self.tile_cache_bytes)
             .field("gpu", &self.gpu)
             .field("worker_threads", &self.worker_threads)
             .field("frame_clock", &self.frame_clock)
@@ -116,11 +135,13 @@ impl fmt::Debug for EngineConfig {
 }
 
 impl EngineConfig {
-    /// A configuration with defaults: 250 MB disk cache (if `cache_dir` is set), automatic backend, self-paced frames.
+    /// A configuration with defaults: 250 MB disk cache (if `cache_dir` is set), 64 MB of built tiles, automatic
+    /// backend, self-paced frames.
     pub fn new(fetcher: Arc<dyn Fetcher>) -> Self {
         Self {
             cache_dir: None,
             cache_max_bytes: 250 * 1024 * 1024,
+            tile_cache_bytes: DEFAULT_TILE_CACHE_BYTES,
             gpu: GpuOptions::default(),
             worker_threads: 0,
             fetcher,
@@ -133,12 +154,15 @@ impl EngineConfig {
 /// Something that happened that the host may care about. Drained with [`Engine::poll_events`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The GPU is ready; `backend` is e.g. "Vulkan" and `adapter` the GPU name.
+    /// The GPU is ready, with the map's shaders compiled; `backend` is e.g. "Vulkan" and `adapter` the GPU name.
     GpuReady {
         /// The graphics API in use.
         backend: String,
         /// The GPU's name.
         adapter: String,
+        /// Why Vulkan, asked for, didn't start (its driver is denied, failed or panicked), so OpenGL ES is in use.
+        /// Hosts can remember it and ask for OpenGL ES next time.
+        fallback: Option<String>,
     },
     /// The engine can't render (e.g. no usable GPU). Maps show nothing; the host should show a fallback.
     Failed {
@@ -279,6 +303,11 @@ pub(crate) struct Shared {
     pub(crate) resources: Resources,
     /// What workers built.
     pub(crate) builds: Arc<BuildStats>,
+    /// [`EngineConfig::tile_cache_bytes`], as set now.
+    pub(crate) tile_cache_bytes: AtomicU64,
+    /// [`MemoryUse::tiles`] and [`MemoryUse::geometry_buffers`], as of the GPU thread's last frame.
+    pub(crate) tile_bytes: AtomicU64,
+    pub(crate) geometry_bytes: AtomicU64,
     /// Whether icon surfaces work: 0 until the GPU is ready, then 1 (yes) or 2 (no).
     #[cfg(all(target_os = "android", feature = "vulkan"))]
     pub(crate) icon_surfaces: std::sync::atomic::AtomicU8,
@@ -347,6 +376,9 @@ impl Engine {
             loader,
             resources: Resources::new(),
             builds: Arc::default(),
+            tile_cache_bytes: AtomicU64::new(config.tile_cache_bytes),
+            tile_bytes: AtomicU64::new(0),
+            geometry_bytes: AtomicU64::new(0),
             #[cfg(all(target_os = "android", feature = "vulkan"))]
             icon_surfaces: std::sync::atomic::AtomicU8::new(0),
         });
@@ -359,7 +391,13 @@ impl Engine {
             });
         }
         let allocator = GeometryAllocator::new();
-        let gpu_thread = gpu_thread::spawn(shared.clone(), inbox, config.gpu, config.frame_clock, allocator);
+        let mut gpu = config.gpu;
+        // Beside the tiles, which the tile cache leaves be: the Vulkan canary, and the driver's compiled pipelines.
+        let canary = gpu_thread::Canary::new(config.cache_dir.as_deref());
+        if gpu.pipeline_cache_dir.is_none() {
+            gpu.pipeline_cache_dir = config.cache_dir;
+        }
+        let gpu_thread = gpu_thread::spawn(shared.clone(), inbox, gpu, config.frame_clock, allocator, canary);
         Self { shared, gpu_thread: Some(gpu_thread) }
     }
 
@@ -394,6 +432,26 @@ impl Engine {
     /// Resumes after [`pause`](Self::pause).
     pub fn resume(&self) {
         self.shared.send(Msg::Resume);
+    }
+
+    /// Frees what can be had again: every built tile no map's view needs, and the GPU buffers left empty. Maps keep
+    /// what they show, so nothing goes blank; panning loads tiles afresh (from the disk cache). Call it when the OS
+    /// warns of memory pressure: Android's `onTrimMemory`, iOS's memory warning.
+    pub fn trim(&self) {
+        self.shared.send(Msg::Trim);
+    }
+
+    /// Sets [`EngineConfig::tile_cache_bytes`]. Lowering it frees tiles beyond it at the next frame.
+    pub fn set_tile_cache_bytes(&self, bytes: u64) {
+        self.shared.tile_cache_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// What the engine's caches hold, as of its last frame.
+    pub fn memory(&self) -> MemoryUse {
+        MemoryUse {
+            tiles: self.shared.tile_bytes.load(Ordering::Relaxed),
+            geometry_buffers: self.shared.geometry_bytes.load(Ordering::Relaxed),
+        }
     }
 
     /// Takes the events that happened since the last call.

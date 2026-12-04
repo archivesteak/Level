@@ -1,8 +1,11 @@
 package com.monogon.level
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.AssetManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
@@ -20,9 +23,20 @@ import java.util.IdentityHashMap
 import org.json.JSONObject
 
 /**
+ * What the map engine holds in memory ([LevelEngine.memory]), in bytes, as of its last frame.
+ *
+ * @property tiles built tiles across every map: their geometry, data and stateful features. [LevelEngine.tileCacheBytes]
+ *   bounds it, beyond the tiles in view.
+ * @property geometryBuffers the GPU buffers tile geometry lives in: the geometry, the free room in them and a few spare
+ *   buffers.
+ */
+data class LevelMemory(val tiles: Long, val geometryBuffers: Long)
+
+/**
  * The process-wide map engine: the GPU, worker threads and tile cache every map shares.
  *
- * It's started automatically at app launch (see [LevelInitializer]) so the GPU is warm by the time a map appears.
+ * It's started automatically at app launch (see [LevelInitializer]) so the GPU is warm by the time a map appears. It
+ * gives memory back when the system asks ([trim]).
  */
 class LevelEngine private constructor(context: Context) {
     // The application context (it lives as long as the process), so holding it in the singleton leaks nothing.
@@ -45,14 +59,56 @@ class LevelEngine private constructor(context: Context) {
     /** The largest side an icon can have, in px. */
     internal val maxIconSide: Int by lazy { Native.engineMaxIconSide(handle) }
 
+    /**
+     * Memory for built tiles across every map, in bytes: tiles in view always stay, and others are kept, least recently
+     * used first, up to this. 64 MB by default, 24 MB on low-RAM devices. Lowering it frees tiles at the next frame.
+     */
+    // Declared before `init`, which sets it on low-RAM devices.
+    var tileCacheBytes: Long = DEFAULT_TILE_CACHE_BYTES
+        set(value) {
+            require(value >= 0) { "tileCacheBytes must not be negative: $value" }
+            field = value
+            Native.engineSetTileCacheBytes(handle, value)
+        }
+
     init {
         val fetcher = TileFetcher()
-        val cacheDir = File(context.cacheDir, "level").absolutePath
-        handle = Native.engineNew(cacheDir, CACHE_BYTES, BackendPolicy.choose(context), fetcher) {
+        val cacheDir = File(context.cacheDir, "level")
+        val backend = BackendPolicy.choose(context, cacheDir)
+        handle = Native.engineNew(cacheDir.absolutePath, CACHE_BYTES, backend, fetcher) {
             mainHandler.post(drainEvents)
         }
         fetcher.engine = handle
+        val activities = context.getSystemService(ActivityManager::class.java)
+        if (activities?.isLowRamDevice == true) tileCacheBytes = LOW_RAM_TILE_CACHE_BYTES
+        context.registerComponentCallbacks(object : ComponentCallbacks2 {
+            // The app's UI is hidden, or memory runs low while it runs: what no map shows goes. (The levels in
+            // between, "running moderate", leave it be.)
+            override fun onTrimMemory(level: Int) {
+                if (level >= TRIM_RUNNING_LOW) trim()
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Deprecated("Superseded by onTrimMemory, but still called on old Android versions")
+            override fun onLowMemory() = trim()
+        })
     }
+
+    /**
+     * Frees what the engine can have again: built tiles no map shows, and GPU buffers left empty. Maps keep what they
+     * show, so nothing goes blank; panning then loads tiles again from the disk cache. Level calls this itself when the
+     * system asks for memory back (`onTrimMemory`); call it too when the app knows memory is short.
+     */
+    fun trim() = Native.engineTrim(handle)
+
+    /** What the engine holds in memory now, for diagnostics. */
+    val memory: LevelMemory
+        get() {
+            val out = LongArray(2)
+            Native.engineMemory(handle, out)
+            return LevelMemory(tiles = out[0], geometryBuffers = out[1])
+        }
 
     /**
      * Adds a font file (TrueType or OpenType) for every map, and returns its full name ("Family Style"), which styles
@@ -214,7 +270,8 @@ class LevelEngine private constructor(context: Context) {
                     val name = event.getString("backend")
                     backend = name
                     Log.i(TAG, "GPU ready: $name on ${event.getString("adapter")}")
-                    BackendPolicy.gpuReady(context, name)
+                    val fallback = if (event.isNull("fallback")) null else event.getString("fallback")
+                    BackendPolicy.gpuReady(context, fallback)
                     gpuMarkerViews = Build.VERSION.SDK_INT >= 29 && Native.engineIconSurfaces(handle) == 1
                 }
                 "failed" -> {
@@ -229,6 +286,11 @@ class LevelEngine private constructor(context: Context) {
     companion object {
         private const val TAG = "Level"
         private const val CACHE_BYTES = 250L * 1024 * 1024
+        private const val DEFAULT_TILE_CACHE_BYTES = 64L * 1024 * 1024
+        private const val LOW_RAM_TILE_CACHE_BYTES = 24L * 1024 * 1024
+
+        /** `ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW`, by value: the constant is deprecated, the level still sent. */
+        private const val TRIM_RUNNING_LOW = 10
 
         /** A bitmap's pixels per dp: its density over the baseline 160 dpi (1 when it has none). */
         private fun defaultRatio(bitmap: Bitmap): Float =

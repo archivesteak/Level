@@ -190,8 +190,13 @@ Names:
   - Files live at `{cacheDir}/level/{source}/{version}/{z}/{x}/{y}` and are written as a temp file, then renamed.
   - An LRU index is scanned in the background at start-up, and hits refresh the mtime.
   - The size cap is configurable (default 250 MB). When the OS purges the cache, those tiles simply become misses.
-- **Memory cache.** Built buckets are kept LRU by bytes (default 64 MB; 24 MB on low-RAM devices). The host's
-  memory-pressure signals shrink it.
+- **Memory cache.** Built tiles are kept LRU by bytes across every map (`EngineConfig::tile_cache_bytes`: default
+  64 MB; 24 MB on low-RAM devices). Tiles a map shows or prefetches are never evicted.
+  - Tile geometry lives in 1 MiB pages per vertex kind; empty pages give their buffers back, keeping one spare per
+    kind.
+  - `Engine::trim` (the host's memory-pressure signals) frees every tile no view needs and every empty page, so
+    nothing goes blank.
+  - `Engine::memory` reports what tiles and geometry buffers hold (the demo shows it).
 - **Fallback while loading.**
   - A missing tile is drawn from the nearest ready ancestor (up to 4 levels up), or from its ready children. Failing
     that, whatever was on screen before stays until the new tile arrives.
@@ -456,11 +461,28 @@ credits itself. OpenStreetMap-based data requires visible attribution.
 - Desktop: add `"dx12"` and `"metal"` as appropriate.
 
 **Android backend choice.**
-- Use Vulkan when API ≥ 29, `FEATURE_VULKAN_HARDWARE_VERSION ≥ 1.1`, the device is not on the denylist, and no crash
-  canary is present.
-- The canary is a file written before Vulkan starts and deleted after 120 good frames. If it's still there at the next
-  launch, that device uses GLES from then on.
-- Fall back to GLES if requesting the adapter or device fails.
+- Use Vulkan when API ≥ 29, `FEATURE_VULKAN_HARDWARE_VERSION ≥ 1.1`, and Vulkan hasn't failed on this system
+  (`BackendPolicy`).
+- **Denylist** (`level_render::denylist`). Driver faults that break rendering in general, taken from Flutter
+  Impeller's `IsKnownBadDriver` with its issues:
+  - Pixel 10 drivers before 25.1;
+  - PowerVR B-Series;
+  - Huawei Maleoon;
+  - Samsung Xclipse before Vulkan 1.3.
+
+  Impeller's entries about features Level doesn't use (framebuffer fetch on Adreno ≤ 650, external textures on
+  Mali-G72) are left out. A denied driver makes the Vulkan start fail.
+- **Fallback.** A Vulkan start that fails or panics, whether opening the device or compiling the map's shaders, falls
+  back to GLES in the same process. `GpuReady.fallback` says why, and the SDK remembers it.
+- **Canary.** The file `{cacheDir}/level/vulkan.canary` exists while a bad driver would crash:
+  - from before Vulkan starts until the shaders are compiled;
+  - from before the first present until it goes through.
+
+  If it's still there at the next launch, the process died in between, and the SDK uses GLES.
+  - Not after 120 frames: an idle map draws only a few, so a frame count would condemn healthy drivers whenever an
+    app is closed early.
+- **Remembered per system version.** Failures are keyed by `Build.FINGERPRINT`, so an OS update, which brings new
+  drivers, gets Vulkan another try.
 - Never enable both backends on one surface.
 
 **Frame.** One render pass:
@@ -489,7 +511,14 @@ credits itself. OpenStreetMap-based data requires visible attribution.
   returning. The device and resources survive.
 - **iOS.** No GPU work while in the background.
 
-**Vulkan pipeline cache.** Persisted in the cache folder, keyed by `wgpu::util::pipeline_cache_key`.
+**Vulkan pipeline cache.** Persisted in the cache folder, keyed by `wgpu::util::pipeline_cache_key`
+(`{key}.lvpc`).
+- The engine pre-warms the `Rgba8Unorm` pipelines (Android surfaces, the compositor, snapshots) when the GPU starts.
+  It then saves the driver's blob off the GPU thread: a temp file, then a rename.
+- The file wraps the blob in a header with a checksum, so a torn or damaged file starts an empty cache instead of
+  reaching the driver.
+- Measured: 505 → 51 ms for the map's pipelines on a desktop Vulkan driver; 142 → 103 ms on the emulator's
+  gfxstream, whose host driver has its own cache.
 
 **Snapshots.**
 - Render into an `Rgba8Unorm` texture with `COPY_SRC`, copy it to a buffer with 256-byte row alignment, and read it

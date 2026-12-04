@@ -2,6 +2,9 @@
 
 use std::ffi::CStr;
 use std::fmt;
+use std::path::PathBuf;
+
+use crate::pipeline_cache::{PipelineCache, PipelineCacheSave};
 
 /// Which graphics API the engine asks wgpu for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +76,9 @@ pub struct GpuOptions {
     /// [`GpuContext::extra_extensions`] is set. Android's compositor presentation asks for its buffer and fence
     /// extensions this way. Ignored on other backends.
     pub vulkan_extensions: &'static [&'static CStr],
+    /// A folder to keep the driver's compiled pipelines in between runs, where the backend can (Vulkan): from the
+    /// second launch on, pipelines then build in a fraction of the time. See [`GpuContext::pipeline_cache_save`].
+    pub pipeline_cache_dir: Option<PathBuf>,
 }
 
 impl Default for GpuOptions {
@@ -83,6 +89,7 @@ impl Default for GpuOptions {
             allow_msaa: true,
             first_instance: FirstInstance::Auto,
             vulkan_extensions: &[],
+            pipeline_cache_dir: None,
         }
     }
 }
@@ -96,6 +103,8 @@ pub enum GpuError {
     Device(String),
     /// A surface couldn't be created or configured.
     Surface(String),
+    /// The Vulkan driver is on Level's denylist ([`denylist`](crate::denylist)): which one.
+    Denied(&'static str),
 }
 
 impl fmt::Display for GpuError {
@@ -104,6 +113,7 @@ impl fmt::Display for GpuError {
             GpuError::NoAdapter(e) => write!(f, "no GPU adapter: {e}"),
             GpuError::Device(e) => write!(f, "GPU device creation failed: {e}"),
             GpuError::Surface(e) => write!(f, "surface error: {e}"),
+            GpuError::Denied(driver) => write!(f, "Level doesn't use Vulkan on {driver}"),
         }
     }
 }
@@ -143,6 +153,8 @@ pub struct GpuContext {
     pub caps: GpuCaps,
     /// The Vulkan extensions of [`GpuOptions::vulkan_extensions`] are enabled.
     pub extra_extensions: bool,
+    /// The driver's pipeline cache, kept in [`GpuOptions::pipeline_cache_dir`].
+    pipeline_cache: Option<PipelineCache>,
 }
 
 impl fmt::Debug for GpuContext {
@@ -206,6 +218,29 @@ fn open_with_extensions(
     Some(created.map(|(device, queue)| (device, queue, true)).map_err(|e| GpuError::Device(e.to_string())))
 }
 
+/// Why Level won't use this Vulkan adapter, when its driver is on the denylist.
+#[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
+fn vulkan_denied(adapter: &wgpu::Adapter) -> Option<&'static str> {
+    use wgpu::hal::api::Vulkan;
+
+    // SAFETY: only reads the adapter's properties.
+    let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
+    let properties = hal.physical_device_capabilities().properties();
+    let name = properties.device_name_as_c_str().ok()?.to_string_lossy();
+    crate::denylist::denied(&crate::denylist::VulkanDriver {
+        vendor: properties.vendor_id,
+        device: properties.device_id,
+        name: &name,
+        driver_version: properties.driver_version,
+        api_version: properties.api_version,
+    })
+}
+
+#[cfg(not(all(feature = "vulkan", not(target_arch = "wasm32"))))]
+fn vulkan_denied(_adapter: &wgpu::Adapter) -> Option<&'static str> {
+    None
+}
+
 #[cfg(not(all(feature = "vulkan", not(target_arch = "wasm32"))))]
 fn open_with_extensions(
     _adapter: &wgpu::Adapter,
@@ -234,6 +269,11 @@ impl GpuContext {
 
     fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter, options: &GpuOptions) -> Result<Self, GpuError> {
         let info = adapter.get_info();
+        if info.backend == wgpu::Backend::Vulkan
+            && let Some(driver) = vulkan_denied(&adapter)
+        {
+            return Err(GpuError::Denied(driver));
+        }
         let adapter_limits = adapter.limits();
         let base = if info.backend == wgpu::Backend::Gl {
             wgpu::Limits::downlevel_webgl2_defaults()
@@ -250,6 +290,12 @@ impl GpuContext {
             _ => TileIndex::UniformOffset,
         };
         let mut required_features = wgpu::Features::empty();
+        if options.pipeline_cache_dir.is_some()
+            && adapter.features().contains(wgpu::Features::PIPELINE_CACHE)
+            && wgpu::util::pipeline_cache_key(&info).is_some()
+        {
+            required_features |= wgpu::Features::PIPELINE_CACHE;
+        }
         if tile_index == TileIndex::Immediate {
             required_features |= wgpu::Features::IMMEDIATES;
             limits.max_immediate_size = 4;
@@ -298,7 +344,22 @@ impl GpuContext {
             caps.transient_attachments,
             caps.tile_index
         );
-        Ok(Self { instance, adapter, device, queue, info, caps, extra_extensions })
+        let pipeline_cache =
+            options.pipeline_cache_dir.as_deref().and_then(|dir| PipelineCache::open(&device, &info, dir));
+        Ok(Self { instance, adapter, device, queue, info, caps, extra_extensions, pipeline_cache })
+    }
+
+    /// The pipeline cache every pipeline is created through: `None` without [`GpuOptions::pipeline_cache_dir`] or
+    /// on backends without one.
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref().map(|c| &c.cache)
+    }
+
+    /// What to write to keep the pipelines built so far for the next run, when that's changed since it was read or
+    /// last saved: call after creating pipelines, then [`PipelineCacheSave::write`] it (it does file IO, so off any
+    /// thread that draws).
+    pub fn pipeline_cache_save(&self) -> Option<PipelineCacheSave> {
+        self.pipeline_cache.as_ref()?.pending_save()
     }
 
     /// Usage flags for attachments that are never read back (MSAA colour, depth):

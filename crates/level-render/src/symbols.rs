@@ -617,7 +617,7 @@ impl SymbolPipelines {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             })
         };
         Self {

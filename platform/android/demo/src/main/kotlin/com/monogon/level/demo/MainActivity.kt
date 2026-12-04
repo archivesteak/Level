@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -38,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -46,6 +48,7 @@ import com.monogon.level.CameraMove
 import com.monogon.level.GeoJsonSource
 import com.monogon.level.Level
 import com.monogon.level.LevelAttribution
+import com.monogon.level.LevelEngine
 import com.monogon.level.LevelMap
 import com.monogon.level.LevelMapScope
 import com.monogon.level.LngLat
@@ -182,7 +185,8 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         Text(
-                            "Level ${Level.version} · ${selected ?: "tap a place, long-press to drop a pin"}",
+                            "Level ${Level.version} · ${selected ?: "tap a place, long-press to drop a pin"}\n" +
+                                engineMemory(),
                             Modifier.background(Color.White.copy(alpha = 0.9f), RoundedCornerShape(8.dp))
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             color = Color(0xFF1B1B1F),
@@ -254,6 +258,23 @@ private fun LevelMapScope.Places(selected: String?, onSelect: (String) -> Unit) 
  * permission: a circle of 150 m, clockwise, heading along it, the accuracy wandering between 5 and 25 m. The puck
  * glides from fix to fix.
  */
+/** What the engine holds, read each second: the soak test watches it. */
+@Composable
+private fun engineMemory(): String {
+    val context = LocalContext.current
+    val text by produceState("") {
+        val engine = LevelEngine.get(context)
+        while (true) {
+            val memory = engine.memory
+            value = "tiles ${memory.tiles / MB} MB · geometry ${memory.geometryBuffers / MB} MB"
+            delay(1000)
+        }
+    }
+    return text
+}
+
+private const val MB = 1024 * 1024
+
 @Composable
 private fun rememberSimulatedLocation(): UserLocation {
     var step by remember { mutableIntStateOf(0) }

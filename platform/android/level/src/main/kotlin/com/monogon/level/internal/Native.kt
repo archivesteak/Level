@@ -22,6 +22,11 @@ internal object Native {
     @JvmStatic external fun engineFree(engine: Long)
     @JvmStatic external fun enginePause(engine: Long)
     @JvmStatic external fun engineResume(engine: Long)
+    @JvmStatic external fun engineTrim(engine: Long)
+    @JvmStatic external fun engineSetTileCacheBytes(engine: Long, bytes: Long)
+
+    /** Writes the built tiles' bytes and the geometry buffers' bytes to [out] (2 longs). */
+    @JvmStatic external fun engineMemory(engine: Long, out: LongArray)
 
     /** [status]: the HTTP status, -1 for a network failure ([body] = message), -2 when cancelled. */
     @JvmStatic external fun fetchComplete(engine: Long, id: Long, status: Int, body: ByteArray?)
