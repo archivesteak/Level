@@ -435,12 +435,18 @@ Zoom gets a short momentum in log₂ space. Rotation gets none.
 - The host (or the SDK's optional provider) feeds it locations; Level never asks for them.
 
 **Accessibility.**
-- Layers can declare `"accessibility": { "label": "<expression>" }`.
-- On camera idle the engine reports visible accessible features with their screen rectangles.
-- The SDKs turn those into Compose semantics nodes and `UIAccessibilityElement`s.
+- Layers can declare `"accessibility": { "label": "<expression>" }`. The label reads the feature's data and its state.
+- When the map comes to rest (camera still, labels placed, nothing waiting to upload) and what it shows of those layers
+  changed, the engine reports the visible features with their labels and screen rectangles: `AccessibleFeatures`,
+  topmost layer first, at most 256. Fills, lines and circles are boxed around all their drawn parts (one box per id
+  across tiles), labels and icons around what's shown of them. Blank labels are left out.
+- The SDKs turn those into Compose semantics nodes (activating one is a click on that feature; there are none while the
+  camera moves) and `UIAccessibilityElement`s.
 
-**Attribution.** The engine collects attributions from the active sources. The SDKs expose the list and ship a default
-ⓘ component. OpenStreetMap-based data requires visible attribution.
+**Attribution.** The engine collects the attributions of the sources layers draw: each one's `attribution` in the
+style, or else its TileJSON's, in style order and each once (`Map::attributions`, and `AttributionsChanged` when the
+list changes). The SDKs expose the list and ship a default ⓘ component, which the map shows unless the app shows the
+credits itself. OpenStreetMap-based data requires visible attribution.
 
 ### 4.9 Rendering (wgpu 30)
 

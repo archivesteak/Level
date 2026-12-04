@@ -131,6 +131,9 @@ pub(crate) struct SymbolHit {
     pub layer: u32,
     /// The feature's position in its tile layer.
     pub feature: u32,
+    /// Where it's shown, logical px: `[min_x, min_y, max_x, max_y]` around its shown text and icon (their collision
+    /// shapes, padding included).
+    pub rect: [f64; 4],
 }
 
 /// What a frame's symbols depend on.
@@ -356,12 +359,37 @@ impl MapSymbols {
                 };
             let icon = opacity.icon > 0.0 && entry.icon.is_some_and(|b| region.touches_box(b.min, b.max));
             if text || icon {
+                let mut rect = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                let mut grow = |min: [f32; 2], max: [f32; 2]| {
+                    rect = [
+                        rect[0].min(f64::from(min[0])),
+                        rect[1].min(f64::from(min[1])),
+                        rect[2].max(f64::from(max[0])),
+                        rect[3].max(f64::from(max[1])),
+                    ];
+                };
+                if opacity.text > 0.0 {
+                    match &entry.text {
+                        Some(TextShape::Boxes(range)) => {
+                            shapes.boxes[range.clone()].iter().for_each(|b| grow(b.min, b.max))
+                        }
+                        Some(TextShape::Circles(range)) => shapes.circles[range.clone()].iter().for_each(|c| {
+                            let [x, y] = c.center;
+                            grow([x - c.radius, y - c.radius], [x + c.radius, y + c.radius]);
+                        }),
+                        None => {}
+                    }
+                }
+                if let Some(b) = entry.icon.filter(|_| opacity.icon > 0.0) {
+                    grow(b.min, b.max);
+                }
                 out.push(SymbolHit {
                     source: tile.source,
                     tile: tile.tile,
                     build: tile.build,
                     layer: layer.order,
                     feature: symbol.feature,
+                    rect,
                 });
             }
         }

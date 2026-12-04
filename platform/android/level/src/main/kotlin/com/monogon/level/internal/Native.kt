@@ -321,4 +321,7 @@ internal object Native {
 
     /** A feature's state as a JSON object; null for a bad id. */
     @JvmStatic external fun mapFeatureState(map: Long, source: String, idJson: String): String?
+
+    /** The attributions of the sources the map draws, as a JSON array of strings. */
+    @JvmStatic external fun mapAttributions(map: Long): String
 }

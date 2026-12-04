@@ -9,7 +9,9 @@ import android.view.ViewTreeObserver
 import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.AndroidExternalSurfaceZOrder
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -18,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.isSpecified
@@ -74,6 +77,13 @@ data class MapClick(val position: DpOffset, val point: LngLat?, val features: Li
  * rest, and fits keep clear of it. [gestures] picks which gestures move the map. [onClick] and [onLongClick] get taps
  * and long presses on the map (a tap waits out the double-tap timeout; taps on markers go to the markers).
  *
+ * [attribution] credits the map's data, as its licences usually require: by default a [LevelAttribution] button in the
+ * bottom-start corner, inside [contentPadding]. Pass your own to place or style it differently (it's drawn in a box
+ * the size of the map less [contentPadding]), or `{}` if the app shows [LevelMapState.attributions] elsewhere.
+ *
+ * Features of layers with an `accessibility` label are offered to TalkBack where they are, once the map comes to rest;
+ * activating one is an [onClick] on it. Give the map itself a `contentDescription` in [modifier].
+ *
  * [content] puts the app's own things on the map: [Marker]s, [MarkerView]s and the user's [LocationPuck], and data
  * drawn by the style: [GeoJsonSource]s and [StyleLayer]s. [LevelMapState] edits the style at runtime.
  */
@@ -90,6 +100,7 @@ fun LevelMap(
     onClick: ((MapClick) -> Unit)? = null,
     onLongClick: ((MapClick) -> Unit)? = null,
     onStyleError: (String) -> Unit = { Log.e("Level", "style not shown:\n$it") },
+    attribution: @Composable BoxScope.() -> Unit = { LevelAttribution(state, Modifier.align(Alignment.BottomStart)) },
     content: @Composable LevelMapScope.() -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -109,6 +120,7 @@ fun LevelMap(
     val shown = remember(map) { ShownTheme() }
     DisposableEffect(map, state) {
         state.handle = map
+        state.attached(map)
         onDispose {
             state.handle = 0L
             Native.mapFree(map)
@@ -132,6 +144,8 @@ fun LevelMap(
                 "marker_click" -> scope.clicks[event.getLong("marker")]?.invoke()
                 // Bad GeoJSON data, or data for a source the style doesn't have.
                 "source_error" -> Log.w("Level", "source ${event.optString("source")}: ${event.optString("message")}")
+                "attributions_changed" -> state.onAttributions(event.optJSONArray("attributions"))
+                "accessible_features" -> state.onAccessibleFeatures(event.optJSONArray("features"))
             }
         }
         onDispose { engine.unlisten(id) }
@@ -217,7 +231,9 @@ fun LevelMap(
             factory = { layer.apply { (parent as? ViewGroup)?.removeView(this) } },
             modifier = Modifier.matchParentSize(),
         )
+        AccessibleFeatureNodes(state, currentOnClick)
         scope.content()
+        Box(Modifier.matchParentSize().padding(contentPadding)) { attribution() }
     }
 }
 

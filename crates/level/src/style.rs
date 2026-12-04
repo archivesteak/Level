@@ -148,6 +148,8 @@ pub(crate) struct CompiledSource {
     /// Overrides of the TileJSON's zoom range.
     pub min_zoom: Option<u8>,
     pub max_zoom: Option<u8>,
+    /// The style's attribution, which overrides the TileJSON's.
+    pub attribution: Option<String>,
     /// What workers build for this source's tiles.
     pub build: Arc<BuildSpec>,
     /// Some per-feature paint depends on zoom: over-zoomed tiles are rebuilt per zoom level.
@@ -254,6 +256,8 @@ impl CompiledStyle {
         }
         let mut sources: Vec<CompiledSource> = Vec::with_capacity(slots.sources.len());
         for id in &slots.sources {
+            let attribution =
+                document.source(id).and_then(Source::attribution).filter(|a| !a.trim().is_empty()).map(str::to_string);
             let (tiles, min_zoom, max_zoom) = match document.source(id) {
                 Some(Source::Vector(vector)) => {
                     let tiles = match &vector.tiles {
@@ -270,6 +274,7 @@ impl CompiledStyle {
                 tiles,
                 min_zoom,
                 max_zoom,
+                attribution,
                 build: Arc::default(),
                 samples_zoom: false,
                 bakes_palette: false,

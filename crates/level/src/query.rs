@@ -55,6 +55,18 @@ impl QueryRegion {
     }
 }
 
+/// A feature of a layer with an `accessibility` label, as a map shows it (see
+/// [`Event::AccessibleFeatures`](crate::Event::AccessibleFeatures)).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessibleFeature {
+    /// The layer's `accessibility.label` for it, with its properties and state.
+    pub label: String,
+    /// Where it's shown, logical px from the map's top-left: `[left, top, right, bottom]`, within the map's view.
+    pub rect: [f64; 4],
+    /// The feature.
+    pub feature: RenderedFeature,
+}
+
 /// A feature a map draws.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderedFeature {

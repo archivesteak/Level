@@ -181,6 +181,23 @@ pub enum Event {
         /// What's wrong.
         message: String,
     },
+    /// The attributions a map must show changed: a new style, a source added or removed, or a TileJSON that named
+    /// its own. See [`Map::attributions`].
+    AttributionsChanged {
+        /// The map.
+        map: MapId,
+        /// The new list.
+        attributions: Vec<String>,
+    },
+    /// What a map shows of the layers with an `accessibility` label changed, as of the map coming to rest (the camera
+    /// still, labels placed, tiles arrived): for screen readers, which offer each feature where it is. Topmost layer
+    /// first; at most [`MAX_ACCESSIBLE_FEATURES`](crate::MAX_ACCESSIBLE_FEATURES).
+    AccessibleFeatures {
+        /// The map.
+        map: MapId,
+        /// The features shown now.
+        features: Vec<crate::AccessibleFeature>,
+    },
 }
 
 /// Where on a map a tap or long press was.
@@ -895,6 +912,14 @@ impl Map {
     /// The location as last set (not where the puck is during a glide).
     pub fn location(&self) -> Option<Location> {
         self.control.lock().puck.location()
+    }
+
+    /// The attributions of the sources the map draws, in style order, each once: a source's `attribution` in the
+    /// style, or else its TileJSON's. They may hold HTML links (`<a href="…">`). Data such as OpenStreetMap's must
+    /// be credited where the map is shown: show these (the SDKs' ⓘ button does). Up to date as of the map's last
+    /// frame; [`Event::AttributionsChanged`] tells of changes.
+    pub fn attributions(&self) -> Vec<String> {
+        self.control.lock().attributions.clone()
     }
 
     /// Sets how the location puck looks: its colours and sizes, and the app's icons in place of Level's dot and

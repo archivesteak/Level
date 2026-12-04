@@ -152,6 +152,24 @@ fn hits_carry_their_properties_as_json() {
 }
 
 #[test]
+fn hits_carry_what_they_cover() {
+    let everything = QueryArea::Polygon(vec![[0.0, 0.0], [4096.0, 0.0], [4096.0, 4096.0], [0.0, 4096.0]]);
+    let bounds: Vec<(u32, [f64; 4])> = full_hits(everything).into_iter().map(|hit| (hit.layer, hit.bounds)).collect();
+    assert_eq!(
+        bounds,
+        [
+            // The park as drawn. Line layer `roads` draws the outlines 5 px (10 units) out, and the road, with its
+            // two lanes, 9 px (5 + 4 over): 18 units. The café its radius and stroke: 12.
+            (0, [1000.0, 1000.0, 2000.0, 2000.0]),
+            (1, [990.0, 990.0, 2010.0, 2010.0]),
+            (1, [2490.0, 990.0, 3510.0, 2010.0]),
+            (1, [-18.0, 2982.0, 4114.0, 3018.0]),
+            (2, [2988.0, 3488.0, 3012.0, 3512.0]),
+        ]
+    );
+}
+
+#[test]
 fn a_symbols_feature_is_read_by_its_position() {
     let (id, geometry, properties) = tile_feature(&tile(), "shapes", 3).unwrap();
     assert_eq!((id, geometry), (Some(4), GeometryType::Point));

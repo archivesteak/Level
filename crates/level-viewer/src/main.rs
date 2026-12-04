@@ -580,7 +580,9 @@ impl ApplicationHandler<EngineWake> for App {
                 | Event::CameraIdle(_)
                 | Event::Click(_)
                 | Event::LongPress(_)
-                | Event::MarkerClick { .. } => {}
+                | Event::MarkerClick { .. }
+                | Event::AttributionsChanged { .. }
+                | Event::AccessibleFeatures { .. } => {}
             }
         }
         if let Some(inspector) = &self.inspector {

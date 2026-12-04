@@ -91,6 +91,9 @@ pub struct QueryHit {
     pub geometry: GeometryType,
     /// Its properties, as in the tile (numbers keep whether they're whole).
     pub properties: serde_json::Map<String, serde_json::Value>,
+    /// What it covers on the tile, in tile units: `[min_x, min_y, max_x, max_y]` of its geometry, grown by how far
+    /// the layer draws past it (half a line's width and its offset, a circle's radius and stroke).
+    pub bounds: [f64; 4],
 }
 
 /// What a query needs besides the tile and the area.
@@ -148,18 +151,22 @@ pub fn query_tile(
             points.clear();
             points.extend(geometry.points().iter().map(|&[x, y]| [f64::from(x) * scale, f64::from(y) * scale]));
             let paint = EvalContext::new(cx.palette).with_zoom(cx.zoom).with_feature(&access);
+            // How far past its geometry the layer draws, in tile units.
+            let reach = match layer.shape {
+                QueryShape::Fill => 0.0,
+                QueryShape::Line { width, offset } => width.eval(&paint) / 2.0 + offset.eval(&paint).abs(),
+                QueryShape::Circle { radius, stroke_width } => radius.eval(&paint) + stroke_width.eval(&paint),
+            } * cx.units_per_px;
             let hit = match layer.shape {
                 QueryShape::Fill => fill_hit(&geometry, &points, area),
-                QueryShape::Line { width, offset } => {
-                    let reach = (width.eval(&paint) / 2.0 + offset.eval(&paint).abs()) * cx.units_per_px;
-                    line_hit(&geometry, &points, geom_type == GeomType::Polygon, area, reach)
-                }
-                QueryShape::Circle { radius, stroke_width } => {
-                    let reach = (radius.eval(&paint) + stroke_width.eval(&paint)) * cx.units_per_px;
-                    points.iter().any(|&p| distance_to_area(p, area) <= reach)
-                }
+                QueryShape::Line { .. } => line_hit(&geometry, &points, geom_type == GeomType::Polygon, area, reach),
+                QueryShape::Circle { .. } => points.iter().any(|&p| distance_to_area(p, area) <= reach),
             };
             if hit {
+                let [min_x, min_y, max_x, max_y] = points.iter().fold(
+                    [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+                    |[a, b, c, d], &[x, y]| [a.min(x), b.min(y), c.max(x), d.max(y)],
+                );
                 out.push(QueryHit {
                     layer: layer.layer,
                     feature: index,
@@ -170,6 +177,7 @@ pub fn query_tile(
                         _ => GeometryType::Polygon,
                     },
                     properties: properties(&feature),
+                    bounds: [min_x - reach, min_y - reach, max_x + reach, max_y + reach],
                 });
             }
         }

@@ -157,3 +157,19 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_mapSetGeoJson<'cal
     })
     .resolve::<ThrowRuntimeExAndDefault>();
 }
+
+/// `mapAttributions(map)`: the attributions of the sources the map draws, a JSON array of strings (see
+/// `lvl_map_attributions`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_mapAttributions<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JString<'caller> {
+    env.with_env(|env| -> jni::errors::Result<JString<'caller>> {
+        // SAFETY: live map handle.
+        let attributions = unsafe { map(handle) }.map.attributions();
+        env.new_string(serde_json::Value::from(attributions).to_string())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}

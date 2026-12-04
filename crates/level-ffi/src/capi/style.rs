@@ -200,6 +200,22 @@ pub unsafe extern "C" fn lvl_map_set_geojson(map: *const LvlMap, source: *const 
     });
 }
 
+/// The attributions of the sources `map` draws, as of its last frame: a JSON array of strings, in style order, each a
+/// source's `attribution` from the style or else its TileJSON's. They may hold HTML links (`<a href="…">`). Data such
+/// as OpenStreetMap's must be credited where the map is shown, so show them (an ⓘ button is usual). The
+/// `attributions_changed` event tells of changes. Free the string with `lvl_string_free`.
+///
+/// # Safety
+/// `map` must be a live map.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_map_attributions(map: *const LvlMap) -> *mut c_char {
+    guard(std::ptr::null_mut(), || {
+        // SAFETY: guaranteed by the caller.
+        let attributions = unsafe { &*map }.map.attributions();
+        super::c_string(&serde_json::Value::from(attributions).to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -313,6 +329,11 @@ mod tests {
             let reported = reported.expect("a source_error event");
             assert_eq!(reported["source"], "nowhere", "{reported}");
             assert!(reported["message"].as_str().is_some_and(|m| m.contains("no GeoJSON source")), "{reported}");
+
+            // No frame drawn yet (no surface): nothing to credit.
+            let attributions = lvl_map_attributions(map);
+            assert_eq!(CStr::from_ptr(attributions).to_str(), Ok("[]"));
+            lvl_string_free(attributions);
 
             lvl_map_free(map);
             lvl_engine_free(engine);

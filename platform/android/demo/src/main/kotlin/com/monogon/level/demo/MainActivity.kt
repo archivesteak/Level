@@ -37,11 +37,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.monogon.level.Camera
 import com.monogon.level.CameraMove
 import com.monogon.level.GeoJsonSource
 import com.monogon.level.Level
+import com.monogon.level.LevelAttribution
 import com.monogon.level.LevelMap
 import com.monogon.level.LevelMapScope
 import com.monogon.level.LngLat
@@ -71,10 +74,14 @@ private const val STOPS = """{ "type": "FeatureCollection", "features": [
   { "type": "Feature", "id": "convention", "properties": { "name": "Convention Center" }, "geometry": { "type": "Point", "coordinates": [-122.6628, 45.5287] } }
 ] }"""
 
-/** The stops as dots. A tapped stop is selected with feature state: it grows and turns blue, fading, with no rebuild. */
+/**
+ * The stops as dots. A tapped stop is selected with feature state: it grows and turns blue, fading, with no rebuild.
+ * TalkBack reads each visible stop by name (and whether it's selected), where it is.
+ */
 private const val STOPS_LAYER = """{ "id": "stops", "type": "circle", "source": "stops", "interactive": true,
   "radius": "state.selected ? 11 : 7", "color": "state.selected ? #1971c2 : #e8590c",
-  "stroke_width": 2, "stroke_color": "#ffffff" }"""
+  "stroke_width": 2, "stroke_color": "#ffffff",
+  "accessibility": { "label": "state.selected ? name + ', stop, selected' : name + ', stop'" } }"""
 
 /** A pin, drawn by the engine from path data: tinted by the app, not by Level. */
 private val Pin = MarkerIcon.Vector(
@@ -109,7 +116,7 @@ class MainActivity : ComponentActivity() {
                     var stops by remember { mutableStateOf(false) }
                     var selectedStop by remember { mutableStateOf<Any?>(null) }
                     LevelMap(
-                        Modifier.fillMaxSize(),
+                        Modifier.fillMaxSize().semantics { contentDescription = "Map of Portland" },
                         state,
                         theme = if (isSystemInDarkTheme()) "dark" else null,
                         onLongClick = { click -> click.point?.let { dropped += it } },
@@ -121,6 +128,10 @@ class MainActivity : ComponentActivity() {
                             selectedStop?.let { state.removeFeatureState("stops", it) }
                             selectedStop = feature?.takeIf { it.source == "stops" }?.id
                             selectedStop?.let { state.setFeatureState("stops", it, mapOf("selected" to true)) }
+                        },
+                        // The data credits top-right, clear of the buttons below.
+                        attribution = {
+                            LevelAttribution(state, Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(4.dp))
                         },
                     ) {
                         LocationPuck(rememberSimulatedLocation())

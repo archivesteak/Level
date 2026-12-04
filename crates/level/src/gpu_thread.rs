@@ -8,8 +8,11 @@
 //! which stand in for missing ones, then draw. Frames happen only while something changes; timers (a pending tap
 //! confirmation, a tile retry) wake the thread without a frame.
 
+mod accessibility;
 pub(crate) mod geojson;
 mod query;
+
+pub use accessibility::MAX_ACCESSIBLE_FEATURES;
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -383,6 +386,9 @@ struct MapState {
     state_changes: HashMap<String, rustc_hash::FxHashSet<u64>>,
     /// Some tile's features or labels are fading to a new state.
     state_fading: bool,
+    /// The accessible features last reported, and whether the map changed since (see [`accessibility`]).
+    accessible: Vec<crate::query::AccessibleFeature>,
+    accessible_due: bool,
 }
 
 impl MapState {
@@ -430,6 +436,8 @@ impl MapState {
             feature_states: HashMap::new(),
             state_changes: HashMap::new(),
             state_fading: false,
+            accessible: Vec::new(),
+            accessible_due: false,
         }
     }
 
@@ -994,6 +1002,8 @@ impl GpuThread {
                 outcome
             }));
             report_camera(&self.shared, id, state, &resources, frame_time_ns);
+            report_attributions(&self.shared, id, state);
+            accessibility::report(&self.shared, id, state, &resources, now_ns);
             match outcome {
                 Ok(DrawOutcome::Headless) => state.dirty = false,
                 Ok(DrawOutcome::Presented { complete }) => {
@@ -1097,6 +1107,32 @@ fn report_camera(shared: &Shared, map: MapId, state: &mut MapState, resources: &
     }
     if let Some(reason) = changed {
         shared.push_event(Event::CameraChanged { map, reason });
+    }
+}
+
+/// Keeps the attributions of the sources map `map` draws up to date for its handle, and tells the host when they
+/// change: each drawn source's `attribution` from the style, or else its TileJSON's, in style order, each once.
+fn report_attributions(shared: &Shared, map: MapId, state: &MapState) {
+    let mut list: Vec<&str> = Vec::new();
+    if let Some(style) = &state.style {
+        for (spec, source) in style.sources.iter().zip(&state.sources) {
+            if source.idle {
+                continue;
+            }
+            let resolved = || source.resolved.as_ref()?.attribution.as_deref();
+            if let Some(text) = spec.attribution.as_deref().or_else(resolved)
+                && !list.contains(&text)
+            {
+                list.push(text);
+            }
+        }
+    }
+    let mut control = state.control.lock();
+    if !control.attributions.iter().map(String::as_str).eq(list.iter().copied()) {
+        let attributions: Vec<String> = list.into_iter().map(str::to_string).collect();
+        control.attributions.clone_from(&attributions);
+        drop(control);
+        shared.push_event(Event::AttributionsChanged { map, attributions });
     }
 }
 

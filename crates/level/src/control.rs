@@ -26,6 +26,8 @@ pub(crate) struct Control {
     /// The map presents through the platform compositor, so the host can show its frames with its own UI frames
     /// ([`Map::host_frame`](crate::Map::host_frame)).
     pub(crate) composited: bool,
+    /// The attributions of the sources the map draws, as of its last frame ([`Map::attributions`](crate::Map::attributions)).
+    pub(crate) attributions: Vec<String>,
 }
 
 /// A map's control, shared by the handle and the GPU thread.
@@ -33,7 +35,14 @@ pub(crate) type SharedControl = Arc<Mutex<Control>>;
 
 impl Control {
     pub(crate) fn new(controller: CameraController) -> Self {
-        Self { controller, ticked_ns: 0, markers: Markers::default(), puck: Puck::default(), composited: false }
+        Self {
+            controller,
+            ticked_ns: 0,
+            markers: Markers::default(),
+            puck: Puck::default(),
+            composited: false,
+            attributions: Vec::new(),
+        }
     }
 
     pub(crate) fn shared(controller: CameraController) -> SharedControl {

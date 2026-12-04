@@ -113,6 +113,22 @@ class LevelMapState(initialCamera: Camera) {
     var isMoving: Boolean by mutableStateOf(false)
         private set
 
+    /**
+     * The attributions of the sources the map draws, in style order: each source's `attribution` in the style, or
+     * else its TileJSON's. They may hold HTML links. Data such as OpenStreetMap's must be credited where the map is
+     * shown: [LevelMap] shows these behind a [LevelAttribution] button unless the app shows them itself.
+     */
+    var attributions: List<String> by mutableStateOf(emptyList())
+        private set
+
+    /**
+     * What the map shows of the style's layers with an `accessibility` label, as of the map last coming to rest,
+     * topmost layer first. [LevelMap] offers each to TalkBack where it is; an app can read them to offer them its own
+     * way.
+     */
+    var accessibleFeatures: List<AccessibleMapFeature> by mutableStateOf(emptyList())
+        private set
+
     /** Why the camera last moved, or null if it hasn't. */
     var moveReason: CameraMoveReason? by mutableStateOf(null)
         private set
@@ -258,6 +274,26 @@ class LevelMapState(initialCamera: Camera) {
         val now = Camera(LngLat(buffer[0], buffer[1]), buffer[2], buffer[3], buffer[4])
         if (now != camera) camera = now
     }
+
+    /** The map [map] is this state's now: what it credits and offers is its own. */
+    internal fun attached(map: Long) {
+        attributions = strings(JSONArray(Native.mapAttributions(map)))
+        accessibleFeatures = emptyList()
+    }
+
+    /** The map's `attributions_changed` event. */
+    internal fun onAttributions(list: JSONArray?) {
+        val new = strings(list)
+        if (new != attributions) attributions = new
+    }
+
+    /** The map's `accessible_features` event. */
+    internal fun onAccessibleFeatures(list: JSONArray?) {
+        accessibleFeatures = accessibleMapFeatures(list)
+    }
+
+    private fun strings(array: JSONArray?): List<String> =
+        if (array == null) emptyList() else List(array.length()) { array.getString(it) }
 
     /** A map event for this map (see `json.rs` in `level-ffi`). */
     internal fun onCameraEvent(type: String, reason: String?) {

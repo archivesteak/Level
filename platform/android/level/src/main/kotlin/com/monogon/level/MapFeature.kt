@@ -29,23 +29,23 @@ data class MapFeature(
 /** Features as `json.rs` in `level-ffi` writes them. */
 internal fun mapFeatures(array: JSONArray?): List<MapFeature> {
     if (array == null) return emptyList()
-    return List(array.length()) { i ->
-        val o = array.getJSONObject(i)
-        MapFeature(
-            layer = o.getString("layer"),
-            source = o.getString("source"),
-            sourceLayer = o.opt("source_layer").takeUnless { it == JSONObject.NULL } as String?,
-            id = kotlinValue(o.opt("id")),
-            geometry = when (o.getString("geometry")) {
-                "point" -> MapFeature.Geometry.Point
-                "line" -> MapFeature.Geometry.Line
-                else -> MapFeature.Geometry.Polygon
-            },
-            properties = o.optJSONObject("properties")?.let(::kotlinMap) ?: emptyMap(),
-            state = o.optJSONObject("state")?.let(::kotlinMap) ?: emptyMap(),
-        )
-    }
+    return List(array.length()) { i -> mapFeature(array.getJSONObject(i)) }
 }
+
+/** A feature as `json.rs` in `level-ffi` writes it. */
+internal fun mapFeature(o: JSONObject): MapFeature = MapFeature(
+    layer = o.getString("layer"),
+    source = o.getString("source"),
+    sourceLayer = o.opt("source_layer").takeUnless { it == JSONObject.NULL } as String?,
+    id = kotlinValue(o.opt("id")),
+    geometry = when (o.getString("geometry")) {
+        "point" -> MapFeature.Geometry.Point
+        "line" -> MapFeature.Geometry.Line
+        else -> MapFeature.Geometry.Polygon
+    },
+    properties = o.optJSONObject("properties")?.let(::kotlinMap) ?: emptyMap(),
+    state = o.optJSONObject("state")?.let(::kotlinMap) ?: emptyMap(),
+)
 
 /** A JSON object as a Kotlin map, as [MapFeature.properties] holds values. */
 internal fun kotlinMap(o: JSONObject): Map<String, Any?> = buildMap { for (key in o.keys()) put(key, kotlinValue(o.opt(key))) }

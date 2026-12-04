@@ -4,10 +4,10 @@ use std::cmp::Reverse;
 
 use level_core::bucket::EXTENT;
 use level_core::query::{QueryArea, QueryContext, QueryHit, QueryLayer, query_tile, tile_feature};
-use level_geo::{DVec2, Transform, WrappedTileId};
+use level_geo::{DVec2, MercatorPoint, Transform, WrappedTileId};
 use level_style::Layer;
 use level_text::IconAtlas;
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 
 use super::{MapState, SourceState};
 use crate::query::{QueryRegion, RenderedFeature};
@@ -16,6 +16,12 @@ use crate::symbols::{DrawnTile, FrameInput, FrameMarkers};
 
 /// How far from a tap still counts as on a feature, logical px: a finger's slop, for thin lines and small labels.
 pub(super) const TAP_RADIUS_PX: f64 = 8.0;
+
+/// A screen box, logical px: `[min_x, min_y, max_x, max_y]`.
+pub(super) type ScreenRect = [f64; 4];
+
+/// The box around nothing, which [`grow`] widens.
+const NO_RECT: ScreenRect = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
 /// The features `state` draws now in `region`, of the layers `wanted` picks: topmost layer first, each feature once
 /// per layer. `icons` is the icon atlas, which placed icons are measured with.
@@ -26,11 +32,23 @@ pub(super) fn query(
     now_ns: u64,
     wanted: &dyn Fn(&Layer) -> bool,
 ) -> Vec<RenderedFeature> {
+    query_drawn(state, icons, region, now_ns, wanted).into_iter().map(|(feature, _)| feature).collect()
+}
+
+/// [`query`], with where each feature is drawn: around all of it (a fill or a line may reach past the region and the
+/// view), or around its shown text and icon.
+pub(super) fn query_drawn(
+    state: &MapState,
+    icons: &IconAtlas,
+    region: &QueryRegion,
+    now_ns: u64,
+    wanted: &dyn Fn(&Layer) -> bool,
+) -> Vec<(RenderedFeature, ScreenRect)> {
     let Some(style) = &state.style else { return Vec::new() };
     let document = style.style.document();
     let zoom = state.transform.camera().zoom;
     let shown = |layer: &Layer| layer.visible && layer.minzoom <= zoom && zoom < layer.maxzoom && wanted(layer);
-    let mut found: Vec<(u32, RenderedFeature)> = Vec::new();
+    let mut found: Vec<(u32, RenderedFeature, ScreenRect)> = Vec::new();
 
     // Fills, lines and circles, in the tiles drawn now.
     let mut hits: Vec<QueryHit> = Vec::new();
@@ -55,8 +73,9 @@ pub(super) fn query(
             }
             for hit in hits.drain(..) {
                 let Some(layer) = document.layers().get(hit.layer as usize) else { continue };
+                let rect = screen_rect(&state.transform, tile, hit.bounds);
                 let feature = rendered(state, layer, compiled, source, hit.id, hit.geometry, hit.properties);
-                found.push((hit.layer, feature));
+                found.push((hit.layer, feature, rect));
             }
         }
     }
@@ -101,19 +120,52 @@ pub(super) fn query(
             let Some(data) = &ready.data else { continue };
             let source_layer = layer.source_layer.as_deref().unwrap_or_default();
             let Some((id, geometry, properties)) = tile_feature(data, source_layer, hit.feature) else { continue };
-            found.push((hit.layer, rendered(state, layer, compiled, source, id, geometry, properties)));
+            found.push((hit.layer, rendered(state, layer, compiled, source, id, geometry, properties), hit.rect));
         }
     }
 
-    // Topmost layer first, keeping each layer's order. A feature with an id comes once per layer: neighbouring tiles
-    // both have what crosses their edge, and a tile and its fallback parent may both be drawn.
-    found.sort_by_key(|(layer, _)| Reverse(*layer));
-    let mut seen: FxHashSet<(u32, String)> = FxHashSet::default();
-    found
-        .into_iter()
-        .filter(|(layer, feature)| feature.id.as_ref().is_none_or(|id| seen.insert((*layer, id.to_string()))))
-        .map(|(_, feature)| feature)
-        .collect()
+    // Topmost layer first, keeping each layer's order. A feature with an id comes once per layer, around all its
+    // parts: neighbouring tiles both have what crosses their edge, and a tile and its fallback parent may both be
+    // drawn.
+    found.sort_by_key(|(layer, ..)| Reverse(*layer));
+    let mut seen: FxHashMap<(u32, String), usize> = FxHashMap::default();
+    let mut out: Vec<(RenderedFeature, ScreenRect)> = Vec::with_capacity(found.len());
+    for (layer, feature, rect) in found {
+        if let Some(id) = &feature.id {
+            match seen.entry((layer, id.to_string())) {
+                std::collections::hash_map::Entry::Occupied(at) => {
+                    let (_, union) = &mut out[*at.get()];
+                    grow(union, rect);
+                    continue;
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(out.len());
+                }
+            }
+        }
+        out.push((feature, rect));
+    }
+    out
+}
+
+/// Widens `rect` to take in `other`.
+fn grow(rect: &mut ScreenRect, other: ScreenRect) {
+    *rect = [rect[0].min(other[0]), rect[1].min(other[1]), rect[2].max(other[2]), rect[3].max(other[3])];
+}
+
+/// Where `bounds` (`[min_x, min_y, max_x, max_y]` in `tile`'s units) are on screen: around their corners in front of
+/// the camera ([`NO_RECT`] if none is).
+fn screen_rect(transform: &Transform, tile: WrappedTileId, [x0, y0, x1, y1]: [f64; 4]) -> ScreenRect {
+    let origin = tile.mercator_origin();
+    let unit = tile.id.mercator_size() / f64::from(EXTENT);
+    let mut rect = NO_RECT;
+    for [x, y] in [[x0, y0], [x1, y0], [x0, y1], [x1, y1]] {
+        let corner = MercatorPoint::new(origin.x + x * unit, origin.y + y * unit);
+        if let Some(p) = transform.mercator_to_screen_checked(corner) {
+            grow(&mut rect, [p.x, p.y, p.x, p.y]);
+        }
+    }
+    rect
 }
 
 /// A hit as the API reports it, with its state in `map`. A GeoJSON source's features carry their data's ids; tiles

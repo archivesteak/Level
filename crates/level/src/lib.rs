@@ -42,6 +42,7 @@ pub use engine::{
 };
 pub use feature_state::StateJson;
 pub use fetch::{FetchCompletion, FetchRequest, FetchResult, Fetcher, RequestId};
+pub use gpu_thread::MAX_ACCESSIBLE_FEATURES;
 pub use gpu_thread::geojson::GeoJson;
 #[cfg(all(target_os = "android", feature = "vulkan"))]
 pub use icon_surface::{IconSurface, IconSurfaceError};
@@ -56,7 +57,7 @@ pub use level_style::{Diagnostic, Severity, StyleChange, StyleError};
 pub use level_text::{FontError, IconError, IconImage, VectorIcon, VectorPath, VectorStroke};
 pub use location::{GLIDE_NS, Location, PuckStyle};
 pub use markers::{Marker, MarkerContent, MarkerId, MarkerPlace};
-pub use query::{QueryRegion, RenderedFeature};
+pub use query::{AccessibleFeature, QueryRegion, RenderedFeature};
 pub use style::MapStyle;
 pub use surface::{MetalLayer, RawSurface, SurfaceSource, WindowSurface};
 

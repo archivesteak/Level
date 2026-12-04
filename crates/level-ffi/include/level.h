@@ -1020,6 +1020,15 @@ void lvl_map_set_geojson(const struct LvlMap *map,
                          const uint8_t *json,
                          size_t len);
 
+// The attributions of the sources `map` draws, as of its last frame: a JSON array of strings, in style order, each a
+// source's `attribution` from the style or else its TileJSON's. They may hold HTML links (`<a href="…">`). Data such
+// as OpenStreetMap's must be credited where the map is shown, so show them (an ⓘ button is usual). The
+// `attributions_changed` event tells of changes. Free the string with `lvl_string_free`.
+//
+// # Safety
+// `map` must be a live map.
+char *lvl_map_attributions(const struct LvlMap *map);
+
 // Merges `state_json` (UTF-8 JSON: an object) into the state of feature `id_json` of source `source`. A `null`
 // value removes its key.
 //

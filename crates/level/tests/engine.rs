@@ -1351,3 +1351,103 @@ fn feature_state_repaints_features_without_rebuilding_tiles() {
     let image = snapshot(&map, "state-new-style");
     assert_eq!((at(&image, west), at(&image, east)), (WATER, WATER));
 }
+
+/// A point feature at (`lng`, 0) with `id` and `name`.
+fn named_point(lng: f64, id: serde_json::Value, name: &str) -> serde_json::Value {
+    json!({ "type": "Feature", "id": id, "properties": { "name": name },
+            "geometry": { "type": "Point", "coordinates": [lng, 0.0] } })
+}
+
+/// Draws frames until the events of the engine so far satisfy `done` (5 s at most), and returns them.
+fn events_until(engine: &Engine, map: &Map, done: impl Fn(&[Event]) -> bool) -> Vec<Event> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    loop {
+        events.extend(engine.poll_events());
+        if done(&events) {
+            return events;
+        }
+        assert!(std::time::Instant::now() < deadline, "not there after 5 s: {events:?}");
+        map.snapshot(Duration::ZERO).expect("snapshot");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The last accessible-features report of `events`.
+fn accessible(events: &[Event]) -> Option<&[level::AccessibleFeature]> {
+    events.iter().rev().find_map(|event| match event {
+        Event::AccessibleFeatures { features, .. } => Some(&features[..]),
+        _ => None,
+    })
+}
+
+/// The last attributions report of `events`.
+fn attributions(events: &[Event]) -> Option<&[String]> {
+    events.iter().rev().find_map(|event| match event {
+        Event::AttributionsChanged { attributions, .. } => Some(&attributions[..]),
+        _ => None,
+    })
+}
+
+#[test]
+fn maps_report_their_attributions_and_accessible_features() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let data = json!({ "type": "FeatureCollection", "features": [
+        named_point(-10.0, json!("cafe"), "Café"), named_point(10.0, json!(2), " "),
+        named_point(170.0, json!(3), "Far away") ] });
+    let style = |accessibility: &str| {
+        format!(
+            r##"{{
+              "version": 1,
+              "sources": {{
+                "places": {{ "type": "geojson", "data": {data}, "attribution": "© Places" }},
+                "unused": {{ "type": "geojson", "data": {{ "type": "FeatureCollection", "features": [] }},
+                             "attribution": "© Unused" }}
+              }},
+              "layers": [
+                {{ "id": "background", "type": "background", "color": "#ffffff" }},
+                {{ "id": "places", "type": "circle", "source": "places", "radius": 10, "color": "#0000ff"
+                   {accessibility} }}
+              ]
+            }}"##
+        )
+    };
+    let labelled = style(r#", "accessibility": { "label": "state.selected ? 'Selected: ' + name : name" }"#);
+    // The world is 512 × 2² px across at zoom 2: 10° of longitude is 2048 / 36 px.
+    let map = engine.create_map(Camera::new(LngLat::new(0.0, 0.0), 2.0));
+    map.resize(SIZE, SIZE, 1.0);
+    map.set_style(MapStyle::from_jsonc(&labelled).expect("valid style"));
+    let events = events_until(&engine, &map, |events| accessible(events).is_some_and(|f| !f.is_empty()));
+
+    // Only drawn sources are credited.
+    assert_eq!(attributions(&events), Some(&["© Places".to_string()][..]));
+    assert_eq!(map.attributions(), ["© Places"]);
+
+    // The café, around its circle; the blank label and what's off screen aren't offered.
+    let features = accessible(&events).unwrap();
+    let [cafe] = features else { panic!("one feature: {features:?}") };
+    let step = 2048.0 / 36.0;
+    let center = 128.0 - step;
+    assert_eq!(cafe.label, "Café");
+    assert_eq!((cafe.feature.layer.as_str(), cafe.feature.id.clone()), ("places", Some(json!("cafe"))));
+    for (got, wanted) in cafe.rect.iter().zip([center - 10.0, 118.0, center + 10.0, 138.0]) {
+        assert!((got - wanted).abs() < 1.5, "{:?} isn't around the café at {center}", cafe.rect);
+    }
+
+    // Labels read the state; the camera moving moves the rectangle.
+    map.set_feature_state("places", &FeatureId::from("cafe"), json!({ "selected": true }).as_object().unwrap());
+    let events = events_until(&engine, &map, |events| accessible(events).is_some());
+    assert_eq!(accessible(&events).unwrap()[0].label, "Selected: Café");
+    map.jump_to(Camera::new(LngLat::new(10.0, 0.0), 2.0));
+    let events = events_until(&engine, &map, |events| accessible(events).is_some());
+    let moved = &accessible(&events).unwrap()[0];
+    assert!((moved.rect[0] - (center - step - 10.0)).abs() < 1.5, "{:?}", moved.rect);
+
+    // A style with no labels and no attributions: both lists empty.
+    map.set_style(
+        MapStyle::from_jsonc(&style("").replace("\"attribution\": \"© Places\"", "\"maxzoom\": 14")).unwrap(),
+    );
+    let events = events_until(&engine, &map, |events| accessible(events).is_some() && attributions(events).is_some());
+    assert_eq!((accessible(&events).unwrap().len(), attributions(&events).unwrap().len()), (0, 0));
+    assert!(map.attributions().is_empty());
+}

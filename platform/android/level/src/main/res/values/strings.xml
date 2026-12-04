@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The map's attribution button (LevelAttribution), for screen readers. -->
+    <string name="level_attribution">Map data credits</string>
+    <string name="level_attribution_shown">Shown</string>
+    <string name="level_attribution_hidden">Hidden</string>
+</resources>

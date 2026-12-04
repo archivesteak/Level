@@ -13,8 +13,10 @@
 //! | `marker_click` | `map`, `marker` (the id from `lvl_map_add_marker`) |
 //! | `source_error` | `map`, `source` (the source's id), `message` |
 //! | `frame_wanted` | `map`: a host-paced map needs a frame (`lvl_map_set_host_paced`) |
+//! | `attributions_changed` | `map`, `attributions`: an array of strings, which may hold HTML links (`lvl_map_attributions`) |
+//! | `accessible_features` | `map`, `features`: what the map shows of its layers with an `accessibility` label, as of it coming to rest, topmost first; each `{ "label", "rect": [left, top, right, bottom] (logical px), "feature" }`, the feature as `lvl_map_query_point` gives it |
 
-use level::{ChangeReason, Event, FeatureId, MapTap, RenderedFeature, StateJson};
+use level::{AccessibleFeature, ChangeReason, Event, FeatureId, MapTap, RenderedFeature, StateJson};
 use serde_json::{Value, json};
 
 /// A feature id from JSON text: a number (`42`) or a string (`"cafe"`), as the feature's `id` is in its data.
@@ -54,8 +56,19 @@ pub(crate) fn event(event: &Event) -> String {
         Event::SourceError { map, source, message } => {
             json!({ "type": "source_error", "map": map.0, "source": source, "message": message })
         }
+        Event::AttributionsChanged { map, attributions } => {
+            json!({ "type": "attributions_changed", "map": map.0, "attributions": attributions })
+        }
+        Event::AccessibleFeatures { map, features } => {
+            let features: Vec<Value> = features.iter().map(accessible_feature).collect();
+            json!({ "type": "accessible_features", "map": map.0, "features": features })
+        }
     };
     value.to_string()
+}
+
+fn accessible_feature(feature: &AccessibleFeature) -> Value {
+    json!({ "label": feature.label, "rect": feature.rect, "feature": feature.feature.to_json() })
 }
 
 fn reason_name(reason: ChangeReason) -> &'static str {
@@ -111,8 +124,20 @@ mod tests {
             Event::CameraChanged { map: MapId(3), reason: ChangeReason::Gesture },
             Event::CameraIdle(MapId(3)),
             Event::Click(tap.clone()),
-            Event::LongPress(MapTap { coordinate: None, ..tap }),
+            Event::LongPress(MapTap { coordinate: None, ..tap.clone() }),
             Event::SourceError { map: MapId(3), source: "places".into(), message: "bad GeoJSON".into() },
+            Event::AttributionsChanged {
+                map: MapId(3),
+                attributions: vec!["© <a href=\"https://osm.org\">OSM</a>".into()],
+            },
+            Event::AccessibleFeatures {
+                map: MapId(3),
+                features: vec![AccessibleFeature {
+                    label: "Café".into(),
+                    rect: [1.0, 2.0, 30.5, 40.0],
+                    feature: tap.features[0].clone(),
+                }],
+            },
         ];
         let types: Vec<Value> = events.iter().map(|e| parsed(e)["type"].clone()).collect();
         assert_eq!(
@@ -125,7 +150,9 @@ mod tests {
                 "camera_idle",
                 "click",
                 "long_press",
-                "source_error"
+                "source_error",
+                "attributions_changed",
+                "accessible_features"
             ]
             .map(Value::from)
         );
@@ -145,6 +172,12 @@ mod tests {
             (click["features"][0]["layer"].as_str(), click["features"][0]["id"].as_u64()),
             (Some("poi"), Some(7)),
             "the tap's features"
+        );
+        assert_eq!(parsed(&events[8])["attributions"][0], "© <a href=\"https://osm.org\">OSM</a>");
+        let accessible = &parsed(&events[9])["features"][0];
+        assert_eq!(
+            (accessible["label"].as_str(), accessible["rect"][2].as_f64(), accessible["feature"]["id"].as_u64()),
+            (Some("Café"), Some(30.5), Some(7))
         );
     }
 }

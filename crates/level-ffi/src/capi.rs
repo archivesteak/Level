@@ -1593,6 +1593,13 @@ mod tests {
                 assert_eq!(CStr::from_ptr(found).to_str().unwrap(), "[]");
                 lvl_string_free(found);
             }
+            let (source, id) = (c"openmaptiles".as_ptr(), c"7".as_ptr());
+            assert!(lvl_map_set_feature_state(map, source, id, c"{\"hover\": true}".as_ptr(), std::ptr::null_mut()));
+            assert!(lvl_map_remove_feature_state(map, source, id, c"hover".as_ptr(), std::ptr::null_mut()));
+            for text in [lvl_map_feature_state(map, source, id), lvl_map_attributions(map)] {
+                assert!(!text.is_null());
+                lvl_string_free(text);
+            }
             let mut image = LvlImage { width: 0, height: 0, rgba: null_mut(), len: 0, complete: true };
             // Without a fetcher nothing loads: the snapshot times out, showing the background.
             let snapped = lvl_map_snapshot(map, 200, &mut image);
@@ -1623,7 +1630,15 @@ mod tests {
                         assert!(gpu.is_none(), "one GPU event: {text}");
                         gpu = Some(json["type"].as_str().unwrap_or_default().to_owned());
                     }
-                    Some("first_frame" | "camera_changed" | "camera_idle" | "click" | "long_press") => {
+                    Some(
+                        "first_frame"
+                        | "camera_changed"
+                        | "camera_idle"
+                        | "click"
+                        | "long_press"
+                        | "attributions_changed"
+                        | "accessible_features",
+                    ) => {
                         assert_eq!(json["map"].as_u64(), Some(lvl_map_id(map)), "{text}");
                     }
                     _ => panic!("unknown event {text}"),
