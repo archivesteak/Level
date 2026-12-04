@@ -14,8 +14,23 @@
 //! | `source_error` | `map`, `source` (the source's id), `message` |
 //! | `frame_wanted` | `map`: a host-paced map needs a frame (`lvl_map_set_host_paced`) |
 
-use level::{ChangeReason, Event, MapTap, RenderedFeature};
+use level::{ChangeReason, Event, FeatureId, MapTap, RenderedFeature, StateJson};
 use serde_json::{Value, json};
+
+/// A feature id from JSON text: a number (`42`) or a string (`"cafe"`), as the feature's `id` is in its data.
+pub(crate) fn feature_id(json: &str) -> Result<FeatureId, String> {
+    let value: Value = serde_json::from_str(json).map_err(|e| format!("the feature id isn't JSON ({e}): {json}"))?;
+    FeatureId::from_json(&value).ok_or_else(|| format!("a feature id is a number or a string, not {value}"))
+}
+
+/// A feature state from JSON text: an object of keys and values.
+pub(crate) fn state_object(json: &str) -> Result<StateJson, String> {
+    match serde_json::from_str(json) {
+        Ok(Value::Object(state)) => Ok(state),
+        Ok(other) => Err(format!("a feature state is a JSON object, not {other}")),
+        Err(e) => Err(format!("the feature state isn't JSON ({e}): {json}")),
+    }
+}
 
 /// `features` as a JSON array (see [`RenderedFeature::to_json`]).
 pub(crate) fn features(features: &[RenderedFeature]) -> String {
@@ -81,6 +96,7 @@ mod tests {
             id: Some(7.into()),
             geometry: level::query::GeometryType::Point,
             properties: serde_json::Map::new(),
+            state: serde_json::Map::new(),
         };
         let tap = MapTap {
             map: MapId(3),

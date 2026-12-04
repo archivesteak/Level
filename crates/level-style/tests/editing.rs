@@ -156,9 +156,10 @@ fn set_paint_properties() {
         style.set_layer_property("roads", "width", json!("interpolate(linear, zoom, 10 => 1, 16 => 8)")).unwrap(),
         paint("roads")
     );
+    // Paint that reads feature state is stored per feature, like data-driven paint: setting it rebuilds the layer.
     assert_eq!(
         style.set_layer_property("roads", "color", json!("state.hover ? @water : #ffffff")).unwrap(),
-        paint("roads")
+        layout("roads")
     );
     assert_eq!(style.set_layer_property("bg", "color", json!("@water")).unwrap(), paint("bg"));
     assert_eq!(style.set_layer_property("roads", "transition", json!(0)).unwrap(), paint("roads"));

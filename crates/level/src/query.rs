@@ -70,11 +70,13 @@ pub struct RenderedFeature {
     pub geometry: GeometryType,
     /// Its properties.
     pub properties: serde_json::Map<String, serde_json::Value>,
+    /// Its feature state ([`Map::set_feature_state`](crate::Map::set_feature_state)); empty when it has none.
+    pub state: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RenderedFeature {
-    /// As JSON: `{"layer", "source", "source_layer", "id", "geometry", "properties"}` (`source_layer` and `id` null
-    /// when it has none; `geometry` is `"point"`, `"line"` or `"polygon"`).
+    /// As JSON: `{"layer", "source", "source_layer", "id", "geometry", "properties", "state"}` (`source_layer` and
+    /// `id` null when it has none; `geometry` is `"point"`, `"line"` or `"polygon"`).
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "layer": self.layer,
@@ -83,6 +85,7 @@ impl RenderedFeature {
             "id": self.id,
             "geometry": self.geometry.as_str(),
             "properties": self.properties,
+            "state": self.state,
         })
     }
 }
@@ -116,11 +119,12 @@ mod tests {
             id: Some(7.into()),
             geometry: GeometryType::Point,
             properties: serde_json::json!({ "name": "Café" }).as_object().unwrap().clone(),
+            state: serde_json::json!({ "selected": true }).as_object().unwrap().clone(),
         };
         assert_eq!(
             feature.to_json(),
             serde_json::json!({ "layer": "poi", "source": "base", "source_layer": "poi", "id": 7, "geometry": "point",
-                "properties": { "name": "Café" } })
+                "properties": { "name": "Café" }, "state": { "selected": true } })
         );
     }
 }

@@ -55,7 +55,7 @@ pub(super) fn query(
             }
             for hit in hits.drain(..) {
                 let Some(layer) = document.layers().get(hit.layer as usize) else { continue };
-                let feature = rendered(layer, compiled, source, hit.id, hit.geometry, hit.properties);
+                let feature = rendered(state, layer, compiled, source, hit.id, hit.geometry, hit.properties);
                 found.push((hit.layer, feature));
             }
         }
@@ -101,7 +101,7 @@ pub(super) fn query(
             let Some(data) = &ready.data else { continue };
             let source_layer = layer.source_layer.as_deref().unwrap_or_default();
             let Some((id, geometry, properties)) = tile_feature(data, source_layer, hit.feature) else { continue };
-            found.push((hit.layer, rendered(layer, compiled, source, id, geometry, properties)));
+            found.push((hit.layer, rendered(state, layer, compiled, source, id, geometry, properties)));
         }
     }
 
@@ -116,8 +116,10 @@ pub(super) fn query(
         .collect()
 }
 
-/// A hit as the API reports it. A GeoJSON source's features carry their data's ids; tiles have number keys for them.
+/// A hit as the API reports it, with its state in `map`. A GeoJSON source's features carry their data's ids; tiles
+/// have number keys for them.
 fn rendered(
+    map: &MapState,
     layer: &Layer,
     compiled: &CompiledSource,
     source: &SourceState,
@@ -126,6 +128,8 @@ fn rendered(
     properties: serde_json::Map<String, serde_json::Value>,
 ) -> RenderedFeature {
     let index = source.geojson.as_ref().and_then(|geojson| geojson.index());
+    let states = map.feature_states.get(&compiled.id);
+    let state = id.and_then(|key| states?.json.get(&key)).cloned().unwrap_or_default();
     let id = id.map(|key| match index {
         Some(index) => index.feature_id(key).to_json(),
         None => serde_json::Value::from(key),
@@ -137,6 +141,7 @@ fn rendered(
         id,
         geometry,
         properties,
+        state,
     }
 }
 

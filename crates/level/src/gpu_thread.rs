@@ -35,6 +35,7 @@ use level_text::IconKind;
 use crate::clock;
 use crate::control::SharedControl;
 use crate::engine::{self, Event, FrameClock, MapId, MapTap, Shared, Snapshot};
+use crate::feature_state::{self, GpuVertexWriter, Restyle, SourceStates, StateJson, TileState};
 use crate::loader::{Build, Done, LoadHandle, LoadRequest, Loaded};
 use crate::location::PuckFrame;
 use crate::markers::{Marker, MarkerId};
@@ -124,6 +125,13 @@ pub(crate) enum Msg {
         generation: u64,
         source: usize,
         loaded: Loaded<Resolved>,
+    },
+    /// Feature `key` of source `source` has state `state` now (none when it's empty).
+    SetFeatureState {
+        map: MapId,
+        source: String,
+        key: u64,
+        state: StateJson,
     },
     /// New data for a GeoJSON source (`Map::set_geojson`).
     SetGeoJson {
@@ -369,6 +377,12 @@ struct MapState {
     symbols: MapSymbols,
     /// Labels are still settling (a placement pass is due, or they're fading).
     symbols_settling: bool,
+    /// Feature state, by source id (see [`feature_state`]).
+    feature_states: HashMap<String, SourceStates>,
+    /// Features whose state changed since the last frame, by source id.
+    state_changes: HashMap<String, rustc_hash::FxHashSet<u64>>,
+    /// Some tile's features or labels are fading to a new state.
+    state_fading: bool,
 }
 
 impl MapState {
@@ -413,6 +427,9 @@ impl MapState {
             deadline_ns: None,
             symbols: MapSymbols::default(),
             symbols_settling: false,
+            feature_states: HashMap::new(),
+            state_changes: HashMap::new(),
+            state_fading: false,
         }
     }
 
@@ -436,11 +453,13 @@ impl MapState {
         self.wants_frame() && (!self.host_paced || !self.snapshots.is_empty())
     }
 
-    /// Every source is resolved, every tile the view wants has arrived, no theme switch or paint edit is fading and
-    /// labels have settled.
+    /// Every source is resolved, every tile the view wants has arrived, no theme switch, paint edit or feature state
+    /// change is waiting or fading, and labels have settled.
     fn is_complete(&self) -> bool {
         self.palette_fade.is_none()
             && self.style.as_ref().is_none_or(|style| style.fades.is_empty())
+            && !self.state_fading
+            && self.state_changes.is_empty()
             && !self.symbols_settling
             && self.sources.iter().all(SourceState::settled)
     }
@@ -717,6 +736,13 @@ impl GpuThread {
                         Loaded::Empty => source_failed(source, "the TileJSON URL returned no content"),
                         Loaded::Unavailable(message) | Loaded::Corrupt(message) => source_failed(source, &message),
                     }
+                    state.dirty = true;
+                }
+            }
+            Msg::SetFeatureState { map, source, key, state: feature } => {
+                if let Some(state) = self.maps.get_mut(&map) {
+                    state.feature_states.entry(source.clone()).or_default().set(key, feature);
+                    state.state_changes.entry(source).or_default().insert(key);
                     state.dirty = true;
                 }
             }
@@ -1165,13 +1191,15 @@ pub(crate) struct BuildStats {
 }
 
 /// The worker step that builds tile `tile_zoom`/… with `spec`, evaluating its paint and laying out its labels at
-/// `eval_zoom`: the whole tile, or a patch of only the style layers `layers` (their keys). `stats` counts it.
+/// `eval_zoom`: the whole tile, or a patch of only the style layers `layers` (their keys). Paint that reads feature
+/// state reads `states` (the source's, and their generation). `stats` counts it.
 fn tile_build(
     spec: &Arc<BuildSpec>,
     layers: Option<Arc<[u32]>>,
     allocator: GeometryAllocator,
     tile_zoom: u8,
     eval_zoom: u8,
+    states: Option<(Arc<level_core::state::StateTable>, u64)>,
     stats: Arc<BuildStats>,
 ) -> Build<BuiltTile> {
     let (spec, patch) = match layers {
@@ -1191,9 +1219,17 @@ fn tile_build(
         }
     };
     Arc::new(move |_, bytes| {
-        let buckets = BUILDER
-            .with(|builder| builder.borrow_mut().build_at(&spec, bytes, tile_zoom, f64::from(eval_zoom)))
+        let (table, state_generation) = match &states {
+            Some((table, generation)) => (Some(&**table), *generation),
+            None => (None, 0),
+        };
+        let mut buckets = BUILDER
+            .with(|builder| {
+                builder.borrow_mut().build_with_states(&spec, bytes, tile_zoom, f64::from(eval_zoom), table)
+            })
             .map_err(|e| e.to_string())?;
+        // Copies of the vertices state changes repaint, taken before they go to the GPU.
+        let state = TileState::built(&mut buckets);
         let counter = if patch.is_some() { &stats.patches } else { &stats.tiles };
         counter.fetch_add(1, Ordering::Relaxed);
         stats.layers.fetch_add(spec.layers.len() as u64, Ordering::Relaxed);
@@ -1210,13 +1246,28 @@ fn tile_build(
         let build = crate::tiles::next_build();
         // A whole tile keeps its bytes for rendered-feature queries; a patch goes into a ready tile that has them.
         let data = patch.is_none().then(|| Arc::from(bytes));
-        Ok(BuiltTile { meshes, layers: buckets.layers, symbols, data, eval_zoom, build, patch: patch.clone() })
+        let patch = patch.clone();
+        Ok(BuiltTile {
+            meshes,
+            layers: buckets.layers,
+            symbols,
+            data,
+            eval_zoom,
+            build,
+            patch,
+            state,
+            state_generation,
+        })
     })
 }
 
 fn set_style(state: &mut MapState, style: &MapStyle, resources: &Resources) {
     state.sources.clear(); // cancels every load of the old style
     state.symbols.clear();
+    // Feature state belongs to the sources, which are new.
+    state.feature_states.clear();
+    state.state_changes.clear();
+    state.state_fading = false;
     state.fonts_seen = resources.fonts_generation();
     state.icons_seen = resources.icons_generation();
     let compiled = CompiledStyle::compile(style, &resources.symbols(), state.language.as_deref());
@@ -1268,6 +1319,10 @@ fn edit_style(state: &mut MapState, document: Arc<Style>, change: &StyleChange, 
                 None => state.sources.push(fresh),
             }
         }
+    }
+    if let StyleChange::SourceRemoved { source } = change {
+        state.feature_states.remove(source);
+        state.state_changes.remove(source);
     }
     match change {
         StyleChange::Paint { layer } | StyleChange::Layout { layer } => {
@@ -1537,6 +1592,8 @@ fn prepare(
         }
         let Some(resolved) = &source.resolved else { continue };
         let geojson_index = source.geojson.as_ref().and_then(|g| g.index().cloned());
+        let states = state.feature_states.get(&spec.id).map(|s| (s.table.clone(), s.generation));
+        source.tiles.set_state_generation(states.as_ref().map_or(0, |(_, generation)| *generation));
 
         let options = TileCoverOptions {
             min_zoom: resolved.min_zoom,
@@ -1548,7 +1605,8 @@ fn prepare(
             let done: Done<BuiltTile> = Arc::new(move |loaded| {
                 let _ = sender.send(Msg::TileLoaded { map: id, generation, source: index, tile, loaded });
             });
-            let build = tile_build(&spec.build, layers, allocator.clone(), tile.z, eval_zoom, stats.clone());
+            let states = states.clone();
+            let build = tile_build(&spec.build, layers, allocator.clone(), tile.z, eval_zoom, states, stats.clone());
             if let Some(data) = &geojson_index {
                 return geojson::load_tile(loader, data, tile, priority, build, done);
             }
@@ -1578,11 +1636,52 @@ fn prepare(
     for source in &mut state.sources {
         source.tiles.upload_prefetched(&mut uploader);
     }
+    let state_fading = update_feature_state(state, ctx, arena, frame_time_ns);
     for snapshot in &state.snapshots {
         deadline = Some(deadline.map_or(snapshot.deadline_ns, |d| d.min(snapshot.deadline_ns)));
     }
     state.deadline_ns = deadline;
-    state.moving = animating || waiting_uploads || fading || gliding;
+    state.moving = animating || waiting_uploads || fading || gliding || state_fading;
+}
+
+/// Shows the feature state changes made since the last frame, fading over each layer's transition; brings tiles built
+/// before a change up to date as they arrive; and moves fades on to `now_ns`. Returns whether something is still
+/// fading.
+fn update_feature_state(state: &mut MapState, ctx: &GpuContext, arena: &GeometryArena, now_ns: u64) -> bool {
+    let Some(style) = &state.style else { return false };
+    let changes = std::mem::take(&mut state.state_changes);
+    let document = style.style.document();
+    let transition_ns = |key: u32| {
+        let layer = style.layer(key).and_then(|layer| document.layers().get(layer.index as usize));
+        layer.map_or(0, |layer| u64::from(document.layer_transition_ms(layer)) * 1_000_000)
+    };
+    let mut writer = GpuVertexWriter { ctx, arena };
+    let none = level_core::state::StateTable::default();
+    let mut fading = false;
+    for (index, source) in state.sources.iter_mut().enumerate() {
+        let Some(compiled) = style.sources.get(index) else { break };
+        let states = state.feature_states.get(&compiled.id).map_or(&none, |s| &*s.table);
+        let mut cx = Restyle { spec: &compiled.build, states, transition_ns: &transition_ns, now_ns, animate: true };
+        if let Some(keys) = changes.get(&compiled.id) {
+            for tile in source.tiles.ready_tiles_mut() {
+                fading |= feature_state::restyle(tile, Some(keys), &cx, &mut writer);
+            }
+        }
+        // A tile that has just arrived shows the state at once.
+        cx.animate = false;
+        for id in source.tiles.take_stale_state() {
+            if let Some(tile) = source.tiles.ready_mut(id) {
+                feature_state::restyle(tile, None, &cx, &mut writer);
+            }
+        }
+        if state.state_fading || fading {
+            for tile in source.tiles.ready_tiles_mut().filter(|tile| tile.state.is_fading()) {
+                fading |= feature_state::advance(tile, now_ns, &mut writer);
+            }
+        }
+    }
+    state.state_fading = fading;
+    fading
 }
 
 enum DrawOutcome {

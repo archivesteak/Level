@@ -912,10 +912,11 @@ bool lvl_map_marker_point(const struct LvlMap *map,
 bool lvl_map_marker_place(const struct LvlMap *map, uint64_t id, struct LvlMarkerPlace *out);
 
 // The features the map draws within `radius` points of `x`, `y` now, topmost layer first, as a JSON array of
-// `{"layer", "source", "source_layer", "id", "geometry", "properties"}` (`source_layer` and `id` null when there's
-// none; `geometry` is `"point"`, `"line"` or `"polygon"`). Free it with `lvl_string_free`. Only the `layer_count`
-// layers named in `layers` (UTF-8 ids) are searched; null `layers` searches them all. Markers aren't features (see
-// `lvl_map_markers_at`). **Blocks** until the GPU thread answers: at most about a frame.
+// `{"layer", "source", "source_layer", "id", "geometry", "properties", "state"}` (`source_layer` and `id` null when
+// there's none; `geometry` is `"point"`, `"line"` or `"polygon"`; `state` the feature state, `{}` when it has none).
+// Free it with `lvl_string_free`. Only the `layer_count` layers named in `layers` (UTF-8 ids) are searched; null
+// `layers` searches them all. Markers aren't features (see `lvl_map_markers_at`). **Blocks** until the GPU thread
+// answers: at most about a frame.
 //
 // # Safety
 // `map` must be a live map; `layers` null or valid for `layer_count` NUL-terminated strings.
@@ -1018,6 +1019,39 @@ void lvl_map_set_geojson(const struct LvlMap *map,
                          const char *source,
                          const uint8_t *json,
                          size_t len);
+
+// Merges `state_json` (UTF-8 JSON: an object) into the state of feature `id_json` of source `source`. A `null`
+// value removes its key.
+//
+// # Safety
+// `map` must be a live map; `source`, `id_json` and `state_json` null (an error) or valid NUL-terminated strings;
+// `error` null or writable.
+bool lvl_map_set_feature_state(const struct LvlMap *map,
+                               const char *source,
+                               const char *id_json,
+                               const char *state_json,
+                               char **error);
+
+// Removes the key `key` from the state of feature `id_json` of source `source`, or all of its state when `key` is
+// null.
+//
+// # Safety
+// `map` must be a live map; `source` and `id_json` null (an error) or valid NUL-terminated strings; `key` null or
+// one; `error` null or writable.
+bool lvl_map_remove_feature_state(const struct LvlMap *map,
+                                  const char *source,
+                                  const char *id_json,
+                                  const char *key,
+                                  char **error);
+
+// The state of feature `id_json` of source `source` as set so far: a JSON object, `{}` when it has none. Free it with
+// `lvl_string_free`. Null when `source` or `id_json` is null or the id isn't a number or a string.
+//
+// # Safety
+// `map` must be a live map; `source` and `id_json` null or valid NUL-terminated strings.
+char *lvl_map_feature_state(const struct LvlMap *map,
+                            const char *source,
+                            const char *id_json);
 
 #ifdef __cplusplus
 }  // extern "C"

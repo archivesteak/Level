@@ -33,10 +33,11 @@ use level_geometry::{
 };
 use level_mvt::{Feature, GeomType, Geometry, Tile};
 use level_style::{
-    Color, EvalContext, Expression, FeatureAccess, GeometryType, Layer, LayerKind, LineCap, LineJoin, Palette,
-    PaletteColor, PaletteUse, Property, PropertyType, Style, Value,
+    Color, EvalClass, EvalContext, Expression, FeatureAccess, GeometryType, Layer, LayerKind, LineCap, LineJoin,
+    Palette, PaletteColor, PaletteUse, Property, PropertyType, StateAccess, Style, Value,
 };
 
+use crate::state::{StateFeature, StateTable};
 use crate::symbol::{SymbolBuild, SymbolResources, SymbolScratch, TileSymbols};
 
 /// The tile extent all bucket geometry uses (MVT's default). Layers with another extent are rescaled.
@@ -190,9 +191,15 @@ pub struct LayerBuild {
     pub kind: LayerBuildKind,
 }
 
+/// Whether a value of class `class` is computed per feature when tiles are built: it reads feature data, or feature
+/// state (which is applied again when it changes, without a rebuild: see [`crate::state`]).
+pub(crate) fn per_feature(class: EvalClass) -> bool {
+    class.varies_per_feature()
+}
+
 /// The property, if it's computed per feature; otherwise it's a per-frame uniform and isn't built.
 fn feature_part<T: PropertyType>(property: &Property<T>) -> Option<Property<T>> {
-    property.class().depends_on_feature().then(|| property.clone())
+    per_feature(property.class()).then(|| property.clone())
 }
 
 impl LayerBuild {
@@ -320,25 +327,44 @@ impl LayerBuild {
         }
     }
 
-    /// Whether any per-feature paint also depends on zoom (its two zoom samples are blended per frame).
-    pub fn samples_zoom(&self) -> bool {
-        let mut zoom = false;
-        let mut check = |class: level_style::EvalClass| zoom |= class.depends_on_zoom() && class.depends_on_feature();
+    /// Calls `f` with the class of every property of a fill, line or circle layer computed per feature (symbols have
+    /// their own).
+    fn paint_classes(&self, mut f: impl FnMut(EvalClass)) {
         let mut line = |p: &LineFeaturePaint| {
-            p.color.iter().for_each(|p| check(p.class()));
-            [&p.opacity, &p.width, &p.offset, &p.blur].into_iter().flatten().for_each(|p| check(p.class()));
+            p.color.iter().for_each(|p| f(p.class()));
+            [&p.opacity, &p.width, &p.offset, &p.blur].into_iter().flatten().for_each(|p| f(p.class()));
         };
         match &self.kind {
             LayerBuildKind::Fill { paint, outline } => {
                 outline.iter().for_each(&mut line);
-                paint.color.iter().for_each(|p| check(p.class()));
-                paint.opacity.iter().for_each(|p| check(p.class()));
+                paint.color.iter().for_each(|p| f(p.class()));
+                paint.opacity.iter().for_each(|p| f(p.class()));
             }
             LayerBuildKind::Line { paint, .. } => line(paint),
-            LayerBuildKind::Symbol(symbol) => return symbol.samples_zoom(),
-            LayerBuildKind::Circle { paint, .. } => paint.classes(&mut check),
+            LayerBuildKind::Symbol(_) => {}
+            LayerBuildKind::Circle { paint, .. } => paint.classes(&mut f),
         }
+    }
+
+    /// Whether any per-feature paint also depends on zoom (its two zoom samples are blended per frame).
+    pub fn samples_zoom(&self) -> bool {
+        if let LayerBuildKind::Symbol(symbol) = &self.kind {
+            return symbol.samples_zoom();
+        }
+        let mut zoom = false;
+        self.paint_classes(|class| zoom |= class.depends_on_zoom() && per_feature(class));
         zoom
+    }
+
+    /// Whether some of its paint reads feature state: its features' vertices are then repainted when their state
+    /// changes (see [`crate::state`]).
+    pub fn reads_state(&self) -> bool {
+        if let LayerBuildKind::Symbol(symbol) = &self.kind {
+            return symbol.reads_state();
+        }
+        let mut state = false;
+        self.paint_classes(|class| state |= class.depends_on_state());
+        state
     }
 
     /// Whether something built depends on the palette's colours, beyond which token a colour picks. `tokens_fit`:
@@ -517,6 +543,9 @@ pub struct TileBuckets {
     pub layers: Vec<LayerRange>,
     /// The labels of symbol layers.
     pub symbols: TileSymbols,
+    /// Where the features of layers whose paint reads feature state are in the paint buffers, so a state change can
+    /// repaint them (see [`crate::state`]). Only features with an id are listed: the others can't have state.
+    pub state: Vec<StateFeature>,
     /// Features that failed to decode or tessellate (skipped, not fatal).
     pub skipped_features: u32,
 }
@@ -596,11 +625,29 @@ impl FeatureAccess for MvtFeature<'_, '_, '_> {
     }
 }
 
+/// The context a feature's values are computed in: at `zoom`, with its state if it has any.
+pub(crate) fn feature_context<'a>(
+    palette: &'a Palette,
+    zoom: f64,
+    feature: &'a dyn FeatureAccess,
+    state: Option<&'a dyn StateAccess>,
+) -> EvalContext<'a> {
+    let cx = EvalContext::new(palette).with_zoom(zoom).with_feature(feature);
+    match state {
+        Some(state) => cx.with_state(state),
+        None => cx,
+    }
+}
+
 impl Sampler<'_, Color> {
     /// Like [`sample`](Self::sample), keeping palette tokens chosen as a whole as tokens.
-    pub(crate) fn sample_palette(&self, palette: &Palette, feature: &dyn FeatureAccess) -> [PaletteColor; 2] {
-        let at =
-            |zoom| self.property.eval_palette_color(&EvalContext::new(palette).with_zoom(zoom).with_feature(feature));
+    pub(crate) fn sample_palette(
+        &self,
+        palette: &Palette,
+        feature: &dyn FeatureAccess,
+        state: Option<&dyn StateAccess>,
+    ) -> [PaletteColor; 2] {
+        let at = |zoom| self.property.eval_palette_color(&feature_context(palette, zoom, feature, state));
         let lower = at(self.zooms[0]);
         let upper = if self.zooms[1] == self.zooms[0] { lower } else { at(self.zooms[1]) };
         [lower, upper]
@@ -624,8 +671,13 @@ impl<'p, T: PropertyType> Sampler<'p, T> {
         Self { property, zooms }
     }
 
-    pub(crate) fn sample(&self, palette: &Palette, feature: &dyn FeatureAccess) -> [T; 2] {
-        let at = |zoom| self.property.eval(&EvalContext::new(palette).with_zoom(zoom).with_feature(feature));
+    pub(crate) fn sample(
+        &self,
+        palette: &Palette,
+        feature: &dyn FeatureAccess,
+        state: Option<&dyn StateAccess>,
+    ) -> [T; 2] {
+        let at = |zoom| self.property.eval(&feature_context(palette, zoom, feature, state));
         let lower = at(self.zooms[0]);
         let upper = if self.zooms[1] == self.zooms[0] { lower.clone() } else { at(self.zooms[1]) };
         [lower, upper]
@@ -634,23 +686,24 @@ impl<'p, T: PropertyType> Sampler<'p, T> {
 
 /// Per-feature colours of a vertex at both stops: colour × opacity as bytes, and the palette slot each multiplies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct VertexColors {
-    color: [[u8; 4]; 2],
-    token: [u16; 2],
+pub(crate) struct VertexColors {
+    pub(crate) color: [[u8; 4]; 2],
+    pub(crate) token: [u16; 2],
 }
 
 /// Colour × opacity at both stops. Missing properties are neutral (white, opaque). A palette token chosen as a whole
 /// becomes a slot with a white colour (the renderer multiplies in the token's colour of the moment); the rare token
 /// past [`MAX_PALETTE_TOKENS`] is baked in.
-fn colors(
+pub(crate) fn colors(
     color: Option<&Sampler<'_, Color>>,
     opacity: Option<&Sampler<'_, f64>>,
     palette: &Palette,
     feature: &dyn FeatureAccess,
+    state: Option<&dyn StateAccess>,
 ) -> VertexColors {
     let white = PaletteColor::Color(Color::WHITE);
-    let colors = color.map_or([white, white], |s| s.sample_palette(palette, feature));
-    let opacities = opacity.map_or([1.0, 1.0], |s| s.sample(palette, feature));
+    let colors = color.map_or([white, white], |s| s.sample_palette(palette, feature, state));
+    let opacities = opacity.map_or([1.0, 1.0], |s| s.sample(palette, feature, state));
     let mut out = VertexColors { color: [[255; 4]; 2], token: [0; 2] };
     for i in 0..2 {
         let (c, token) = match colors[i] {
@@ -668,7 +721,7 @@ fn colors(
 }
 
 /// Samplers for one layer's per-feature line paint.
-struct LineSamplers<'p> {
+pub(crate) struct LineSamplers<'p> {
     color: Option<Sampler<'p, Color>>,
     opacity: Option<Sampler<'p, f64>>,
     width: Option<Sampler<'p, f64>>,
@@ -677,7 +730,7 @@ struct LineSamplers<'p> {
 }
 
 impl<'p> LineSamplers<'p> {
-    fn new(paint: &'p LineFeaturePaint, zoom: f64) -> Self {
+    pub(crate) fn new(paint: &'p LineFeaturePaint, zoom: f64) -> Self {
         Self {
             color: paint.color.as_ref().map(|p| Sampler::new(p, zoom)),
             opacity: paint.opacity.as_ref().map(|p| Sampler::new(p, zoom)),
@@ -688,9 +741,14 @@ impl<'p> LineSamplers<'p> {
     }
 
     /// The per-feature part of a [`LinePaintVertex`], with neutral values for per-frame properties.
-    fn vertex(&self, palette: &Palette, feature: &dyn FeatureAccess) -> LinePaintVertex {
-        let dp = |s: &Option<Sampler<'_, f64>>| s.as_ref().map(|s| s.sample(palette, feature));
-        let VertexColors { color, token } = colors(self.color.as_ref(), self.opacity.as_ref(), palette, feature);
+    pub(crate) fn vertex(
+        &self,
+        palette: &Palette,
+        feature: &dyn FeatureAccess,
+        state: Option<&dyn StateAccess>,
+    ) -> LinePaintVertex {
+        let dp = |s: &Option<Sampler<'_, f64>>| s.as_ref().map(|s| s.sample(palette, feature, state));
+        let VertexColors { color, token } = colors(self.color.as_ref(), self.opacity.as_ref(), palette, feature, state);
         LinePaintVertex {
             line: LineVertex::default(),
             color,
@@ -703,7 +761,7 @@ impl<'p> LineSamplers<'p> {
 }
 
 /// Samplers for one layer's per-feature circle paint.
-struct CircleSamplers<'p> {
+pub(crate) struct CircleSamplers<'p> {
     radius: Option<Sampler<'p, f64>>,
     color: Option<Sampler<'p, Color>>,
     opacity: Option<Sampler<'p, f64>>,
@@ -717,7 +775,7 @@ struct CircleSamplers<'p> {
 }
 
 impl<'p> CircleSamplers<'p> {
-    fn new(paint: &'p CircleFeaturePaint, zoom: f64) -> Self {
+    pub(crate) fn new(paint: &'p CircleFeaturePaint, zoom: f64) -> Self {
         let number = |p: &'p Option<Property<f64>>| p.as_ref().map(|p| Sampler::new(p, zoom));
         let color = |p: &'p Option<Property<Color>>| p.as_ref().map(|p| Sampler::new(p, zoom));
         Self {
@@ -737,7 +795,12 @@ impl<'p> CircleSamplers<'p> {
     /// The per-feature part of a [`CirclePaintVertex`], with neutral values for per-frame properties. A circle is
     /// usually a feature's only geometry, so only the properties that are per feature are worked out here (a feature's
     /// colours are 30 roundings).
-    fn vertex(&self, palette: &Palette, feature: &dyn FeatureAccess) -> CirclePaintVertex {
+    pub(crate) fn vertex(
+        &self,
+        palette: &Palette,
+        feature: &dyn FeatureAccess,
+        state: Option<&dyn StateAccess>,
+    ) -> CirclePaintVertex {
         let mut vertex = CirclePaintVertex {
             color: [[255; 4]; 2],
             stroke_color: [[255; 4]; 2],
@@ -746,17 +809,18 @@ impl<'p> CircleSamplers<'p> {
             stroke_width: [16, 16],
             ..CirclePaintVertex::default()
         };
-        let sample = |s: &Sampler<'_, f64>| s.sample(palette, feature);
+        let sample = |s: &Sampler<'_, f64>| s.sample(palette, feature, state);
         if self.color.is_some() || self.opacity.is_some() {
-            let VertexColors { color, token } = colors(self.color.as_ref(), self.opacity.as_ref(), palette, feature);
+            let VertexColors { color, token } =
+                colors(self.color.as_ref(), self.opacity.as_ref(), palette, feature, state);
             (vertex.color, vertex.token) = (color, token);
         }
         if self.stroke_color.is_some() || self.stroke_opacity.is_some() {
-            let stroke = colors(self.stroke_color.as_ref(), self.stroke_opacity.as_ref(), palette, feature);
+            let stroke = colors(self.stroke_color.as_ref(), self.stroke_opacity.as_ref(), palette, feature, state);
             (vertex.stroke_color, vertex.stroke_token) = (stroke.color, stroke.token);
         }
         if self.shadow_color.is_some() {
-            let shadow = colors(self.shadow_color.as_ref(), None, palette, feature);
+            let shadow = colors(self.shadow_color.as_ref(), None, palette, feature, state);
             (vertex.shadow_color, vertex.shadow_token) = (shadow.color, shadow.token);
         }
         if let Some(radius) = &self.radius {
@@ -772,7 +836,7 @@ impl<'p> CircleSamplers<'p> {
             vertex.shadow_blur = sample(blur).map(dp_u16);
         }
         if let Some(offset) = &self.shadow_offset {
-            vertex.shadow_offset = offset.sample(palette, feature).map(|xy| xy.map(dp_i16));
+            vertex.shadow_offset = offset.sample(palette, feature, state).map(|xy| xy.map(dp_i16));
         }
         vertex
     }
@@ -787,6 +851,10 @@ struct PendingCircle {
     pos: [i16; 2],
     /// Its feature's paint, in `Builder::circle_paint` (with per-feature paint).
     paint: u32,
+    /// Its feature's id, when the layer reads feature state (see [`TileBuckets::state`]).
+    id: Option<u64>,
+    /// Its feature's position in the tile layer.
+    feature: u32,
 }
 
 /// Reusable scratch memory for building tiles. Keep one per worker thread.
@@ -832,6 +900,22 @@ impl Builder {
         tile_zoom: u8,
         zoom: f64,
     ) -> Result<TileBuckets, BuildError> {
+        self.build_with_states(spec, bytes, tile_zoom, zoom, None)
+    }
+
+    /// [`build_at`](Self::build_at), with the feature state of the tile's source: paint that reads `state` sees each
+    /// feature's own, by its id (none without `states`).
+    ///
+    /// # Errors
+    /// As [`build_at`](Self::build_at).
+    pub fn build_with_states(
+        &mut self,
+        spec: &BuildSpec,
+        bytes: &[u8],
+        tile_zoom: u8,
+        zoom: f64,
+        states: Option<&StateTable>,
+    ) -> Result<TileBuckets, BuildError> {
         let tile = Tile::parse(bytes)?;
         let mut out = TileBuckets::default();
 
@@ -859,11 +943,11 @@ impl Builder {
             let mut built: Vec<(PartKey, Option<Range<u32>>)> = Vec::new();
             for layer in group {
                 if let LayerBuildKind::Symbol(symbol) = &layer.kind {
-                    self.build_symbols(layer, symbol, &mvt, &keys, scale, zoom, tile_zoom, spec, &mut out);
+                    self.build_symbols(layer, symbol, &mvt, &keys, scale, zoom, tile_zoom, spec, states, &mut out);
                     continue;
                 }
                 if let LayerBuildKind::Circle { .. } = &layer.kind {
-                    self.build_circles(layer, &mvt, &keys, scale, zoom, &spec.palette, &mut out);
+                    self.build_circles(layer, &mvt, &keys, scale, zoom, &spec.palette, states, &mut out);
                     continue;
                 }
                 let shapes = layer.part_keys();
@@ -871,7 +955,7 @@ impl Builder {
                     let shape = shape.as_ref()?;
                     built.iter().find(|(key, _)| key == shape).map(|(_, range)| range.clone())
                 });
-                self.build_layer(layer, &mvt, &keys, scale, zoom, &spec.palette, &reuse, &mut out);
+                self.build_layer(layer, &mvt, &keys, scale, zoom, &spec.palette, states, &reuse, &mut out);
                 for (shape, reused) in shapes.into_iter().zip(&reuse) {
                     if let (Some(shape), None) = (shape, reused) {
                         let range = out.layers.iter().rev().find(|r| r.layer == layer.layer && r.part == shape.part);
@@ -881,6 +965,7 @@ impl Builder {
             }
         }
         out.layers.sort_by_key(|range| (range.layer, range.part));
+        out.state.sort_by_key(|feature| (feature.key, feature.layer, feature.part));
         // Source layers were built in name order: put the labels back in layer order, keeping feature order.
         out.symbols.symbols.sort_by_key(|symbol| symbol.layer);
         self.resolve_glyphs(spec, &mut out.symbols);
@@ -898,6 +983,7 @@ impl Builder {
         scale: f64,
         zoom: f64,
         palette: &Palette,
+        states: Option<&StateTable>,
         reuse: &[Option<Option<Range<u32>>>; 2],
         out: &mut TileBuckets,
     ) {
@@ -935,8 +1021,10 @@ impl Builder {
         let fill_start = fill_kind.map(|k| out.index_len(k));
         let line_start = line_kind.map(|k| out.index_len(k));
 
+        let reads_state = layer.reads_state();
+        let line_part = if matches!(layer.kind, LayerBuildKind::Fill { .. }) { Part::Outline } else { Part::Line };
         let features = if fill_kind.is_some() || line_kind.is_some() { Some(mvt.features()) } else { None };
-        for feature in features.into_iter().flatten() {
+        for (index, feature) in features.into_iter().flatten().enumerate() {
             let Ok(feature) = feature else {
                 out.skipped_features += 1;
                 continue;
@@ -962,12 +1050,33 @@ impl Builder {
                 continue;
             }
             self.rescale(scale);
+            // A feature with an id can have state; its vertices are listed so a state change can repaint them.
+            let id = feature.id().filter(|_| reads_state);
+            let state = id.and_then(|id| states?.get(&id)).map(|s| s as &dyn StateAccess);
+            let record = |out: &mut TileBuckets, part, kind, vertices: Range<usize>| {
+                if let Some(key) = id
+                    && !vertices.is_empty()
+                {
+                    let vertices = vertices.start as u32..vertices.end as u32;
+                    out.state.push(StateFeature {
+                        layer: layer.layer,
+                        part,
+                        kind,
+                        key,
+                        feature: index as u32,
+                        vertices,
+                    });
+                }
+            };
             let mut ok = true;
             if let (Some(kind), Some((color, opacity))) = (fill_kind, &fill_samplers) {
                 ok &= match kind {
                     MeshKind::FillPaint => {
-                        let colors = colors(color.as_ref(), opacity.as_ref(), palette, &access);
-                        self.add_polygons_paint(colors, &mut out.fill_paint)
+                        let colors = colors(color.as_ref(), opacity.as_ref(), palette, &access, state);
+                        let first = out.fill_paint.vertices.len();
+                        let ok = self.add_polygons_paint(colors, &mut out.fill_paint);
+                        record(out, Part::Fill, kind, first..out.fill_paint.vertices.len());
+                        ok
                     }
                     _ => self.add_polygons(&mut out.fill),
                 };
@@ -976,8 +1085,10 @@ impl Builder {
                 let closed_rings = geom_type == GeomType::Polygon;
                 match kind {
                     MeshKind::LinePaint => {
-                        let paint = samplers.vertex(palette, &access);
+                        let paint = samplers.vertex(palette, &access, state);
+                        let first = out.line_paint.vertices.len();
                         self.add_lines_paint(closed_rings, &line_style, paint, &mut out.line_paint);
+                        record(out, line_part, kind, first..out.line_paint.vertices.len());
                     }
                     _ => self.add_lines(closed_rings, &line_style, &mut out.line),
                 }
@@ -1019,15 +1130,17 @@ impl Builder {
         scale: f64,
         zoom: f64,
         palette: &Palette,
+        states: Option<&StateTable>,
         out: &mut TileBuckets,
     ) {
         let LayerBuildKind::Circle { paint, sort_key } = &layer.kind else { return };
         let samplers = (!paint.is_empty()).then(|| CircleSamplers::new(paint, zoom));
+        let reads_state = layer.reads_state();
         let extent = i64::from(mvt.extent());
         let inside = |v: i32| (0..extent).contains(&i64::from(v));
         self.circles.clear();
         self.circle_paint.clear();
-        for feature in mvt.features() {
+        for (index, feature) in mvt.features().enumerate() {
             let Ok(feature) = feature else {
                 out.skipped_features += 1;
                 continue;
@@ -1035,6 +1148,8 @@ impl Builder {
             if feature.geom_type() != GeomType::Point {
                 continue;
             }
+            let id = feature.id().filter(|_| reads_state);
+            let state = id.and_then(|id| states?.get(&id)).map(|s| s as &dyn StateAccess);
             let access = MvtFeature { feature: &feature, keys };
             let cx = EvalContext::new(palette).with_zoom(zoom).with_feature(&access);
             if let Some(filter) = &layer.filter
@@ -1055,13 +1170,13 @@ impl Builder {
                 if inside(x) && inside(y) {
                     // Within the extent, so within 0..=EXTENT: exact in i16.
                     let pos = [x, y].map(|v| (f64::from(v) * scale).round() as i16);
-                    self.circles.push(PendingCircle { key, pos, paint: paint_index });
+                    self.circles.push(PendingCircle { key, pos, paint: paint_index, id, feature: index as u32 });
                 }
             }
             if let Some(samplers) = &samplers
                 && self.circles.len() > first
             {
-                self.circle_paint.push(samplers.vertex(palette, &access));
+                self.circle_paint.push(samplers.vertex(palette, &access, state));
             }
         }
         if sort_key.is_some() {
@@ -1079,10 +1194,17 @@ impl Builder {
                 buffers.indices.reserve(6 * self.circles.len());
                 for circle in &self.circles {
                     let paint = self.circle_paint[circle.paint as usize];
-                    buffers.indices.extend(quad(buffers.vertices.len()));
+                    let first = buffers.vertices.len();
+                    buffers.indices.extend(quad(first));
                     buffers
                         .vertices
                         .extend(CircleVertex::quad(circle.pos).map(|circle| CirclePaintVertex { circle, ..paint }));
+                    if let Some(key) = circle.id {
+                        let vertices = first as u32..buffers.vertices.len() as u32;
+                        let (layer, feature) = (layer.layer, circle.feature);
+                        let part = Part::Circle;
+                        out.state.push(StateFeature { layer, part, kind, key, feature, vertices });
+                    }
                 }
             }
             _ => {

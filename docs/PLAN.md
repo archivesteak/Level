@@ -245,7 +245,7 @@ Palette tokens are written `@name`. Sizes are in dp.
 | Nothing | Once, as a constant |
 | Zoom only | A uniform per frame |
 | Feature properties | At tile build, into vertex attributes. Zoom-and-feature values store two stops per vertex and interpolate in the shader. |
-| Feature state | Through a small per-tile **state texture** indexed by a per-vertex feature slot (works on GLES 3.0). Instanced layers (symbols, circles) read state on the CPU. |
+| Feature state | Like feature properties, with each feature's state when the tile is built. A tile keeps a copy of the vertices of features with ids in layers that read state; a change recomputes that feature's paint and rewrites just its vertices (fading over the transition). Labels keep their per-feature values on the CPU and are recomputed the same way. No shader or pipeline differs, so it works on GLES 3.0. |
 
 **Themes and transitions.**
 - Themes override palette tokens. `setTheme("dark", animated)` cross-fades every colour, with no rebuild.

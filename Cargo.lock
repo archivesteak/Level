@@ -1833,11 +1833,13 @@ name = "level"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "bytemuck",
  "crossbeam-channel",
  "flate2",
  "level-core",
  "level-geo",
  "level-geometry",
+ "level-mvt",
  "level-render",
  "level-style",
  "level-text",
@@ -1861,6 +1863,7 @@ dependencies = [
 name = "level-core"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "criterion",
  "flate2",
  "geojson",

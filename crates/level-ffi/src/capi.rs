@@ -31,6 +31,9 @@ pub use query::*;
 mod style;
 pub use style::*;
 
+mod feature_state;
+pub use feature_state::*;
+
 /// A map engine. One per process; see `lvl_engine_new`.
 pub struct LvlEngine {
     engine: Engine,

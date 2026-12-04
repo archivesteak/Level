@@ -80,6 +80,7 @@ impl World {
                         data: Some(Arc::from(bytes)),
                         eval_zoom: eval,
                         build: next_build(),
+                        state: Default::default(),
                     })
                 });
                 (tile, eval)
@@ -311,7 +312,7 @@ fn label_shapes(
         if layer.allow_overlap || layer.ignore_placement {
             continue;
         }
-        let values = layer.values(tile_symbols, symbol.values, tile.eval_zoom, &mut blends, input);
+        let values = layer.values(tile.values(), symbol.values, tile.eval_zoom, &mut blends, input);
         let mut shapes = Shapes::default();
         let mut paths = PathCache::default();
         let place = Place { input, area: area(input), tile, tile_index: index as u32, symbol, layer, values: &values };
@@ -558,7 +559,7 @@ fn explain_flickers() {
             let tile = &input.tiles[entry.tile as usize];
             let symbol = &tile.symbols().symbols[entry.symbol as usize];
             let Some(layer) = layers.get(symbol.layer) else { continue };
-            let values = layer.values(tile.symbols(), symbol.values, tile.eval_zoom, &mut blends, &input);
+            let values = layer.values(tile.values(), symbol.values, tile.eval_zoom, &mut blends, &input);
             let mut shapes = Shapes::default();
             let mut paths = PathCache::default();
             let place = Place {

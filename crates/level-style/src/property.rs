@@ -345,7 +345,8 @@ pub(crate) trait Field: Sized + Clone {
     /// Parses `value`, reporting problems; `default` is the property's default, used as the runtime fallback.
     fn parse(r: &mut Reader<'_>, value: &ast::Value<'_>, spec: &PropertySpec, default: Option<&Self>) -> Option<Self>;
 
-    /// Whether the value is computed per feature (class Feature): changing it means rebuilding tiles.
+    /// Whether the value is stored per feature in tiles (it reads feature data or state): changing it means rebuilding
+    /// them.
     fn per_feature(&self) -> bool {
         false
     }
@@ -509,7 +510,7 @@ impl Field for Property<f64> {
     }
 
     fn per_feature(&self) -> bool {
-        self.class().depends_on_feature()
+        self.class().varies_per_feature()
     }
 
     fn for_each_expression(&self, f: &mut dyn FnMut(&Expression)) {
@@ -527,7 +528,7 @@ impl Field for Property<Color> {
     }
 
     fn per_feature(&self) -> bool {
-        self.class().depends_on_feature()
+        self.class().varies_per_feature()
     }
 
     fn for_each_expression(&self, f: &mut dyn FnMut(&Expression)) {
@@ -555,7 +556,7 @@ impl Field for Property<String> {
     }
 
     fn per_feature(&self) -> bool {
-        self.class().depends_on_feature()
+        self.class().varies_per_feature()
     }
 
     fn for_each_expression(&self, f: &mut dyn FnMut(&Expression)) {
@@ -589,7 +590,7 @@ impl Field for Property<[f64; 2]> {
     }
 
     fn per_feature(&self) -> bool {
-        self.class().depends_on_feature()
+        self.class().varies_per_feature()
     }
 
     fn for_each_expression(&self, f: &mut dyn FnMut(&Expression)) {
@@ -607,7 +608,7 @@ impl Field for Property<Vec<f64>> {
     }
 
     fn per_feature(&self) -> bool {
-        self.class().depends_on_feature()
+        self.class().varies_per_feature()
     }
 
     fn for_each_expression(&self, f: &mut dyn FnMut(&Expression)) {
@@ -631,7 +632,7 @@ impl<K: Keyword + Sealed + JsonSchema + Serialize + DeserializeOwned> Field for 
     }
 
     fn per_feature(&self) -> bool {
-        self.class().depends_on_feature()
+        self.class().varies_per_feature()
     }
 
     fn for_each_expression(&self, f: &mut dyn FnMut(&Expression)) {

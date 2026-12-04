@@ -7,4 +7,5 @@ pub mod bucket;
 pub mod geojson;
 pub mod placement;
 pub mod query;
+pub mod state;
 pub mod symbol;

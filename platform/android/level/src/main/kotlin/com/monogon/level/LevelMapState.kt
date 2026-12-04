@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
 import com.monogon.level.internal.Native
 import org.json.JSONArray
+import org.json.JSONObject
 
 /** A point on Earth, in degrees. */
 data class LngLat(val lng: Double, val lat: Double)
@@ -364,6 +365,47 @@ class LevelMapState(initialCamera: Camera) {
     fun setGeoJson(source: String, data: ByteArray) = edit {
         Native.mapSetGeoJson(it, source, data)
         null
+    }
+
+    // Feature state (Level's `docs/STYLE.md` §12): small values the app sets per feature, such as `selected` or
+    // `hover`, that paint reads as `state.selected`. A change shows at once, fading over the layer's `transition`, and
+    // rebuilds nothing. Features are named by their source and their id: a vector tile feature's number, or a GeoJSON
+    // feature's `id` (a [String] or a number) as [MapFeature.id] gives it. State lasts until it's removed, the source is
+    // removed or the style changes, and applies to tiles that load later too.
+
+    /**
+     * Merges [state] into the state of feature [id] of source [source]: values are [Boolean]s, numbers, [String]s or
+     * lists of those; a null value removes its key.
+     *
+     * @throws IllegalArgumentException when [id] isn't a number or a string.
+     */
+    fun setFeatureState(source: String, id: Any, state: Map<String, Any?>) {
+        val idJson = featureIdJson(id)
+        val stateJson = JSONObject().apply {
+            for ((key, value) in state) put(key, if (value == null) JSONObject.NULL else JSONObject.wrap(value))
+        }.toString()
+        edit { Native.mapSetFeatureState(it, source, idJson, stateJson) }
+    }
+
+    /** Removes [key] from the state of feature [id] of source [source], or all of its state when [key] is null. */
+    fun removeFeatureState(source: String, id: Any, key: String? = null) {
+        val idJson = featureIdJson(id)
+        edit { Native.mapRemoveFeatureState(it, source, idJson, key) }
+    }
+
+    /** The state of feature [id] of source [source], as the map has it (empty before the map shows its style). */
+    fun featureState(source: String, id: Any): Map<String, Any?> {
+        val handle = handle
+        if (handle == 0L || handle != styleHandle) return emptyMap()
+        val json = Native.mapFeatureState(handle, source, featureIdJson(id)) ?: return emptyMap()
+        return kotlinMap(JSONObject(json))
+    }
+
+    private fun featureIdJson(id: Any): String = when (id) {
+        is String -> JSONObject.quote(id)
+        is Int, is Long, is Short, is Byte -> id.toString()
+        is Number -> JSONObject.numberToString(id)
+        else -> throw IllegalArgumentException("a feature id is a number or a string, not ${id::class.simpleName}")
     }
 
     /** Runs [block] (which returns null or an error) on the map now if it shows its style, or once it does. */

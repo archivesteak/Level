@@ -310,4 +310,15 @@ internal object Native {
 
     /** Replaces a GeoJSON source's data ([data]: GeoJSON text, UTF-8). Bad data comes as a `source_error` event. */
     @JvmStatic external fun mapSetGeoJson(map: Long, source: String, data: ByteArray)
+
+    // Feature state (Level's `docs/STYLE.md` §12): features by source and id as JSON text (`42`, `"cafe"`).
+
+    /** Merges [stateJson] (a JSON object; a `null` value removes its key) into a feature's state. Null, or the error. */
+    @JvmStatic external fun mapSetFeatureState(map: Long, source: String, idJson: String, stateJson: String): String?
+
+    /** Removes [key] from a feature's state (null: all of it). Null, or the error. */
+    @JvmStatic external fun mapRemoveFeatureState(map: Long, source: String, idJson: String, key: String?): String?
+
+    /** A feature's state as a JSON object; null for a bad id. */
+    @JvmStatic external fun mapFeatureState(map: Long, source: String, idJson: String): String?
 }

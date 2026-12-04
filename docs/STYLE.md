@@ -1028,7 +1028,7 @@ renderer compute each value in the cheapest place:
 | Zoom | `zoom` | per frame, as a uniform |
 | Feature | feature data | per feature at tile build, into vertex attributes |
 | Zoom and feature | both | per feature at tile build, at two zoom stops; blended per frame (see below) |
-| State | feature state (combines with the others) | per state change: a small state texture for fills and lines, on the CPU for symbols and circles |
+| State | feature state (combines with the others) | like Feature, with each feature's state of the moment; a state change recomputes that feature's values and rewrites just its vertices (labels: its values on the CPU) |
 
 Independently of its class, an expression may read the **palette** (`@token`). Palette colours are uniforms: they
 change on theme switches, which don't rebuild tiles. A per-feature colour that *chooses* a token
@@ -1102,7 +1102,15 @@ property.
 - It can be used in **paint** properties and `accessibility.label`. Filters and layout properties can't use it: they
   are computed when tiles are built, and a state change never rebuilds tiles. Using it there is a load error that
   explains this.
-- Changes animate with the layer's transition.
+- Changes animate with the layer's transition: numbers and colours blend; a colour that switches between a palette
+  token and another colour switches halfway.
+- The app sets it with `set_feature_state(source, id, state)`, which merges keys (a `null` value removes one),
+  `remove_feature_state(source, id, key)` (no key: all of it) and reads it back with `feature_state(source, id)`.
+  State lasts until it's removed, the source is removed or the style is replaced; it can be set before the feature
+  has loaded, and applies to tiles that load later. Rendered-feature queries report each feature's state.
+- Paint that reads state is stored per feature, like paint that reads feature data: a tile keeps the vertices of
+  features with an id in such layers, and a state change rewrites just those, in every tile that has the feature.
+  It costs about as much as a data-driven property, so prefer it to editing a layer's paint per feature.
 
 ---
 
@@ -1115,7 +1123,7 @@ document, and returns a **change** that tells the runtime the least it must redo
 |---|---|
 | `None` | Nothing changed (for example, a property was set to the value it had). |
 | `Paint { layer }` | Only paint values changed: update the layer's uniforms. No tile work. |
-| `Layout { layer }` | Rebuild that layer's tile buckets: a layout property, the filter, the zoom range, `visible`, `interactive`, `accessibility`, `source_layer`, a paint property whose old or new value is stored per feature (class Feature), or adding or removing a group that holds layout properties (`text_background`, whose `padding` affects collisions). |
+| `Layout { layer }` | Rebuild that layer's tile buckets: a layout property, the filter, the zoom range, `visible`, `interactive`, `accessibility`, `source_layer`, a paint property whose old or new value is stored per feature (it reads feature data or feature state), or adding or removing a group that holds layout properties (`text_background`, whose `padding` affects collisions). |
 | `LayerAdded { layer, index }` | Build buckets for the new layer. |
 | `LayerRemoved { layer, index }` | Drop the layer's buckets. |
 | `SourceAdded { source }` | A source was added; nothing uses it yet. |

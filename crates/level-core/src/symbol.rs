@@ -34,8 +34,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use level_mvt::{GeomType, Geometry};
 use level_style::{
-    Anchor as StyleAnchor, Color, EvalClass, EvalContext, Expression, Palette, PaletteColor, PaletteUse, Property,
-    PropertyType, SymbolLayer, SymbolPlacement, TextJustify, TextTransform as StyleTransform,
+    Anchor as StyleAnchor, Color, EvalClass, EvalContext, Expression, FeatureAccess, Palette, PaletteColor, PaletteUse,
+    Property, PropertyType, StateAccess, SymbolLayer, SymbolPlacement, TextJustify, TextTransform as StyleTransform,
 };
 use level_text::{
     Anchor, AtlasEntry, FontId, FontLibrary, GlyphAtlas, GlyphBitmap, GlyphKey, GlyphRasterizer, IconAtlas, IconId,
@@ -44,7 +44,8 @@ use level_text::{
 };
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
-use crate::bucket::{BuildSpec, Builder, EXTENT, LayerBuild, MvtFeature, Sampler, TileBuckets};
+use crate::bucket::{BuildSpec, Builder, EXTENT, LayerBuild, MvtFeature, Sampler, TileBuckets, per_feature};
+use crate::state::StateTable;
 
 /// Logical px across a tile shown at its own zoom.
 pub const TILE_PX: f64 = 512.0;
@@ -137,14 +138,36 @@ impl SymbolBuild {
 
     /// Whether some per-feature size or paint also depends on zoom (its two zoom samples are blended per frame).
     pub fn samples_zoom(&self) -> bool {
-        self.properties().iter().any(|p| p.sampled && p.class.depends_on_feature() && p.class.depends_on_zoom())
+        self.properties().iter().any(|p| p.sampled && per_feature(p.class) && p.class.depends_on_zoom())
+    }
+
+    /// Whether some paint reads feature state.
+    pub fn reads_state(&self) -> bool {
+        self.properties().iter().any(|p| p.class.depends_on_state())
+    }
+
+    /// A feature's per-feature sizes and paint with `state`, as a tile built at evaluation zoom `zoom` stores them
+    /// ([`TileSymbols::values`]): what its labels show once its state changes. `None` when the layer has none.
+    pub fn feature_values(
+        &self,
+        feature: &dyn FeatureAccess,
+        state: Option<&dyn StateAccess>,
+        zoom: f64,
+        palette: &Palette,
+    ) -> Option<SymbolFeatureValues> {
+        let samplers = ValueSamplers::new(&self.symbol, zoom);
+        if samplers.is_empty() {
+            return None;
+        }
+        let cx = crate::bucket::feature_context(palette, zoom, feature, state);
+        Some(samplers.values(palette, &cx, feature, state))
     }
 
     /// Whether something built depends on the palette's colours. Per-feature colours that pick a token keep the token
     /// (resolved per frame), and values that don't depend on the feature are evaluated per frame, so only per-feature
     /// values computed with tokens do.
     pub(crate) fn bakes_palette(&self) -> bool {
-        self.properties().iter().any(|p| p.class.depends_on_feature() && p.palette == PaletteUse::Compute)
+        self.properties().iter().any(|p| per_feature(p.class) && p.palette == PaletteUse::Compute)
     }
 
     /// Whether the text depends on the map language (`localized_name()`).
@@ -318,6 +341,9 @@ pub struct Symbol {
     pub icon: Option<SymbolIcon>,
     /// Per-feature sizes and paint ([`TileSymbols::values`]), when the layer has any.
     pub values: Option<u32>,
+    /// The feature's id, when the layer's paint reads feature state and the feature has one: its values are worked
+    /// out again with its state when that changes ([`SymbolBuild::feature_values`]).
+    pub id: Option<u64>,
 }
 
 /// The line a symbol is placed along.
@@ -590,7 +616,7 @@ fn justify(justify: TextJustify) -> Justify {
 
 /// The property's per-feature samples at the tile range's zoom stops, if it depends on the feature.
 fn feature_sampler<T: PropertyType>(property: &Property<T>, zoom: f64) -> Option<Sampler<'_, T>> {
-    property.class().depends_on_feature().then(|| Sampler::new(property, zoom))
+    per_feature(property.class()).then(|| Sampler::new(property, zoom))
 }
 
 /// Samplers for a layer's per-feature sizes and paint.
@@ -616,19 +642,19 @@ struct ValueSamplers<'p> {
 impl<'p> ValueSamplers<'p> {
     fn new(symbol: &'p SymbolLayer, zoom: f64) -> Self {
         let (layout, paint) = (&symbol.layout, &symbol.paint);
-        let per_feature = |p: &'p Property<f64>| p.class().depends_on_feature().then_some(p);
+        let per_feature_number = |p: &'p Property<f64>| per_feature(p.class()).then_some(p);
         let background = paint.text_background.as_ref();
         let shadow = background.and_then(|b| b.shadow.as_ref());
         Self {
             text_size: feature_sampler(&layout.text_size, zoom),
-            padding: per_feature(&layout.padding),
+            padding: per_feature_number(&layout.padding),
             text_color: feature_sampler(&paint.text_color, zoom),
             text_opacity: feature_sampler(&paint.text_opacity, zoom),
             halo_color: feature_sampler(&paint.halo_color, zoom),
             halo_width: feature_sampler(&paint.halo_width, zoom),
             halo_blur: feature_sampler(&paint.halo_blur, zoom),
             background_color: background.and_then(|b| feature_sampler(&b.color, zoom)),
-            background_padding: background.map(|b| &b.padding).filter(|p| p.class().depends_on_feature()),
+            background_padding: background.map(|b| &b.padding).filter(|p| per_feature(p.class())),
             background_radius: background.and_then(|b| feature_sampler(&b.radius, zoom)),
             shadow_color: shadow.and_then(|s| feature_sampler(&s.color, zoom)),
             shadow_blur: shadow.and_then(|s| feature_sampler(&s.blur, zoom)),
@@ -659,9 +685,16 @@ impl<'p> ValueSamplers<'p> {
             && self.icon_opacity.is_none()
     }
 
-    fn values(&self, palette: &Palette, cx: &EvalContext<'_>, feature: &MvtFeature<'_, '_, '_>) -> SymbolFeatureValues {
-        let number = |s: &Option<Sampler<'_, f64>>| s.as_ref().map(|s| s.sample(palette, feature).map(|v| v as f32));
-        let color = |s: &Option<Sampler<'_, Color>>| s.as_ref().map(|s| s.sample_palette(palette, feature));
+    fn values(
+        &self,
+        palette: &Palette,
+        cx: &EvalContext<'_>,
+        feature: &dyn FeatureAccess,
+        state: Option<&dyn StateAccess>,
+    ) -> SymbolFeatureValues {
+        let number =
+            |s: &Option<Sampler<'_, f64>>| s.as_ref().map(|s| s.sample(palette, feature, state).map(|v| v as f32));
+        let color = |s: &Option<Sampler<'_, Color>>| s.as_ref().map(|s| s.sample_palette(palette, feature, state));
         SymbolFeatureValues {
             text_size: number(&self.text_size),
             padding: self.padding.map(|p| p.eval(cx) as f32),
@@ -675,7 +708,10 @@ impl<'p> ValueSamplers<'p> {
             background_radius: number(&self.background_radius),
             shadow_color: color(&self.shadow_color),
             shadow_blur: number(&self.shadow_blur),
-            shadow_offset: self.shadow_offset.as_ref().map(|s| s.sample(palette, feature).map(|o| o.map(|v| v as f32))),
+            shadow_offset: self
+                .shadow_offset
+                .as_ref()
+                .map(|s| s.sample(palette, feature, state).map(|o| o.map(|v| v as f32))),
             icon_size: number(&self.icon_size),
             icon_color: color(&self.icon_color),
             icon_opacity: number(&self.icon_opacity),
@@ -697,9 +733,11 @@ impl Builder {
         zoom: f64,
         tile_zoom: u8,
         spec: &BuildSpec,
+        states: Option<&StateTable>,
         out: &mut TileBuckets,
     ) {
         let Some(resources) = spec.symbols.as_deref() else { return };
+        let reads_state = build.reads_state();
         let (layout, placement) = (&build.symbol.layout, build.symbol.layout.placement);
         let fonts = &*resources.fonts;
         // Text needs a font; with none (an engine without fonts), only icons show.
@@ -791,6 +829,7 @@ impl Builder {
                             text: point_text.clone(),
                             icon,
                             values: None,
+                            id: None,
                         });
                     }
                 }
@@ -974,6 +1013,7 @@ impl Builder {
                                 text: line_text.clone(),
                                 icon,
                                 values: None,
+                                id: None,
                             });
                         }
                     }
@@ -993,8 +1033,10 @@ impl Builder {
             let key = hasher.finish();
             let sort_key = layout.sort_key.as_ref().map_or(0.0, |p| p.eval(&cx) as f32);
             let slant = layout.text_slant.eval(&cx) as f32;
+            let id = feature.id().filter(|_| reads_state);
+            let state = id.and_then(|id| states?.get(&id)).map(|s| s as &dyn StateAccess);
             let values = (!samplers.is_empty()).then(|| {
-                symbols.values.push(samplers.values(palette, &cx, &access));
+                symbols.values.push(samplers.values(palette, &cx, &access, state));
                 symbols.values.len() as u32 - 1
             });
             for symbol in &mut symbols.symbols[first_symbol..] {
@@ -1002,6 +1044,7 @@ impl Builder {
                 symbol.sort_key = sort_key;
                 symbol.slant = slant;
                 symbol.values = values;
+                symbol.id = id;
             }
         }
     }

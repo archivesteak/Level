@@ -1,6 +1,6 @@
 //! The [`Engine`] (one per process) and [`Map`] handles (one per map view).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 
 use crate::cache::DiskCache;
 use crate::control::{Control, SharedControl};
+use crate::feature_state::StateJson;
 use crate::fetch::Fetcher;
 pub use crate::gpu_thread::HostFrameResult;
 use crate::gpu_thread::geojson::GeoJson;
@@ -25,6 +26,7 @@ use crate::resources::Resources;
 use crate::style::MapStyle;
 use crate::surface::SurfaceSource;
 use crate::worker::WorkerPool;
+use level_core::geojson::{FeatureId, feature_key};
 use level_core::symbol::lock_atlas;
 use level_geo::{
     Camera, CameraConstraints, CameraController, ChangeReason, DVec2, EaseOptions, EdgeInsets, FlyOptions,
@@ -350,7 +352,7 @@ impl Engine {
         let id = MapId(self.shared.next_map.fetch_add(1, Ordering::Relaxed));
         let control = Control::shared(CameraController::new(camera.sanitized(), Viewport::default()));
         self.shared.send(Msg::CreateMap { map: id, control: control.clone() });
-        Map { id, shared: self.shared.clone(), control, style: Mutex::new(None) }
+        Map { id, shared: self.shared.clone(), control, style: Mutex::new(None), feature_states: Mutex::default() }
     }
 
     /// A cheap, thread-safe handle for delivering vsync callbacks, for display-link threads created before the engine.
@@ -530,6 +532,9 @@ pub struct Map {
     /// The style as the calls so far left it: runtime edits are checked against it (the GPU thread has its own copy).
     /// Locked while an edit is sent, so the GPU thread gets them in the order they were made.
     style: Mutex<Option<Arc<Style>>>,
+    /// Feature state as the calls so far left it, by source id and feature key (the GPU thread has its own copy).
+    /// Locked while a change is sent, so the GPU thread gets them in order.
+    feature_states: Mutex<HashMap<String, HashMap<u64, StateJson>>>,
 }
 
 impl fmt::Debug for Map {
@@ -548,6 +553,8 @@ impl Map {
     pub fn set_style(&self, style: MapStyle) {
         let mut copy = self.style.lock();
         *copy = Some(style.shared_document().clone());
+        // Feature state belongs to the old style's sources.
+        self.feature_states.lock().clear();
         self.shared.send(Msg::SetStyle { map: self.id, style: Box::new(style) });
     }
 
@@ -620,7 +627,62 @@ impl Map {
     ///
     /// When there's no such source, or layers still draw it (the error names them). The style is unchanged.
     pub fn remove_source(&self, id: &str) -> Result<StyleChange, StyleError> {
-        self.edit_style(|style| style.remove_source(id))
+        let change = self.edit_style(|style| style.remove_source(id))?;
+        self.feature_states.lock().remove(id);
+        Ok(change)
+    }
+
+    /// Sets feature state (`docs/STYLE.md` §12): merges `state` into the state of feature `id` of source `source`. A
+    /// `null` value removes its key. Paint that reads `state.key` shows the change at once, fading over the layer's
+    /// transition, without rebuilding tiles. Vector tile features are known by their numeric id, GeoJSON features by
+    /// their `id` (or `promote_id` property).
+    ///
+    /// State is kept until it's removed, the source is removed or the style is replaced, and it applies to tiles that
+    /// load later too. It can be set before the source has loaded, or for features not on screen.
+    pub fn set_feature_state(&self, source: &str, id: &FeatureId, state: &StateJson) {
+        self.change_feature_state(source, id, |current| {
+            for (key, value) in state {
+                if value.is_null() {
+                    current.remove(key);
+                } else {
+                    current.insert(key.clone(), value.clone());
+                }
+            }
+        });
+    }
+
+    /// Removes key `key` of the state of feature `id` of source `source`, or all of its state when `key` is `None`.
+    pub fn remove_feature_state(&self, source: &str, id: &FeatureId, key: Option<&str>) {
+        self.change_feature_state(source, id, |current| match key {
+            Some(key) => {
+                current.remove(key);
+            }
+            None => current.clear(),
+        });
+    }
+
+    /// The state of feature `id` of source `source`, as set so far (empty when it has none).
+    pub fn feature_state(&self, source: &str, id: &FeatureId) -> StateJson {
+        let states = self.feature_states.lock();
+        states.get(source).and_then(|features| features.get(&feature_key(id))).cloned().unwrap_or_default()
+    }
+
+    /// Changes the state of feature `id` of `source` with `change`, and sends it to the GPU thread if it changed.
+    fn change_feature_state(&self, source: &str, id: &FeatureId, change: impl FnOnce(&mut StateJson)) {
+        let key = feature_key(id);
+        let mut states = self.feature_states.lock();
+        let features = states.entry(source.to_owned()).or_default();
+        let mut state = features.get(&key).cloned().unwrap_or_default();
+        change(&mut state);
+        if features.get(&key).map_or(state.is_empty(), |old| *old == state) {
+            return;
+        }
+        if state.is_empty() {
+            features.remove(&key);
+        } else {
+            features.insert(key, state.clone());
+        }
+        self.shared.send(Msg::SetFeatureState { map: self.id, source: source.to_owned(), key, state });
     }
 
     /// Makes `edit` to the map's copy of its style and, if it's valid, has the GPU thread show the result.

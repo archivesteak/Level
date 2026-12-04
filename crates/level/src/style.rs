@@ -220,9 +220,9 @@ pub(crate) struct CompiledStyle {
     pub fades: Vec<PaintFade>,
 }
 
-/// Whether a property is built per feature.
+/// Whether a property is built per feature (it reads feature data or feature state).
 fn per_feature<T: PropertyType>(property: &Property<T>) -> bool {
-    property.class().depends_on_feature()
+    property.class().varies_per_feature()
 }
 
 impl CompiledStyle {
@@ -601,7 +601,7 @@ impl Eval<'_> {
     /// The blend factor between a per-feature property's two zoom samples.
     fn t<T: PropertyType>(&self, property: &Property<T>) -> f32 {
         let class = property.class();
-        if class.depends_on_feature() && class.depends_on_zoom() {
+        if class.varies_per_feature() && class.depends_on_zoom() {
             property.zoom_stops(self.eval_zoom, self.eval_zoom + 1.0).factor(self.zoom)
         } else {
             0.0

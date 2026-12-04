@@ -62,18 +62,19 @@ import kotlinx.coroutines.delay
 private val Portland = Camera(LngLat(-122.6765, 45.5231), 13.0)
 private val Seattle = Camera(LngLat(-122.3321, 47.6062), 12.0)
 
-/** Light rail stops downtown, as GeoJSON. */
+/** Light rail stops downtown, as GeoJSON. Their ids name them for feature state. */
 private const val STOPS = """{ "type": "FeatureCollection", "features": [
-  { "type": "Feature", "properties": { "name": "Pioneer Square" }, "geometry": { "type": "Point", "coordinates": [-122.6790, 45.5189] } },
-  { "type": "Feature", "properties": { "name": "Galleria" }, "geometry": { "type": "Point", "coordinates": [-122.6812, 45.5220] } },
-  { "type": "Feature", "properties": { "name": "Old Town" }, "geometry": { "type": "Point", "coordinates": [-122.6734, 45.5245] } },
-  { "type": "Feature", "properties": { "name": "Rose Quarter" }, "geometry": { "type": "Point", "coordinates": [-122.6668, 45.5306] } },
-  { "type": "Feature", "properties": { "name": "Convention Center" }, "geometry": { "type": "Point", "coordinates": [-122.6628, 45.5287] } }
+  { "type": "Feature", "id": "pioneer", "properties": { "name": "Pioneer Square" }, "geometry": { "type": "Point", "coordinates": [-122.6790, 45.5189] } },
+  { "type": "Feature", "id": "galleria", "properties": { "name": "Galleria" }, "geometry": { "type": "Point", "coordinates": [-122.6812, 45.5220] } },
+  { "type": "Feature", "id": "old-town", "properties": { "name": "Old Town" }, "geometry": { "type": "Point", "coordinates": [-122.6734, 45.5245] } },
+  { "type": "Feature", "id": "rose-quarter", "properties": { "name": "Rose Quarter" }, "geometry": { "type": "Point", "coordinates": [-122.6668, 45.5306] } },
+  { "type": "Feature", "id": "convention", "properties": { "name": "Convention Center" }, "geometry": { "type": "Point", "coordinates": [-122.6628, 45.5287] } }
 ] }"""
 
-/** The stops as dots. */
-private const val STOPS_LAYER = """{ "id": "stops", "type": "circle", "source": "stops",
-  "radius": 7, "color": "#e8590c", "stroke_width": 2, "stroke_color": "#ffffff" }"""
+/** The stops as dots. A tapped stop is selected with feature state: it grows and turns blue, fading, with no rebuild. */
+private const val STOPS_LAYER = """{ "id": "stops", "type": "circle", "source": "stops", "interactive": true,
+  "radius": "state.selected ? 11 : 7", "color": "state.selected ? #1971c2 : #e8590c",
+  "stroke_width": 2, "stroke_color": "#ffffff" }"""
 
 /** A pin, drawn by the engine from path data: tinted by the app, not by Level. */
 private val Pin = MarkerIcon.Vector(
@@ -106,13 +107,21 @@ class MainActivity : ComponentActivity() {
                     var blueWater by remember { mutableStateOf(false) }
                     var buildings by remember { mutableStateOf(true) }
                     var stops by remember { mutableStateOf(false) }
+                    var selectedStop by remember { mutableStateOf<Any?>(null) }
                     LevelMap(
                         Modifier.fillMaxSize(),
                         state,
                         theme = if (isSystemInDarkTheme()) "dark" else null,
                         onLongClick = { click -> click.point?.let { dropped += it } },
-                        // A tap on a place's name selects it (Level Light's place names are interactive).
-                        onClick = { click -> selected = click.features.firstOrNull()?.properties?.get("name") as? String },
+                        // A tap on a place's name selects it (Level Light's place names are interactive); a tap on a
+                        // stop selects it through feature state.
+                        onClick = { click ->
+                            val feature = click.features.firstOrNull()
+                            selected = feature?.properties?.get("name") as? String
+                            selectedStop?.let { state.removeFeatureState("stops", it) }
+                            selectedStop = feature?.takeIf { it.source == "stops" }?.id
+                            selectedStop?.let { state.setFeatureState("stops", it, mapOf("selected" to true)) }
+                        },
                     ) {
                         LocationPuck(rememberSimulatedLocation())
                         Places(selected, onSelect = { selected = it })

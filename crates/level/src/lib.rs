@@ -11,6 +11,7 @@ pub mod clock;
 mod compositor;
 mod control;
 mod engine;
+mod feature_state;
 pub mod fetch;
 mod gpu_thread;
 #[cfg(all(target_os = "android", feature = "vulkan"))]
@@ -39,10 +40,12 @@ pub use engine::{
     Engine, EngineConfig, Event, FrameClock, HostFrameResult, Map, MapId, MapTap, Snapshot, TileBuilds, VsyncRequester,
     VsyncSink,
 };
+pub use feature_state::StateJson;
 pub use fetch::{FetchCompletion, FetchRequest, FetchResult, Fetcher, RequestId};
 pub use gpu_thread::geojson::GeoJson;
 #[cfg(all(target_os = "android", feature = "vulkan"))]
 pub use icon_surface::{IconSurface, IconSurfaceError};
+pub use level_core::geojson::FeatureId;
 pub use level_geo::{
     Camera, CameraConstraints, ChangeReason, CubicBezier, DVec2, EaseOptions, Easing, EdgeInsets, FlyOptions,
     GestureConfig, GestureFlags, GesturePhase, LngLat, LngLatBounds, PlatformGesture, Pointer, Spring, TouchEvent,

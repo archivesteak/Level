@@ -8,10 +8,11 @@ use level::{DVec2, QueryRegion};
 use super::{LvlMap, c_string, guard, string};
 
 /// The features the map draws within `radius` points of `x`, `y` now, topmost layer first, as a JSON array of
-/// `{"layer", "source", "source_layer", "id", "geometry", "properties"}` (`source_layer` and `id` null when there's
-/// none; `geometry` is `"point"`, `"line"` or `"polygon"`). Free it with `lvl_string_free`. Only the `layer_count`
-/// layers named in `layers` (UTF-8 ids) are searched; null `layers` searches them all. Markers aren't features (see
-/// `lvl_map_markers_at`). **Blocks** until the GPU thread answers: at most about a frame.
+/// `{"layer", "source", "source_layer", "id", "geometry", "properties", "state"}` (`source_layer` and `id` null when
+/// there's none; `geometry` is `"point"`, `"line"` or `"polygon"`; `state` the feature state, `{}` when it has none).
+/// Free it with `lvl_string_free`. Only the `layer_count` layers named in `layers` (UTF-8 ids) are searched; null
+/// `layers` searches them all. Markers aren't features (see `lvl_map_markers_at`). **Blocks** until the GPU thread
+/// answers: at most about a frame.
 ///
 /// # Safety
 /// `map` must be a live map; `layers` null or valid for `layer_count` NUL-terminated strings.

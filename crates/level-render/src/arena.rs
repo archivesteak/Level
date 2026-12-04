@@ -422,6 +422,22 @@ impl GeometryArena {
         TileMesh { allocation: mesh.allocation }
     }
 
+    /// Overwrites some of an uploaded mesh's vertices, from its vertex `first` on, with `bytes` (whole vertices of its
+    /// format): feature state changes repaint features in place this way. Writes past the mesh are ignored.
+    pub fn write_vertices(&self, ctx: &GpuContext, mesh: &TileMesh, first: u32, bytes: &[u8]) {
+        let a = &mesh.allocation;
+        let stride = a.kind.vertex_bytes() as usize;
+        let count = bytes.len() / stride;
+        let fits = (first as usize).checked_add(count).is_some_and(|end| end <= a.vertices.len());
+        let Some(Some(buffers)) = self.pages.get(a.page as usize) else { return };
+        if !fits || !bytes.len().is_multiple_of(stride) || bytes.is_empty() {
+            return;
+        }
+        // Every stride is a multiple of 4, as buffer writes require.
+        let offset = (u64::from(a.vertices.start) + u64::from(first)) * stride as u64;
+        ctx.queue.write_buffer(&buffers.vertices, offset, bytes);
+    }
+
     /// Releases the buffers of pages that are empty (after tiles were evicted).
     pub fn trim(&mut self) {
         let state = self.allocator.0.lock();

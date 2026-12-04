@@ -28,6 +28,7 @@ use level_core::symbol::TileSymbols;
 use level_geo::{TileCoverOptions, TileId, Transform, WrappedTileId};
 use level_render::{GeometryArena, GpuContext, PreparedMesh, TileMesh};
 
+use crate::feature_state::TileState;
 use crate::loader::{LoadHandle, Loaded};
 
 /// How far up to look for a ready ancestor to draw in place of a missing tile.
@@ -74,6 +75,10 @@ pub(crate) struct BuiltTile {
     pub build: u64,
     /// A build of only some style layers, to go into the ready tile in place of theirs; `None` for the whole tile.
     pub patch: Option<Patch>,
+    /// Its features whose paint reads feature state (see [`crate::feature_state`]).
+    pub state: TileState,
+    /// The source's feature state generation it was built with.
+    pub state_generation: u64,
 }
 
 /// The style layers a patch rebuilt.
@@ -107,6 +112,8 @@ pub(crate) struct ReadyTile {
     pub eval_zoom: u8,
     /// Which build this is ([`BuiltTile::build`]); a patch with labels makes it the patch's.
     pub build: u64,
+    /// Its features whose paint reads feature state, and its labels' values as state left them.
+    pub state: TileState,
 }
 
 /// A style layer part in a ready tile: its range, in mesh set `set`.
@@ -125,13 +132,16 @@ impl ReadyTile {
             data: built.data,
             eval_zoom: built.eval_zoom,
             build: built.build,
+            state: built.state,
         }
     }
 
-    /// What it holds: its meshes on the GPU and its data (for queries), which the cache's budget counts alike.
+    /// What it holds: its meshes on the GPU, its data (for queries) and its stateful features' vertices, which the
+    /// cache's budget counts alike.
     fn bytes(&self) -> u64 {
         self.meshes.iter().flatten().flatten().map(TileMesh::bytes).sum::<u64>()
             + self.data.as_ref().map_or(0, |d| d.len() as u64)
+            + self.state.bytes()
     }
 
     /// The mesh and index range of `part` of style layer `layer` (its key), if this tile has any of it.
@@ -148,8 +158,10 @@ impl ReadyTile {
         self.meshes.push(meshes);
         self.layers.extend(built.layers.into_iter().map(|range| ReadyRange { set, range }));
         self.layers.sort_by_key(|r| (r.range.layer, r.range.part));
+        self.state.apply_patch(&patch.layers, set, built.state);
         self.free_unused_sets();
         if patch.symbols {
+            self.state.reset_symbols();
             let old = self.symbols.take();
             let symbols = match (old, built.symbols) {
                 (Some(old), Some(new)) => Some(Arc::new(old.replace_layers(&patch.layers, &new))),
@@ -165,6 +177,7 @@ impl ReadyTile {
     /// Forgets the buckets of the style layers `layers` (removed or hidden at runtime).
     fn drop_layers(&mut self, layers: &[u32]) {
         self.layers.retain(|r| !layers.contains(&r.range.layer));
+        self.state.drop_layers(layers);
         self.free_unused_sets();
     }
 
@@ -189,6 +202,7 @@ impl ReadyTile {
         for range in &mut self.layers {
             range.set = moved[range.set];
         }
+        self.state.move_sets(&used, &moved);
     }
 }
 
@@ -397,6 +411,11 @@ pub(crate) struct TileSet {
     ready_bytes: u64,
     /// The last update found the view complete.
     complete: bool,
+    /// The source's feature state generation now.
+    state_generation: u64,
+    /// Tiles uploaded since the last [`take_stale_state`](Self::take_stale_state) that were built with an older
+    /// feature state.
+    stale_state: Vec<TileId>,
 }
 
 impl Drop for TileSet {
@@ -416,6 +435,34 @@ impl TileSet {
         self.draw.clear();
         self.ready_bytes = 0;
         self.complete = false;
+        self.stale_state.clear();
+    }
+
+    /// The source's feature state is now at `generation`: tiles built with an older one are listed as they're
+    /// uploaded ([`take_stale_state`](Self::take_stale_state)).
+    pub fn set_state_generation(&mut self, generation: u64) {
+        self.state_generation = generation;
+    }
+
+    /// The tiles uploaded since the last call that were built with an older feature state, to bring up to date.
+    pub fn take_stale_state(&mut self) -> Vec<TileId> {
+        std::mem::take(&mut self.stale_state)
+    }
+
+    /// Ready tile `id`.
+    pub fn ready_mut(&mut self, id: TileId) -> Option<&mut ReadyTile> {
+        match &mut self.entries.get_mut(&id)?.slot {
+            Slot::Ready(ready) => Some(ready),
+            _ => None,
+        }
+    }
+
+    /// Every ready tile.
+    pub fn ready_tiles_mut(&mut self) -> impl Iterator<Item = &mut ReadyTile> {
+        self.entries.values_mut().filter_map(|entry| match &mut entry.slot {
+            Slot::Ready(ready) => Some(ready),
+            _ => None,
+        })
     }
 
     /// Rebuilds every tile, with the source's new build step: a theme switch changed colours the tiles bake in.
@@ -567,7 +614,8 @@ impl TileSet {
     /// Uploads prefetched tiles with what's left of the frame's budget (after every source's
     /// [`update`](Self::update)).
     pub fn upload_prefetched(&mut self, uploader: &mut dyn Uploader) {
-        upload_tiles(&self.prefetch, &mut self.entries, &mut self.ready_bytes, uploader);
+        let stale = (self.state_generation, &mut self.stale_state);
+        upload_tiles(&self.prefetch, &mut self.entries, &mut self.ready_bytes, stale, uploader);
     }
 
     /// Works out the tiles for `view`: starts loads and rebuilds through `load`, prefetches, cancels loads that are
@@ -660,7 +708,8 @@ impl TileSet {
         }
 
         // Tiles that arrived, or just came into view having been prefetched, go up now, so this frame shows them.
-        let waiting_uploads = upload_tiles(&self.wanted, &mut self.entries, &mut self.ready_bytes, uploader);
+        let stale = (self.state_generation, &mut self.stale_state);
+        let waiting_uploads = upload_tiles(&self.wanted, &mut self.entries, &mut self.ready_bytes, stale, uploader);
         let complete = self.wanted.iter().all(|tile| {
             self.entries.get(&tile.id).is_some_and(|entry| {
                 entry.refresh.is_none() && matches!(entry.slot, Slot::Ready(_) | Slot::Empty | Slot::Corrupt)
@@ -825,14 +874,16 @@ impl TileSet {
     }
 }
 
-/// Uploads the built tiles and rebuilds among `tiles`, in order, while the budget lasts. Returns whether any are
-/// still waiting.
+/// Uploads the built tiles and rebuilds among `tiles`, in order, while the budget lasts. Tiles built with a feature
+/// state generation older than `stale.0` are listed in `stale.1`. Returns whether any are still waiting.
 fn upload_tiles(
     tiles: &[WrappedTileId],
     entries: &mut HashMap<TileId, Entry>,
     ready_bytes: &mut u64,
+    stale: (u64, &mut Vec<TileId>),
     uploader: &mut dyn Uploader,
 ) -> bool {
+    let (state_generation, stale) = stale;
     for tile in tiles {
         let Some(entry) = entries.get_mut(&tile.id) else { continue };
         // The tile's build goes up before its patch (one made after a layer edit, while it waited).
@@ -859,6 +910,9 @@ fn upload_tiles(
                 built
             };
             let meshes = uploader.upload(std::mem::take(&mut *built.meshes));
+            if built.state_generation < state_generation && !stale.contains(&tile.id) {
+                stale.push(tile.id);
+            }
             match (built.patch.clone(), &mut entry.slot) {
                 (Some(patch), Slot::Ready(ready)) => {
                     let before = ready.bytes();
@@ -967,6 +1021,8 @@ mod tests {
             eval_zoom,
             build: next_build(),
             patch,
+            state: TileState::default(),
+            state_generation: 0,
         };
         Loaded::Data { value, stale: false }
     }

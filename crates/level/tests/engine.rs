@@ -12,9 +12,10 @@ mod support;
 
 use level::query::GeometryType;
 use level::{
-    Camera, ChangeReason, DVec2, EaseOptions, EdgeInsets, Engine, Event, FetchCompletion, FetchRequest, Fetcher,
-    GeoJson, GesturePhase, IconImage, Image, LngLat, Map, MapStyle, MapTap, Marker, MarkerContent, PlatformGesture,
-    Pointer, QueryRegion, RequestId, StyleChange, StyleError, TileBuilds, TouchEvent, TouchKind, Transition,
+    Camera, ChangeReason, DVec2, EaseOptions, EdgeInsets, Engine, Event, FeatureId, FetchCompletion, FetchRequest,
+    Fetcher, GeoJson, GesturePhase, IconImage, Image, LngLat, Map, MapStyle, MapTap, Marker, MarkerContent,
+    PlatformGesture, Pointer, QueryRegion, RequestId, StyleChange, StyleError, TileBuilds, TouchEvent, TouchKind,
+    Transition,
 };
 use parking_lot::Mutex;
 use serde_json::json;
@@ -1271,4 +1272,82 @@ fn snapshots_need_a_size() {
     let map = engine.create_map(downtown());
     let error = map.snapshot(TIMEOUT).expect_err("a map without a size can't be pictured");
     assert!(error.contains("size"), "{error}");
+}
+
+/// A square on one side of the meridian (as [`square`]) with id `id`.
+fn square_with_id(side: f64, id: serde_json::Value) -> serde_json::Value {
+    let mut feature = square(side);
+    feature["id"] = id;
+    feature
+}
+
+#[test]
+fn feature_state_repaints_features_without_rebuilding_tiles() {
+    let engine = engine(Arc::new(Fixtures::default()));
+    let data = json!({ "type": "FeatureCollection", "features": [
+        square_with_id(-1.0, json!("west")), square_with_id(1.0, json!(2)) ] });
+    let style = format!(
+        r##"{{
+          "version": 1,
+          "sources": {{ "shapes": {{ "type": "geojson", "data": {data} }} }},
+          "layers": [
+            {{ "id": "background", "type": "background", "color": "#ffffff" }},
+            {{ "id": "shapes", "type": "fill", "source": "shapes", "transition": 2000,
+               "color": "state.selected ? #ff0000 : #0000ff" }}
+          ]
+        }}"##
+    );
+    let map = engine.create_map(Camera::new(LngLat::new(0.0, 0.0), 3.0));
+    map.resize(SIZE, SIZE, 1.0);
+    map.set_style(MapStyle::from_jsonc(&style).expect("valid style"));
+    let (west, east) = (
+        DVec2::new(f64::from(SIZE / 4), f64::from(SIZE / 2)),
+        DVec2::new(f64::from(3 * SIZE / 4), f64::from(SIZE / 2)),
+    );
+    let at = |image: &Image, p: DVec2| pixel(image, p.x as u32, p.y as u32);
+    let image = snapshot(&map, "state-before");
+    assert_eq!((at(&image, west), at(&image, east)), (WATER, WATER));
+    let builds = settled_builds(&engine);
+
+    // Selecting a feature fades it to red, with no tile built again.
+    let west_id = FeatureId::from("west");
+    map.set_feature_state("shapes", &west_id, json!({ "selected": true }).as_object().unwrap());
+    let mid = map.snapshot(Duration::from_millis(400)).expect("snapshot");
+    save("state-mid", &mid.image);
+    assert!(!mid.complete, "a 2 s fade is still running");
+    let [r, g, b] = at(&mid.image, west);
+    assert!(r > 0 && r < 255 && g == 0 && b > 0 && b < 255, "between blue and red: {:?}", [r, g, b]);
+    let image = snapshot(&map, "state-selected");
+    assert_eq!((at(&image, west), at(&image, east)), (BUILDING, WATER));
+    assert_eq!(settled_builds(&engine), builds, "no tile was built again");
+
+    // Queries carry the state, and the map hands it back.
+    let found = map.query_rendered_features(QueryRegion::point(west), None);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].id, Some(json!("west")));
+    assert_eq!(serde_json::Value::Object(found[0].state.clone()), json!({ "selected": true }));
+    assert_eq!(map.feature_state("shapes", &west_id), *json!({ "selected": true }).as_object().unwrap());
+    assert!(map.query_rendered_features(QueryRegion::point(east), None)[0].state.is_empty());
+
+    // A null value removes its key: back to blue.
+    map.set_feature_state("shapes", &west_id, json!({ "selected": null }).as_object().unwrap());
+    assert!(map.feature_state("shapes", &west_id).is_empty());
+    let image = snapshot(&map, "state-cleared");
+    assert_eq!(at(&image, west), WATER);
+
+    // State set for a feature the data doesn't have yet shows once it arrives, in its first build.
+    map.set_feature_state("shapes", &FeatureId::from(3), json!({ "selected": true }).as_object().unwrap());
+    map.set_geojson(
+        "shapes",
+        json!({ "type": "FeatureCollection", "features": [
+        square_with_id(-1.0, json!("west")), square_with_id(1.0, json!(3)) ] }),
+    );
+    let image = snapshot(&map, "state-new-data");
+    assert_eq!((at(&image, west), at(&image, east)), (WATER, BUILDING));
+
+    // A new style starts with no state.
+    map.set_style(MapStyle::from_jsonc(&style).expect("valid style"));
+    assert!(map.feature_state("shapes", &FeatureId::from(3)).is_empty());
+    let image = snapshot(&map, "state-new-style");
+    assert_eq!((at(&image, west), at(&image, east)), (WATER, WATER));
 }

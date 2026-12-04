@@ -85,6 +85,8 @@ pub(crate) struct DrawnTile<'a> {
     pub source: u32,
     pub tile: WrappedTileId,
     symbols: &'a Arc<TileSymbols>,
+    /// Its symbols' per-feature values as shown: theirs, or as feature state changes left them.
+    values: &'a [SymbolFeatureValues],
     /// The zoom its symbols were laid out at.
     eval_zoom: u8,
     /// Which build of the tile this is.
@@ -95,11 +97,17 @@ impl<'a> DrawnTile<'a> {
     /// A drawn tile's symbols; `None` if it has none.
     pub fn new(source: u32, tile: WrappedTileId, ready: &'a ReadyTile) -> Option<Self> {
         let symbols = ready.symbols.as_ref().filter(|s| !s.is_empty())?;
-        Some(Self { source, tile, symbols, eval_zoom: ready.eval_zoom, build: ready.build })
+        let values = ready.state.symbol_values.as_deref().unwrap_or(&symbols.values);
+        Some(Self { source, tile, symbols, values, eval_zoom: ready.eval_zoom, build: ready.build })
     }
 
     fn symbols(&self) -> &'a TileSymbols {
         self.symbols
+    }
+
+    /// Its symbols' per-feature values ([`TileSymbols::values`], as feature state left them).
+    fn values(&self) -> &'a [SymbolFeatureValues] {
+        self.values
     }
 
     /// What tells this build of the tile from every other.
@@ -169,6 +177,7 @@ impl Leaving {
             source: self.source,
             tile: self.tile,
             symbols: &self.symbols,
+            values: &self.symbols.values,
             eval_zoom: self.eval_zoom,
             build: self.build,
         }
@@ -331,7 +340,7 @@ impl MapSymbols {
             let symbols = tile.symbols();
             let symbol = &symbols.symbols[drawn.symbol as usize];
             let Some(layer) = layers.get(symbol.layer) else { continue };
-            let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
+            let values = layer.values(tile.values(), symbol.values, tile.eval_zoom, &mut blends, input);
             let place = Place { input, area, tile, tile_index, symbol, layer, values: &values };
             shapes.clear();
             let Some(entry) = collision_shapes(&mut shapes, &mut paths, &place) else { continue };
@@ -554,7 +563,7 @@ impl MapSymbols {
                         continue;
                     }
                 }
-                let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
+                let values = layer.values(tile.values(), symbol.values, tile.eval_zoom, &mut blends, input);
                 let tile_index = tile_index as u32;
                 let place = Place { input, area, tile, tile_index, symbol, layer, values: &values };
                 let Some(shapes) = collision_shapes(&mut self.shapes, &mut self.paths, &place) else { continue };
@@ -650,7 +659,7 @@ impl MapSymbols {
             let symbols = tile.symbols();
             let symbol = &symbols.symbols[drawn.symbol as usize];
             let Some(layer) = layers.get(symbol.layer) else { continue };
-            let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
+            let values = layer.values(tile.values(), symbol.values, tile.eval_zoom, &mut blends, input);
             let place = Place { input, area, tile, tile_index, symbol, layer, values: &values };
             self.leftover.clear();
             if collision_shapes(&mut self.leftover, &mut self.paths, &place).is_some() {
@@ -762,7 +771,7 @@ impl MapSymbols {
                         }
                     }
                     let Some(layer) = layers.placeable(symbol.layer) else { continue };
-                    let values = layer.values(symbols, symbol.values, tile.eval_zoom, blends, input);
+                    let values = layer.values(tile.values(), symbol.values, tile.eval_zoom, blends, input);
                     let place =
                         Place { input: &ahead, area, tile, tile_index: entry.tile, symbol, layer, values: &values };
                     self.ahead_shapes.clear();
@@ -827,7 +836,7 @@ impl MapSymbols {
             let symbols = tile.symbols();
             let Some(symbol) = symbols.symbols.get(drawn.symbol as usize) else { continue };
             let Some(layer) = layers.get(symbol.layer) else { continue };
-            let values = layer.values(symbols, symbol.values, tile.eval_zoom, &mut blends, input);
+            let values = layer.values(tile.values(), symbol.values, tile.eval_zoom, &mut blends, input);
             let Some(anchor) = project(input.transform, tile.tile, symbol.anchor) else { continue };
             let order = u64::from(layer.order) << 1;
             let mut out = Output { sorted: &mut self.sorted, boxes: &mut self.boxes };
@@ -1742,13 +1751,13 @@ impl<'s> LayerFrame<'s> {
     /// A symbol's values: the layer's, with those sampled per feature blended for the frame's zoom.
     fn values(
         &self,
-        symbols: &TileSymbols,
+        feature_values: &[SymbolFeatureValues],
         values: Option<u32>,
         eval_zoom: u8,
         blends: &mut Blends,
         input: &FrameInput<'_>,
     ) -> Values {
-        let Some(feature) = values.and_then(|i| symbols.values.get(i as usize)) else { return self.shared.clone() };
+        let Some(feature) = values.and_then(|i| feature_values.get(i as usize)) else { return self.shared.clone() };
         let t = blends.get(self, eval_zoom);
         let colors = input.palette;
         let mut out = self.shared.clone();
@@ -1876,7 +1885,7 @@ struct FeatureT {
 /// The blend factor between a per-feature property's two samples.
 fn factor<T: PropertyType>(property: &Property<T>, eval_zoom: u8, zoom: f64) -> f32 {
     let class = property.class();
-    if class.depends_on_feature() && class.depends_on_zoom() {
+    if class.varies_per_feature() && class.depends_on_zoom() {
         let z = f64::from(eval_zoom);
         property.zoom_stops(z, z + 1.0).factor(zoom)
     } else {

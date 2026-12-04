@@ -21,6 +21,7 @@ http = ["dep:ureq"]
 svg = ["level-text/svg"]
 
 [dependencies]
+bytemuck.workspace = true
 level-render = { workspace = true, features = [] }
 level-core.workspace = true
 level-geo.workspace = true
@@ -57,6 +58,7 @@ wgpu = { workspace = true, features = ["dx12", "vulkan", "metal"] }
 # Failing tests save what they drew.
 png.workspace = true
 level-geometry.workspace = true
+level-mvt.workspace = true
 
 [[test]]
 # The render test cases in tests/render/ (docs/PLAN.md §7), with --bless to accept new pictures.

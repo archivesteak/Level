@@ -148,6 +148,12 @@ impl EvalClass {
         self.0 & 4 != 0
     }
 
+    /// Whether the value can differ from one feature to another: it depends on feature data or feature state. Such
+    /// paint is stored per feature in tiles, and state changes rewrite it (`docs/STYLE.md` §10).
+    pub const fn varies_per_feature(self) -> bool {
+        self.0 & 6 != 0
+    }
+
     /// Whether every flag of `other` is set in `self`.
     pub const fn contains(self, other: EvalClass) -> bool {
         self.0 & other.0 == other.0

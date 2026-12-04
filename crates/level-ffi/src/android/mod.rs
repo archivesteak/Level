@@ -4,6 +4,7 @@
 //! (`with_env(..).resolve::<ThrowRuntimeExAndDefault>()` turns them into a Java `RuntimeException`).
 
 mod control;
+mod feature_state;
 mod host;
 mod location;
 mod query;
