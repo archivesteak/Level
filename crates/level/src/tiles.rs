@@ -835,6 +835,27 @@ impl TileSet {
         })
     }
 
+    /// Makes every tile that failed to load due now, its backoff forgotten (the network is back). Returns whether
+    /// there were any.
+    pub fn retry_now(&mut self) -> bool {
+        let mut any = false;
+        for entry in self.entries.values_mut() {
+            if let Slot::Unavailable { retry_at_ns } = &mut entry.slot {
+                *retry_at_ns = 0;
+                entry.failures = 0;
+                any = true;
+            }
+            if let Some(Refresh::Wanted { retry_at_ns, .. }) = &mut entry.refresh
+                && *retry_at_ns > 0
+            {
+                *retry_at_ns = 0;
+                entry.failures = 0;
+                any = true;
+            }
+        }
+        any
+    }
+
     /// What the ready tiles hold, on the GPU and off ([`ReadyTile::bytes`]).
     pub fn ready_bytes(&self) -> u64 {
         self.ready_bytes
@@ -1324,6 +1345,15 @@ mod tests {
         assert!(tiles.loaded(tile, Loaded::Unavailable("offline".into()), RETRY_BASE_NS));
         let (result, _) = frame(&mut tiles, &view, RETRY_BASE_NS, &mut Budget(9));
         assert_eq!(result.next_retry_ns, Some(3 * RETRY_BASE_NS));
+
+        // The network's back: it's tried at once, and a failure then waits the first delay again.
+        assert!(tiles.retry_now());
+        let (result, loads) = frame(&mut tiles, &view, RETRY_BASE_NS + 1, &mut Budget(9));
+        assert!(loads.iter().any(|l| l.0 == tile));
+        assert_eq!(result.next_retry_ns, None);
+        assert!(tiles.loaded(tile, Loaded::Unavailable("offline".into()), RETRY_BASE_NS + 1));
+        let (result, _) = frame(&mut tiles, &view, RETRY_BASE_NS + 1, &mut Budget(9));
+        assert_eq!(result.next_retry_ns, Some(2 * RETRY_BASE_NS + 1));
     }
 
     /// A tile set whose view (at z12.3) is ready, every tile with style layers 0, 1 and 2 in mesh set 0.

@@ -266,7 +266,7 @@ private fun engineMemory(): String {
         val engine = LevelEngine.get(context)
         while (true) {
             val memory = engine.memory
-            value = "tiles ${memory.tiles / MB} MB · geometry ${memory.geometryBuffers / MB} MB"
+            value = "tiles ${memory.tiles / MB} MB · geometry ${memory.geometry / MB} of ${memory.geometryBuffers / MB} MB"
             delay(1000)
         }
     }

@@ -84,8 +84,8 @@ impl fmt::Debug for FrameClock {
     }
 }
 
-/// Engine configuration.
-/// [`EngineConfig::tile_cache_bytes`] by default. Low-RAM devices do with 24 MB (Android's SDK sets that).
+/// The default tile budget, [`EngineConfig::tile_cache_bytes`]. Low-RAM devices do with 24 MB (Android's SDK sets
+/// that).
 pub const DEFAULT_TILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What the engine's caches hold now ([`Engine::memory`]), as of its last frame.
@@ -96,8 +96,12 @@ pub struct MemoryUse {
     pub tiles: u64,
     /// The GPU buffers tile geometry lives in: the geometry, the free room in them and a few spare buffers.
     pub geometry_buffers: u64,
+    /// The tiles' geometry in those buffers (counted in [`tiles`](Self::tiles) too). Tiles take
+    /// `tiles - geometry + geometry_buffers` in all.
+    pub geometry: u64,
 }
 
+/// Engine configuration.
 pub struct EngineConfig {
     /// Where tiles are cached (the OS cache folder), and the driver's compiled pipelines unless
     /// [`GpuOptions::pipeline_cache_dir`] says otherwise. `None` disables the disk cache.
@@ -305,9 +309,12 @@ pub(crate) struct Shared {
     pub(crate) builds: Arc<BuildStats>,
     /// [`EngineConfig::tile_cache_bytes`], as set now.
     pub(crate) tile_cache_bytes: AtomicU64,
-    /// [`MemoryUse::tiles`] and [`MemoryUse::geometry_buffers`], as of the GPU thread's last frame.
+    /// [`Engine::set_online`]: whether the host has a network.
+    pub(crate) online: AtomicBool,
+    /// [`MemoryUse`], as of the GPU thread's last frame.
     pub(crate) tile_bytes: AtomicU64,
     pub(crate) geometry_bytes: AtomicU64,
+    pub(crate) geometry_used: AtomicU64,
     /// Whether icon surfaces work: 0 until the GPU is ready, then 1 (yes) or 2 (no).
     #[cfg(all(target_os = "android", feature = "vulkan"))]
     pub(crate) icon_surfaces: std::sync::atomic::AtomicU8,
@@ -377,8 +384,10 @@ impl Engine {
             resources: Resources::new(),
             builds: Arc::default(),
             tile_cache_bytes: AtomicU64::new(config.tile_cache_bytes),
+            online: AtomicBool::new(true),
             tile_bytes: AtomicU64::new(0),
             geometry_bytes: AtomicU64::new(0),
+            geometry_used: AtomicU64::new(0),
             #[cfg(all(target_os = "android", feature = "vulkan"))]
             icon_surfaces: std::sync::atomic::AtomicU8::new(0),
         });
@@ -441,6 +450,16 @@ impl Engine {
         self.shared.send(Msg::Trim);
     }
 
+    /// Whether the device has a network, as the host knows it (online until told otherwise). Offline, the engine
+    /// doesn't wake up to retry what failed to load: maps show what the caches hold, and try what's in view again
+    /// whenever they draw anyway. Back online, everything that failed is tried again at once, rather than when its
+    /// backoff runs out (up to a minute later). Android's SDK reports it from `ConnectivityManager`.
+    pub fn set_online(&self, online: bool) {
+        if self.shared.online.swap(online, Ordering::Relaxed) != online {
+            self.shared.send(Msg::Online(online));
+        }
+    }
+
     /// Sets [`EngineConfig::tile_cache_bytes`]. Lowering it frees tiles beyond it at the next frame.
     pub fn set_tile_cache_bytes(&self, bytes: u64) {
         self.shared.tile_cache_bytes.store(bytes, Ordering::Relaxed);
@@ -451,6 +470,7 @@ impl Engine {
         MemoryUse {
             tiles: self.shared.tile_bytes.load(Ordering::Relaxed),
             geometry_buffers: self.shared.geometry_bytes.load(Ordering::Relaxed),
+            geometry: self.shared.geometry_used.load(Ordering::Relaxed),
         }
     }
 

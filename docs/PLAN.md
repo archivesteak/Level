@@ -184,8 +184,13 @@ Names:
   - Keys and values are looked up lazily, with no per-feature `String` or `HashMap`.
   - Every read is bounds-checked, so a corrupt tile gets an error, never a panic.
 - **Fetching.** The engine sets `Accept-Encoding: gzip` itself and stores the compressed bytes (42% smaller). It
-  gunzips with flate2 1.1.10 on the zlib-rs backend in about 1 ms. Retries use backoff, and offline status comes from
-  the host.
+  gunzips with flate2 1.1.10 on the zlib-rs backend in about 1 ms.
+- **Retries and offline.** Failed tiles retry with backoff: 1 s, doubling up to 60 s. Failed sources (TileJSON,
+  GeoJSON URLs) start at 2 s and go up to 120 s.
+  - Offline status comes from the host (`Engine::set_online`; Android's SDK follows `ConnectivityManager`'s default
+    network). Offline, failures set no timer, so the engine stays idle; what's in view is tried again whenever a map
+    draws anyway.
+  - Back online, everything that failed is retried at once, with its backoff reset, rather than up to a minute later.
 - **Disk cache.**
   - Files live at `{cacheDir}/level/{source}/{version}/{z}/{x}/{y}` and are written as a temp file, then renamed.
   - An LRU index is scanned in the background at start-up, and hits refresh the mtime.
@@ -196,7 +201,8 @@ Names:
     kind.
   - `Engine::trim` (the host's memory-pressure signals) frees every tile no view needs and every empty page, so
     nothing goes blank.
-  - `Engine::memory` reports what tiles and geometry buffers hold (the demo shows it).
+  - `Engine::memory` reports what tiles hold, the GPU buffers their geometry lives in, and how much of those the
+    geometry fills (the demo shows it).
 - **Fallback while loading.**
   - A missing tile is drawn from the nearest ready ancestor (up to 4 levels up), or from its ready children. Failing
     that, whatever was on screen before stays until the new tile arrives.

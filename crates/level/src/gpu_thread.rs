@@ -187,6 +187,8 @@ pub(crate) enum Msg {
     Resume,
     /// Free what can be had again ([`Engine::trim`](crate::Engine::trim)).
     Trim,
+    /// The host's network came or went ([`Engine::set_online`](crate::Engine::set_online)).
+    Online(bool),
     Shutdown,
 }
 
@@ -865,10 +867,26 @@ impl GpuThread {
                     state.snapshot_renderer = None;
                 }
                 log::info!(
-                    "trimmed: {} KB of tiles and {} KB of geometry buffers left",
+                    "trimmed: {} KB of tiles left, their geometry {} KB in {} KB of buffers",
                     self.shared.tile_bytes.load(std::sync::atomic::Ordering::Relaxed) / 1024,
+                    self.shared.geometry_used.load(std::sync::atomic::Ordering::Relaxed) / 1024,
                     self.shared.geometry_bytes.load(std::sync::atomic::Ordering::Relaxed) / 1024,
                 );
+            }
+            Msg::Online(online) => {
+                log::info!("{}", if online { "online: retrying what failed to load" } else { "offline" });
+                if online {
+                    // What failed is tried again now, its backoff forgotten: the maps with any get a frame.
+                    for state in self.maps.values_mut() {
+                        let mut retry = false;
+                        for source in &mut state.sources {
+                            retry |= source.tiles.retry_now() | source.retry_at_ns.take().is_some();
+                            source.failures = 0;
+                        }
+                        state.dirty |= retry;
+                    }
+                    self.schedule_frame();
+                }
             }
             Msg::Shutdown => {}
         }
@@ -1026,7 +1044,8 @@ impl GpuThread {
             let arena = &mut self.arena;
             let shared = &self.shared;
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                prepare(state, id, frame_time_ns, now_ns, loader, sender, stats, ctx, arena, &mut budget);
+                let online = shared.online.load(std::sync::atomic::Ordering::Relaxed);
+                prepare(state, id, frame_time_ns, now_ns, online, loader, sender, stats, ctx, arena, &mut budget);
                 // Before snapshots are served: whoever waits on one can read the attributions it shows.
                 report_attributions(shared, id, state);
                 place_symbols(state, &resources, frame_time_ns);
@@ -1587,11 +1606,14 @@ fn fade_palette(state: &mut MapState, frame_time_ns: u64) -> bool {
 
 /// Everything before drawing: camera, sources, uploads and tile choice. Sets the map's timers and `moving`.
 #[allow(clippy::too_many_arguments)]
+/// Offline (`online` false), failed loads set no timer: they're tried again when the map draws anyway, or once the host
+/// is back online ([`Msg::Online`]).
 fn prepare(
     state: &mut MapState,
     id: MapId,
     frame_time_ns: u64,
     now_ns: u64,
+    online: bool,
     loader: &crate::loader::Loader,
     sender: &Sender<Msg>,
     stats: &Arc<BuildStats>,
@@ -1662,12 +1684,16 @@ fn prepare(
                     let _ = sender.send(Msg::SourceLoaded { map: id, generation, source: index, loaded });
                 });
                 source.pending = Some(loader.load(request, build, done));
-            } else if let Some(at) = source.retry_at_ns {
+            } else if let Some(at) = source.retry_at_ns
+                && online
+            {
                 deadline = Some(deadline.map_or(at, |d| d.min(at)));
             }
         }
         // A GeoJSON source indexes its data (again, when it's new).
-        if let Some(at) = geojson::prepare(source, style, index, id, now_ns, loader, sender) {
+        if let Some(at) = geojson::prepare(source, style, index, id, now_ns, loader, sender)
+            && online
+        {
             deadline = Some(deadline.map_or(at, |d| d.min(at)));
         }
         let Some(resolved) = &source.resolved else { continue };
@@ -1707,7 +1733,9 @@ fn prepare(
         let update = source.tiles.update(&view, now_ns, &mut load, &mut uploader);
         source.complete = update.complete && geojson::settled(source);
         waiting_uploads |= update.waiting_uploads;
-        if let Some(at) = update.next_retry_ns {
+        if let Some(at) = update.next_retry_ns
+            && online
+        {
             deadline = Some(deadline.map_or(at, |d| d.min(at)));
         }
         source.tiles.forget_failed();
@@ -1805,6 +1833,7 @@ fn free_tiles(
     let tiles = maps.values().flat_map(|m| &m.sources).map(|s| s.tiles.ready_bytes()).sum();
     shared.tile_bytes.store(tiles, Relaxed);
     shared.geometry_bytes.store(arena.gpu_bytes(), Relaxed);
+    shared.geometry_used.store(arena.allocator().used_bytes(), Relaxed);
 }
 
 /// Opens the GPU and builds the pipelines of Android surfaces, the compositor and snapshots, so a map's first frame

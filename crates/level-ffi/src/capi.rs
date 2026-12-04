@@ -270,6 +270,18 @@ pub unsafe extern "C" fn lvl_engine_trim(engine: *const LvlEngine) {
     guard((), || unsafe { &*engine }.engine.trim());
 }
 
+/// Whether the device has a network (online until told otherwise). Offline, the engine doesn't wake up to retry what
+/// failed to load; back online, it retries all of it at once rather than when its backoff runs out. Report it from
+/// `NWPathMonitor`. Any thread.
+///
+/// # Safety
+/// `engine` must be a live engine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lvl_engine_set_online(engine: *const LvlEngine, online: bool) {
+    // SAFETY: guaranteed by the caller.
+    guard((), || unsafe { &*engine }.engine.set_online(online));
+}
+
 /// Sets the memory for built tiles across every map (64 MB unless set): tiles in view always stay, and others are
 /// kept, least recently used first, up to this. Low-RAM devices do with 24 MB. Any thread.
 ///
@@ -281,19 +293,26 @@ pub unsafe extern "C" fn lvl_engine_set_tile_cache_bytes(engine: *const LvlEngin
     guard((), || unsafe { &*engine }.engine.set_tile_cache_bytes(bytes));
 }
 
-/// What the engine's caches hold, as of its last frame, in bytes: built tiles across every map, and the GPU buffers
-/// their geometry lives in. Any thread.
+/// What the engine's caches hold, as of its last frame, in bytes: built tiles across every map, the GPU buffers their
+/// geometry lives in, and that geometry (counted in `tiles` too: tiles take `tiles - geometry + geometry_buffers` in
+/// all). Any thread.
 ///
 /// # Safety
-/// `engine` must be a live engine, and `tiles` and `geometry_buffers` valid to write.
+/// `engine` must be a live engine, and `tiles`, `geometry_buffers` and `geometry` valid to write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lvl_engine_memory(engine: *const LvlEngine, tiles: *mut u64, geometry_buffers: *mut u64) {
+pub unsafe extern "C" fn lvl_engine_memory(
+    engine: *const LvlEngine,
+    tiles: *mut u64,
+    geometry_buffers: *mut u64,
+    geometry: *mut u64,
+) {
     // SAFETY: guaranteed by the caller.
     let memory = guard(level::MemoryUse::default(), || unsafe { &*engine }.engine.memory());
     // SAFETY: guaranteed by the caller.
     unsafe {
         *tiles = memory.tiles;
         *geometry_buffers = memory.geometry_buffers;
+        *geometry = memory.geometry;
     }
 }
 

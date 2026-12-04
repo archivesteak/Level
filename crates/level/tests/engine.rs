@@ -6,16 +6,17 @@ use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 mod support;
 
 use level::query::GeometryType;
 use level::{
     Camera, ChangeReason, DVec2, EaseOptions, EdgeInsets, Engine, Event, FeatureId, FetchCompletion, FetchRequest,
-    Fetcher, GeoJson, GesturePhase, IconImage, Image, LngLat, Map, MapStyle, MapTap, Marker, MarkerContent,
-    PlatformGesture, Pointer, QueryRegion, RequestId, StyleChange, StyleError, TileBuilds, TouchEvent, TouchKind,
-    Transition,
+    FetchResult, Fetcher, GeoJson, GesturePhase, IconImage, Image, LngLat, Map, MapStyle, MapTap, Marker,
+    MarkerContent, PlatformGesture, Pointer, QueryRegion, RequestId, StyleChange, StyleError, TileBuilds, TouchEvent,
+    TouchKind, Transition,
 };
 use parking_lot::Mutex;
 use serde_json::json;
@@ -37,6 +38,35 @@ struct Silent(Mutex<Vec<FetchCompletion>>);
 impl Fetcher for Silent {
     fn fetch(&self, _request: FetchRequest, completion: FetchCompletion) {
         self.0.lock().push(completion);
+    }
+
+    fn cancel(&self, _id: RequestId) {}
+}
+
+/// Fails every fetch while `down`, as a device without a network does, and serves the fixtures otherwise. Notes when
+/// each fetch came.
+#[derive(Default)]
+struct Outage {
+    down: AtomicBool,
+    fetches: Mutex<Vec<Instant>>,
+    fixtures: Fixtures,
+}
+
+impl Outage {
+    /// The fetches since the first `since`.
+    fn fetches_after(&self, since: usize) -> Vec<Instant> {
+        self.fetches.lock()[since..].to_vec()
+    }
+}
+
+impl Fetcher for Outage {
+    fn fetch(&self, request: FetchRequest, completion: FetchCompletion) {
+        self.fetches.lock().push(Instant::now());
+        if self.down.load(Ordering::Relaxed) {
+            completion.complete(FetchResult::Failed("offline".into()));
+        } else {
+            self.fixtures.fetch(request, completion);
+        }
     }
 
     fn cancel(&self, _id: RequestId) {}
@@ -542,6 +572,34 @@ fn prefetched_parents_make_zooming_out_instant() {
     assert_eq!(snapshot(&fresh, "prefetch-fresh").rgba, zoomed_out.image.rgba);
 }
 
+#[test]
+fn offline_the_engine_rests_and_back_online_it_loads_at_once() {
+    let outage = Arc::new(Outage { down: AtomicBool::new(true), ..Outage::default() });
+    let engine = engine(outage.clone());
+    engine.set_online(false);
+    let map = headless_map(&engine, downtown());
+    assert!(!map.snapshot(Duration::from_millis(200)).expect("snapshot").complete, "nothing loads offline");
+    let failed = outage.fetches.lock().len();
+    assert!(failed > 0);
+
+    // A snapshot waits past the failed tiles' first retry (a second after they failed), with the map taking frames
+    // for it. Offline, no timer wakes the engine then: the tiles are tried again only at the snapshot's own deadline.
+    let wait = Duration::from_millis(1500);
+    let deadline = Instant::now() + wait;
+    assert!(!map.snapshot(wait).expect("snapshot").complete);
+    let retries = outage.fetches_after(failed);
+    assert!(retries.iter().all(|&at| at + Duration::from_millis(100) >= deadline), "retried before the deadline");
+
+    // Back online, and the engine told: what failed is tried at once, not after its backoff (two seconds by now).
+    outage.down.store(false, Ordering::Relaxed);
+    let tried = outage.fetches.lock().len();
+    let online = Instant::now();
+    engine.set_online(true);
+    snapshot(&map, "back-online");
+    let first = outage.fetches_after(tried).first().copied().expect("tiles fetched again");
+    assert!(first - online < Duration::from_millis(1000), "retried {:?} after coming online", first - online);
+}
+
 /// What `engine` holds once its frames so far are over (snapshots are served mid-frame; a new one waits for a frame
 /// that starts after them).
 fn memory_after_frame(engine: &Engine, map: &Map) -> level::MemoryUse {
@@ -559,6 +617,7 @@ fn memory_pressure_frees_what_no_view_needs_and_keeps_the_picture() {
     let north_west = snapshot(&map, "trim-north-west");
     let held = memory_after_frame(&engine, &map);
     assert!(held.tiles > 0 && held.geometry_buffers >= held.tiles / 4, "{held:?}");
+    assert!(held.geometry > 0 && held.geometry <= held.tiles && held.geometry <= held.geometry_buffers, "{held:?}");
 
     // A smaller budget frees spare tiles at the next frame; trimming frees every one, and empty geometry buffers.
     engine.set_tile_cache_bytes(0);

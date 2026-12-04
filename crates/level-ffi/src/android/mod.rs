@@ -158,6 +158,17 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_engineTrim(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monogon_level_internal_Native_engineSetOnline(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    online: jboolean,
+) {
+    // SAFETY: live handle from engineNew.
+    unsafe { engine(handle) }.engine.set_online(online);
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monogon_level_internal_Native_engineSetTileCacheBytes(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
@@ -180,7 +191,7 @@ pub extern "system" fn Java_com_monogon_level_internal_Native_engineMemory<'call
         // SAFETY: live handle from engineNew.
         let memory = unsafe { engine(handle) }.engine.memory();
         let long = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-        out.set_region(env, 0, &[long(memory.tiles), long(memory.geometry_buffers)])
+        out.set_region(env, 0, &[long(memory.tiles), long(memory.geometry_buffers), long(memory.geometry)])
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }

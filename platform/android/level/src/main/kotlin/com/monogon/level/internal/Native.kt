@@ -23,6 +23,7 @@ internal object Native {
     @JvmStatic external fun enginePause(engine: Long)
     @JvmStatic external fun engineResume(engine: Long)
     @JvmStatic external fun engineTrim(engine: Long)
+    @JvmStatic external fun engineSetOnline(engine: Long, online: Boolean)
     @JvmStatic external fun engineSetTileCacheBytes(engine: Long, bytes: Long)
 
     /** Writes the built tiles' bytes and the geometry buffers' bytes to [out] (2 longs). */

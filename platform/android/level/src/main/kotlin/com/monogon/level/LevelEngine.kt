@@ -6,6 +6,8 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.AssetManager
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.Network
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
@@ -29,14 +31,17 @@ import org.json.JSONObject
  *   bounds it, beyond the tiles in view.
  * @property geometryBuffers the GPU buffers tile geometry lives in: the geometry, the free room in them and a few spare
  *   buffers.
+ * @property geometry the tiles' geometry in those buffers (counted in [tiles] too). Tiles take
+ *   `tiles - geometry + geometryBuffers` in all.
  */
-data class LevelMemory(val tiles: Long, val geometryBuffers: Long)
+data class LevelMemory(val tiles: Long, val geometryBuffers: Long, val geometry: Long)
 
 /**
  * The process-wide map engine: the GPU, worker threads and tile cache every map shares.
  *
  * It's started automatically at app launch (see [LevelInitializer]) so the GPU is warm by the time a map appears. It
- * gives memory back when the system asks ([trim]).
+ * gives memory back when the system asks ([trim]), and follows the device's network: offline, it doesn't wake up to
+ * retry tiles that failed to load, and back online it retries them at once.
  */
 class LevelEngine private constructor(context: Context) {
     // The application context (it lives as long as the process), so holding it in the singleton leaks nothing.
@@ -93,6 +98,31 @@ class LevelEngine private constructor(context: Context) {
             @Deprecated("Superseded by onTrimMemory, but still called on old Android versions")
             override fun onLowMemory() = trim()
         })
+        followNetwork(context)
+    }
+
+    /** Tells the engine whether the device has a network (the default one: what the app's fetches use). */
+    private fun followNetwork(context: Context) {
+        val connectivity = context.getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching {
+            if (connectivity.activeNetwork == null) Native.engineSetOnline(handle, false)
+            connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                // The default network now. Switching networks (Wi-Fi to mobile, say) brings the new one, without
+                // the old one being lost; only losing the last one leaves the device offline.
+                private var current: Network? = null
+
+                override fun onAvailable(network: Network) {
+                    current = network
+                    Native.engineSetOnline(handle, true)
+                }
+
+                override fun onLost(network: Network) {
+                    if (network != current) return
+                    current = null
+                    Native.engineSetOnline(handle, false)
+                }
+            })
+        }.onFailure { Log.w(TAG, "can't follow the network (tiles that fail are retried on a timer): $it") }
     }
 
     /**
@@ -105,9 +135,9 @@ class LevelEngine private constructor(context: Context) {
     /** What the engine holds in memory now, for diagnostics. */
     val memory: LevelMemory
         get() {
-            val out = LongArray(2)
+            val out = LongArray(3)
             Native.engineMemory(handle, out)
-            return LevelMemory(tiles = out[0], geometryBuffers = out[1])
+            return LevelMemory(tiles = out[0], geometryBuffers = out[1], geometry = out[2])
         }
 
     /**

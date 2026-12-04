@@ -388,6 +388,15 @@ void lvl_engine_resume(const struct LvlEngine *engine);
 // `engine` must be a live engine.
 void lvl_engine_trim(const struct LvlEngine *engine);
 
+// Whether the device has a network (online until told otherwise). Offline, the engine doesn't wake up to retry what
+// failed to load; back online, it retries all of it at once rather than when its backoff runs out. Report it from
+// `NWPathMonitor`. Any thread.
+//
+// # Safety
+// `engine` must be a live engine.
+void lvl_engine_set_online(const struct LvlEngine *engine,
+                           bool online);
+
 // Sets the memory for built tiles across every map (64 MB unless set): tiles in view always stay, and others are
 // kept, least recently used first, up to this. Low-RAM devices do with 24 MB. Any thread.
 //
@@ -396,14 +405,16 @@ void lvl_engine_trim(const struct LvlEngine *engine);
 void lvl_engine_set_tile_cache_bytes(const struct LvlEngine *engine,
                                      uint64_t bytes);
 
-// What the engine's caches hold, as of its last frame, in bytes: built tiles across every map, and the GPU buffers
-// their geometry lives in. Any thread.
+// What the engine's caches hold, as of its last frame, in bytes: built tiles across every map, the GPU buffers their
+// geometry lives in, and that geometry (counted in `tiles` too: tiles take `tiles - geometry + geometry_buffers` in
+// all). Any thread.
 //
 // # Safety
-// `engine` must be a live engine, and `tiles` and `geometry_buffers` valid to write.
+// `engine` must be a live engine, and `tiles`, `geometry_buffers` and `geometry` valid to write.
 void lvl_engine_memory(const struct LvlEngine *engine,
                        uint64_t *tiles,
-                       uint64_t *geometry_buffers);
+                       uint64_t *geometry_buffers,
+                       uint64_t *geometry);
 
 // Delivers a vsync requested through `LvlHost.request_vsync`. `frame_time_ns` is the display's timestamp for the
 // frame being produced (CADisplayLink's `targetTimestamp`), in nanoseconds of a monotonic clock. Any thread.
