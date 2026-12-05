@@ -28,8 +28,6 @@ use crate::context::GpuContext;
 /// in use needs pages of its own, and the room tiles leave in them is memory spent, so pages stay small: a few MB
 /// all told when the map holds little. A tile bigger than a page gets a page of its own size.
 const PAGE_VERTEX_BYTES: u32 = 1 << 20;
-/// Indices per page, per vertex it holds: 2 MiB of `u32` for a page of fills.
-const PAGE_INDICES_PER_VERTEX: u32 = 2;
 
 /// What a mesh's vertices are: this decides their stride, their pages and the pipelines that draw them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -90,6 +88,19 @@ impl MeshKind {
     const fn page_vertices(self) -> u32 {
         PAGE_VERTEX_BYTES / self.vertex_bytes()
     }
+
+    /// Indices in a page of this kind: as many per vertex as its meshes use, so a page's vertex and index room run
+    /// out together. Fills use about 2.8 per vertex (triangulated polygons); lines about 2.15 (a quad per segment,
+    /// and fans at round joins and caps), both measured on OpenFreeMap tiles over Seattle and Portland; circles are
+    /// quads (1.5). Pages get 3, 2.25 and 1.5.
+    const fn page_indices(self) -> u32 {
+        let quarters = match self {
+            MeshKind::Fill | MeshKind::FillPaint => 12,
+            MeshKind::Line | MeshKind::LinePaint => 9,
+            MeshKind::Circle | MeshKind::CirclePaint => 6,
+        };
+        self.page_vertices() / 4 * quarters
+    }
 }
 
 /// First-fit allocator over `0..capacity`, with free ranges kept sorted and coalesced.
@@ -105,8 +116,11 @@ impl Ranges {
         Self { free: Vec::from([whole]) }
     }
 
+    /// Takes `len` from the smallest free range that holds it (the first of those), so big ranges stay whole for
+    /// big meshes.
     fn alloc(&mut self, len: u32) -> Option<Range<u32>> {
-        let i = self.free.iter().position(|r| r.len() as u32 >= len)?;
+        let (i, _) =
+            self.free.iter().enumerate().filter(|(_, r)| r.len() as u32 >= len).min_by_key(|(_, r)| r.len())?;
         let start = self.free[i].start;
         self.free[i].start += len;
         if self.free[i].is_empty() {
@@ -135,6 +149,14 @@ impl Ranges {
     fn is_unused(&self, capacity: u32) -> bool {
         self.free.len() == 1 && self.free[0] == (0..capacity)
     }
+
+    fn fits(&self, len: u32) -> bool {
+        self.free.iter().any(|r| r.len() as u32 >= len)
+    }
+
+    fn free_len(&self) -> u64 {
+        self.free.iter().map(|r| r.len() as u64).sum()
+    }
 }
 
 #[derive(Debug)]
@@ -144,6 +166,12 @@ struct Page {
     index_capacity: u32,
     vertices: Ranges,
     indices: Ranges,
+}
+
+impl Page {
+    fn free_bytes(&self) -> u64 {
+        self.vertices.free_len() * u64::from(self.kind.vertex_bytes()) + self.indices.free_len() * 4
+    }
 }
 
 #[derive(Debug, Default)]
@@ -286,24 +314,29 @@ impl GeometryAllocator {
     }
 
     /// Finds room in a page of `kind`, or adds a page.
+    ///
+    /// The fullest page with room takes it: new meshes fill the gaps evicted ones left, and the emptiest pages are
+    /// left to drain, so they give their buffers back. (Taking the first page with room spread meshes over every
+    /// page: a third of the room in the pages went unused, at the tile cache's limit.)
     fn reserve(&self, kind: MeshKind, vertex_count: u32, index_count: u32) -> Allocation {
         let mut state = self.0.lock();
-        let found = state.pages.iter_mut().enumerate().filter(|(_, page)| page.kind == kind).find_map(|(i, page)| {
-            let vertices = page.vertices.alloc(vertex_count)?;
-            match page.indices.alloc(index_count) {
-                Some(indices) => Some((i, vertices, indices)),
-                None => {
-                    page.vertices.free(vertices);
-                    None
-                }
-            }
+        let fullest = state
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.kind == kind && page.vertices.fits(vertex_count) && page.indices.fits(index_count))
+            .min_by_key(|(_, page)| page.free_bytes())
+            .map(|(i, _)| i);
+        let found = fullest.and_then(|i| {
+            let page = &mut state.pages[i];
+            Some((i, page.vertices.alloc(vertex_count)?, page.indices.alloc(index_count)?))
         });
         let (page, vertices, indices) = match found {
             Some(found) => found,
             None => {
                 // A new page, at least as big as this tile.
                 let vertex_capacity = kind.page_vertices().max(vertex_count);
-                let index_capacity = (kind.page_vertices() * PAGE_INDICES_PER_VERTEX).max(index_count);
+                let index_capacity = kind.page_indices().max(index_count);
                 let mut page = Page {
                     kind,
                     vertex_capacity,
@@ -538,14 +571,38 @@ mod tests {
     }
 
     #[test]
+    fn meshes_go_to_the_fullest_page_with_room() {
+        let allocator = GeometryAllocator::new();
+        let page = MeshKind::Fill.page_vertices() as usize;
+        let fills = |n: usize| allocator.prepare_fill(vec![[0, 0]; n], vec![0, 1, 2]).unwrap();
+        // Page 0 a little over half full; page 1 nine tenths (the second mesh didn't fit beside the first).
+        let half = fills(page / 2 + 1);
+        let most = fills(page * 9 / 10);
+        assert_eq!([half.allocation.page, most.allocation.page], [0, 1]);
+        // Both have room for a small mesh: the fuller takes it, and page 0 is left to empty out.
+        let small = fills(100);
+        assert_eq!(small.allocation.page, 1);
+        // In a page, the smallest gap that holds it: with gaps of 10 and 3 vertices, a mesh of 3 takes the 3, and the
+        // 10 stays whole.
+        let gaps = GeometryAllocator::new();
+        let fills = |n: usize| gaps.prepare_fill(vec![[0, 0]; n], vec![0, 1, 2]).unwrap();
+        let [a, _b, _c, d, _e] = [10, 3, 10, 3, 10].map(fills);
+        assert_eq!(d.allocation.vertices, 23..26);
+        drop((a, d));
+        assert_eq!(fills(3).allocation.vertices, 23..26);
+        assert_eq!(fills(10).allocation.vertices, 0..10);
+    }
+
+    #[test]
     fn strides_match_the_vertex_formats() {
         assert_eq!(MeshKind::ALL.map(MeshKind::vertex_bytes), [4, 16, 12, 36, 8, 68]);
         // Each kind is drawn by exactly one kind of layer.
         for kind in MeshKind::ALL {
             assert_eq!(u8::from(kind.is_fill()) + u8::from(kind.is_line()) + u8::from(kind.is_circle()), 1, "{kind:?}");
         }
-        // A page of fills is unchanged by kinds: 1 Mi vertices and 2 Mi indices.
+        // A page of fills: 256 Ki vertices (1 MiB) and 768 Ki indices (3 MiB).
         assert_eq!(MeshKind::Fill.page_vertices(), 1 << 18);
+        assert_eq!(MeshKind::Fill.page_indices(), 3 << 18);
         for kind in MeshKind::ALL {
             assert!(kind.vertex_bytes().is_multiple_of(4), "buffer writes need 4-byte multiples");
             assert!(kind.page_vertices() * kind.vertex_bytes() <= PAGE_VERTEX_BYTES);

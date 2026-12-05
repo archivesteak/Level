@@ -197,8 +197,12 @@ Names:
   - The size cap is configurable (default 250 MB). When the OS purges the cache, those tiles simply become misses.
 - **Memory cache.** Built tiles are kept LRU by bytes across every map (`EngineConfig::tile_cache_bytes`: default
   64 MB; 24 MB on low-RAM devices). Tiles a map shows or prefetches are never evicted.
-  - Tile geometry lives in 1 MiB pages per vertex kind; empty pages give their buffers back, keeping one spare per
-    kind.
+  - Tile geometry lives in pages per vertex kind:
+    - 1 MiB of vertices, with as much index room as the kind's meshes use (3 per fill vertex, 2.25 per line vertex,
+      1.5 per circle vertex).
+    - A new mesh goes in the fullest page with room, in the smallest gap that holds it, so emptier pages drain.
+    - Empty pages give their buffers back, keeping one spare per kind.
+    - At the tile cache's limit, the meshes fill about three quarters of the buffers.
   - `Engine::trim` (the host's memory-pressure signals) frees every tile no view needs and every empty page, so
     nothing goes blank.
   - `Engine::memory` reports what tiles hold, the GPU buffers their geometry lives in, and how much of those the
@@ -757,6 +761,28 @@ Every one of these is covered by tests and benchmarks against real tiles.
 
 **Release profile.** `lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`. `opt-level = "s"` overall, with
 `opt-level = 3` for `level-core`, earcut and harfrust, where the CPU time goes.
+
+On Android, `level-ffi`'s build script links with packed relocations (`--pack-dyn-relocs=android`, API 23+). On arm64
+the relocation table shrinks from 320 KB to 39 KB.
+
+Size, measured 2026-12-05 (arm64, stripped):
+- `liblevel.so` is 9.09 MB, and 3.99 MB gzipped (what Play's download compresses).
+- Code is 6.0 MB:
+  - naga 0.66 MB, wgpu-core and wgpu-hal 0.6 MB, ash 0.2 MB;
+  - harfrust, read-fonts and skrifa 0.9 MB;
+  - Level's own crates about 1 MB;
+  - core, alloc and hashbrown 1.3 MB.
+- Unwind tables are 1.4 MB, which `panic = "unwind"` needs.
+- Read-only data is 1.3 MB, of which the built-in fonts are 0.6 MB.
+
+Tried and left out:
+- `opt-level = "z"`: −7% installed, the same download, slower code.
+- `--icf=all`: −1.3%, but it merges functions that may be compared by address. `--icf=safe` finds nothing to fold,
+  because rustc emits no address-significance tables.
+- Compressing the fonts: −280 KB, but they'd be inflated on the main thread at every launch, 2–10 ms.
+- Replacing tiny-skia for vector icons: about −140 KB, for a rasteriser of our own.
+
+The rest is the renderer (wgpu and naga) and the shaper, so an installed size of 5 MB would mean leaving them.
 
 ---
 
